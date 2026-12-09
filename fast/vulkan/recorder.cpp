@@ -53,7 +53,7 @@ int vv_context::commit(bool score)
     if (converting)  // the frame's pictures converted on the GPU, ending with a barrier
         record_convert(r.cb, slotIndex, score ? 3u : 1u,
                        [&](int label) { profiler.stamp(r.cb, slotIndex, label); });
-    const bool moves = !v1 || index >= (options.fiveFrameWindow ? 2u : 1u);
+    const bool moves = !v1 || index >= vmafV1.motion_lag();
     const std::vector<Pass> *lists[6] = { moves ? &motion[index % 2] : nullptr, score ? &scored : nullptr,
                                           score && cambi ? &slot.cambiKeepPasses : nullptr,
                                           // (shared and converting: from speedChroma, which the conversion
@@ -130,8 +130,8 @@ void vv_context::record_inputs(const Recording &r)
 void vv_context::clear_sums(const Recording &r)
 {
     r.vk.vkCmdFillBuffer(r.cb, acc.buffer, 0, VK_WHOLE_SIZE, 0);
-    if (admFused && r.score) {
-        for (const Buffer &rows : admRows)
+    if (vmaf.admFused && r.score) {
+        for (const Buffer &rows : vmaf.admRows)
             r.vk.vkCmdFillBuffer(r.cb, rows.buffer, 0, VK_WHOLE_SIZE, 0);
     }
 }
@@ -255,7 +255,7 @@ void vv_context::keep_previous_reference(const Recording &r)
 {
     barrier(r.vk, r.cb, kCompute, kTransfer);
     VkBufferCopy keep = { 0, 0, planeBytes };
-    r.vk.vkCmdCopyBuffer(r.cb, picRef.buffer, picPrev[r.index % 2].buffer, 1, &keep);
+    r.vk.vkCmdCopyBuffer(r.cb, picRef.buffer, vmafV1.picPrev[r.index % 2].buffer, 1, &keep);
 }
 
 // The sums copied into the slot's result buffer, and what the shaders and the

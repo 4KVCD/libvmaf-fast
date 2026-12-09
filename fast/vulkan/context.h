@@ -19,6 +19,7 @@
 #include "speed_feature.h"
 #include "cambi_feature.h"
 #include "ciede_ms_ssim.h"
+#include "settings.h"
 #include "v1_host.h"
 #include "v1_speed.h"
 
@@ -37,23 +38,13 @@ struct vv_context {
     PlaneCopier copier;
 
     int w = 0, h = 0, bpc = 8;
-    // VMAF v1: ADM3 and motion3 as libvmaf's CPU code calculates them.
+    // VMAF v1 (vv_create_v1): ADM3 and motion3 as libvmaf's CPU code
+    // calculates them (vmafV1), else VMAF v0.6.1's and NEG's features (vmaf).
     bool v1 = false;
-    V1Options options;
-    Buffer picPrev[2];
-    float rfactorV1[kScales][3] = {};
-    int build_passes_v1();
-    // adm_fused.slang's parameters per scale (kAdmParams words each).
-    // adm_fused.slang's BAND (scale 0's; 16 at the others, which are small) and OWN.
-    enum { kAdmParams = 56, kAdmBandRows = 32, kAdmBandRowsSmall = 8, kAdmOwnColumns = 126 };
-    Buffer admParams, admPartial;
-    std::vector<int32_t> admParamValues;
+    VmafFeatures vmaf;
+    VmafV1Features vmafV1;
     int skip = 0;  // timing tests: 1 = no motion, 2 = no VIF, 4 = no ADM
     int passLimit = 0;  // timing tests: only the first N scored passes
-    int decoupleVariant = 0;  // adm_decouple_0's VARIANT (shaders/adm_decouple.slang)
-    // VIF's two passes as one (vif_fused, where the GPU has subgroup arithmetic); VV_VIF_FUSED=0 for the two, to
-    // compare.
-    bool vifFused = true;
     uint32_t strideBytes = 0, planeBytes = 0;
     // The first passes read each pair's frames where they were written (the
     // frame slot's staging buffers: the reference's in staging, the
@@ -88,22 +79,10 @@ struct vv_context {
     // allocation only once a process: NVIDIA's on Windows refused a second
     // import of one, by CUDA or by another Vulkan device alike.
     bool split = false;
-    Buffer picRef, picDis, blur[2], vifTmp, rdRef[2], rdDis[2], logTable, divTable;
-    // ADM's band images by scale parity: h, v, d (bandsRef, bandsDis) and a
-    // (bandsARef, bandsADis), as common.slang's adm_hvd describes.
-    Buffer bandsRef[2], bandsDis[2], bandsARef[2], bandsADis[2], admR, admA, admF, acc;
-    // VMAF NEG's decoupled images, made beside VMAF's by one pass (adm_decouple's
-    // BOTH); VV_ADM_BOTH=0 for a pass each, to compare.
-    Buffer admRB, admAB, admFB;
-    bool admBoth = true;
-    // ADM's decouple and both limits' contrast masking as one pass a scale
-    // (shaders/adm_dcm.slang), each row's masking sums in admRows until
-    // adm_rows.slang rounds them: all but VMAF v1, the decouple variants and
-    // pass-limited (diagnosis) runs. VV_ADM_FUSED=0 for the separate passes.
-    // A buffer a scale: a scale's masking need not wait for the scale
-    // before's rounding.
-    Buffer admRows[kScales];
-    bool admFused = true;
+    // What the features share: the pictures they read (unless direct), the
+    // division table, ADM's band images h, v, d by scale parity (as
+    // common.slang's adm_hvd describes), and the sums they add to.
+    Buffer picRef, picDis, divTable, bandsRef[2], bandsDis[2], acc;
 
     std::vector<Pass> motion[2];  // by frame parity
     std::vector<Pass> scored;     // VIF and ADM (and VMAF v1's CAMBI)
@@ -250,7 +229,19 @@ struct vv_context {
 
 
     ~vv_context();
+    // The context made (vv_create), in steps: the GPU chosen and its device
+    // made, the routes chosen, the buffers and slots made, the tables, the
+    // passes built and compiled.
     int init(int deviceIndex, int width, int height, int bitDepth, int flags);
+    void choose_subgroup_sizes(const Tuning &tuning);
+    void choose_routes(const CreateFlags &flags, const Tuning &tuning);
+    VkDeviceSize lay_out_staging();
+    int create_buffers();
+    int make_slots(const CreateFlags &flags, VkDeviceSize stagingBytes);
+    int upload_tables();
+    int clear_buffers();
+    // What the features' pass building reads (BuildEnv)
+    BuildEnv build_env();
     int compile_pipelines();
     // VMAF v1 from a decoder's textures (flag bit 2, vv_pictures): the pictures
     // read where the decoder left them, not copied into the slots. Imported

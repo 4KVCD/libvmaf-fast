@@ -96,15 +96,9 @@ void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlots], unsi
     if (!slot.scored)
         return;
     // (the options all of this reads are fixed before the first frame)
-    for (int limit = 0; limit < 2; ++limit) {
-        double vif[kScales];
-        vif_scores(sums, limit, vif);
-        for (int scale = 0; scale < kScales; ++scale)
-            frame.vif[limit][scale] = (float)vif[scale];  // exact: each is a float quotient
-        frame.adm[limit] = adm_score(sums, limit, (unsigned)w, (unsigned)h);
-    }
+    vmaf.score(sums, (unsigned)w, (unsigned)h, frame);  // (every context's: VMAF v1's are not read)
     if (!(v1 && (skip & 4)))  // (VMAF v1 without ADM: no ADM passes, v1AdmEnd 0)
-        v1_adm(*this, sums, frame.v1Adm);
+        vmafV1.adm(sums, w, h, frame.v1Adm);
     if (cambi && !cambiPooledScales)
         frame.cambiError = (int8_t)cambi_score(sums, nullptr, 0, frame.cambi);
     if (ciede)  // ciede.c's: 45 - 20 log10 of the mean dE00 (+inf for identical pictures, as there)
@@ -128,7 +122,7 @@ int vv_context::staging(uint8_t **ref, uint8_t **dis)
         // VMAF v1's frames after the slot's last read its reference as their
         // previous one (motion): they are done too before it is written again.
         // (VMAF v0.6.1's motion keeps its own blur.)
-        const size_t lag = options.fiveFrameWindow ? 2 : 1;
+        const size_t lag = vmafV1.motion_lag();
         for (size_t k = 1; k <= lag; ++k) {
             if (int error = collect(slots[(nextSlot + k) % slots.size()]))
                 return error;

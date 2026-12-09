@@ -125,8 +125,7 @@ int VulkanDevice::open(const DeviceRequest &request)
     // compute): the work of others on the GPU's graphics queue (a decoder's
     // copies by Direct3D 11, say) then need not wait behind this one's.
     // VV_COMPUTE_QUEUE=0 for the first queue with compute, to compare.
-    const char *computeQueue = getenv("VV_COMPUTE_QUEUE");
-    const bool computeOnly = !computeQueue || strcmp(computeQueue, "0") != 0;
+    const bool computeOnly = request.computeOnlyQueue;
     int family = -1;
     for (uint32_t i = 0; i < familyCount && family < 0 && computeOnly; ++i) {
         if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
@@ -154,8 +153,7 @@ int VulkanDevice::open(const DeviceRequest &request)
         api->vkGetPhysicalDeviceFeatures2(physical, &query);
     }
     samples16 = storage16.storageBuffer16BitAccess && features.shaderInt16;
-    if (const char *text = getenv("VV_SAMPLES16"))
-        samples16 = samples16 && strcmp(text, "0") != 0;
+    samples16 = samples16 && request.samples16;
     enabled.shaderInt16 = samples16 ? VK_TRUE : VK_FALSE;
     storage16 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
     storage16.storageBuffer16BitAccess = samples16 ? VK_TRUE : VK_FALSE;
@@ -170,8 +168,7 @@ int VulkanDevice::open(const DeviceRequest &request)
         api->vkGetPhysicalDeviceFeatures2(physical, &query);
     }
     samples8 = storage8.storageBuffer8BitAccess && int8.shaderInt8;
-    if (const char *text = getenv("VV_SAMPLES8"))
-        samples8 = samples8 && strcmp(text, "0") != 0;
+    samples8 = samples8 && request.samples8;
     storage8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR };
     storage8.storageBuffer8BitAccess = VK_TRUE;
     int8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR };
@@ -184,12 +181,11 @@ int VulkanDevice::open(const DeviceRequest &request)
     // of each shader, appended to the file as its pipeline is made.
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executables = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR };
-    if (const char *file = getenv("VV_PIPELINE_STATS"); file && *file
-        && has(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+    if (!request.pipelineStats.empty() && has(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
         extensions.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
         executables.pipelineExecutableInfo = VK_TRUE;
         executables.pNext = subgroupSizeControl ? &sizeControl : nullptr;
-        statsFile = file;
+        statsFile = request.pipelineStats;
     }
     VkDeviceCreateInfo deviceInfo = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     if (!statsFile.empty())

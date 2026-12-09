@@ -5,7 +5,7 @@
 // LICENSE at the root of this repository.
 //
 // VMAF v0.6.1's and NEG's features: their passes and their scores.
-#include "context.h"
+#include "vmaf_features.h"
 
 namespace vv {
 
@@ -197,20 +197,24 @@ uint32_t cuda_log_generate(uint32_t i)
     return (uint32_t)(log2 * 2048.0f + 0.5f) & 0xFFFFu;
 }
 
-} // namespace vv
-
 // vif_fused.slang's tile rows (TH) at each scale: the build script's TH
 // defines. Its tiles are 160 pixels wide.
 const uint32_t kVifTileRows[4] = { 2, 2, 2, 2 };
 // adm_dcm.slang's tile of contrast masking's positions (its TX x TY).
 const int kDcmTile[2] = { 16, 8 };
 
-int vv_context::build_passes()
+int VmafFeatures::build(const BuildEnv &env)
 {
-    if (v1)
-        return build_passes_v1();
+    // What the passes are built from, by the names it had as the context's.
+    const VulkanDevice &gpu = env.gpu;
+    PassBuilder &builder = env.builder;
+    const int w = env.w, h = env.h, bpc = env.bpc, skip = env.skip;
+    Buffer &picRef = env.picRef, &picDis = env.picDis, &acc = env.acc, &divTable = env.divTable;
+    Buffer *bandsRef = env.bandsRef, *bandsDis = env.bandsDis;
+    std::vector<Pass> *motion = env.motion;
+    std::vector<Pass> &scored = env.scored;
     const bool deep = bpc > 8;
-    const int strideWords = (int)(strideBytes / 4);
+    const int strideWords = (int)(env.strideBytes / 4);
     int error = 0;
 
     // Motion (integer_motion_cuda.c: calculate_motion_score).
@@ -476,3 +480,49 @@ int vv_context::build_passes()
     }
     return error;
 }
+
+void VmafFeatures::score(const uint64_t *sums, unsigned w, unsigned h, FrameRecord &frame)
+{
+    for (int limit = 0; limit < 2; ++limit) {
+        double vif[kScales];
+        vif_scores(sums, limit, vif);
+        for (int scale = 0; scale < kScales; ++scale)
+            frame.vif[limit][scale] = (float)vif[scale];  // exact: each is a float quotient
+        frame.adm[limit] = adm_score(sums, limit, w, h);
+    }
+}
+
+int VmafFeatures::features(const Blocks<FrameRecord> &records, unsigned index, unsigned w, unsigned h, double *out)
+{
+    if (index >= records.size())
+        return fail(-3, "no such frame");
+    for (int i = 0; i < kFeatures; ++i)
+        out[i] = 0.0;
+    // As libvmaf (integer_motion_cuda.c): the first frame's motion is 0, and
+    // motion2 is the lesser of a frame's motion and the next frame's.
+    auto motion = [&](unsigned frame) {
+        return frame == 0 ? 0.0 : normalize_and_scale_sad(records[frame].sad, w, h);
+    };
+    const double own = motion(index);
+    out[kMotion] = own;
+    if (index == 0) {
+        out[kMotion2] = 0.0;
+    } else if (index + 1 < records.size()) {
+        const double next = motion(index + 1);
+        out[kMotion2] = own < next ? own : next;
+    } else {
+        out[kMotion2] = own;
+    }
+    const FrameRecord &frame = records[index];
+    if (!frame.scored)
+        return 0;
+    for (int scale = 0; scale < kScales; ++scale) {
+        out[kVifScale0 + scale] = frame.vif[0][scale];
+        out[kVifScale0Neg + scale] = frame.vif[1][scale];
+    }
+    out[kAdm2] = frame.adm[0];
+    out[kAdm2Neg] = frame.adm[1];
+    return 1;
+}
+
+} // namespace vv

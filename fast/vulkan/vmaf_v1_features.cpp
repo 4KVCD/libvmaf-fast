@@ -5,8 +5,12 @@
 // LICENSE at the root of this repository.
 //
 // VMAF v1's motion3 and ADM3: their passes and their scores.
-#include "context.h"
+#include "vmaf_v1_features.h"
 
+#include "v1_host.h"
+#include "vmaf_features.h"
+
+namespace vv {
 namespace {
 
 // The contrast sensitivity factors of a scale ({h, v, d}) as libvmaf's CPU
@@ -36,16 +40,26 @@ bool v1_rfactors(const V1Options &o, int scale, float rfactor[3])
 // VMAF v1's passes: motion and ADM as libvmaf's CPU code calculates them
 // (integer_motion.c, integer_adm.c), which is what the shaders' V1 and
 // ROWWISE variants follow where the CUDA kernels differ from it.
-int vv_context::build_passes_v1()
+int VmafV1Features::build(const BuildEnv &env)
 {
+    // What the passes are built from, by the names it had as the context's.
+    VulkanDevice &gpu = env.gpu;
+    PassBuilder &builder = env.builder;
+    std::vector<Slot> &slots = env.slots;
+    const int w = env.w, h = env.h, bpc = env.bpc;
+    const bool direct = env.direct, pictures = env.pictures;
+    Buffer &picRef = env.picRef, &picDis = env.picDis, &acc = env.acc, &divTable = env.divTable;
+    Buffer *bandsRef = env.bandsRef, *bandsDis = env.bandsDis;
+    std::vector<Pass> *motion = env.motion;
+    std::vector<Pass> &scored = env.scored;
     const bool deep = bpc > 8;
-    const int strideWords = (int)(strideBytes / 4);
+    const int strideWords = (int)(env.strideBytes / 4);
     int error = 0;
 
     // motion_score_pipeline_8 / _16: against the previous reference frame,
     // or the one before it (the five-frame window). Frame i's reference is
     // kept in picPrev[i % 2] once the frame is done.
-    for (int parity = 0; parity < 2 && !error && !(skip & 1); ++parity) {
+    for (int parity = 0; parity < 2 && !error && !(env.skip & 1); ++parity) {
         int32_t constants[kPushBytes / 4] = { w, h, strideWords, bpc, 1 << (bpc - 1), kSlotSad };
         Buffer *previous = &picPrev[options.fiveFrameWindow ? parity : 1 - parity];
         if (pictures) {  // the two pictures' textures, each frame
@@ -64,22 +78,20 @@ int vv_context::build_passes_v1()
                             { &picRef, previous, &acc }, constants, 6 * 4, groups(w, 64), groups(h, 16));
         if (!error && direct)  // the frame before's (or the one before it) reference where it is: its slot
             error = builder.per_slot(motion[parity], slots, [&](Slot &slot) {
-                const size_t count = slots.size(), lag = options.fiveFrameWindow ? 2 : 1;
+                const size_t count = slots.size(), lag = motion_lag();
                 Slot &before = slots[((size_t)(&slot - slots.data()) + count - lag) % count];
-                return std::vector<Bound>{ slot_ref(slot), slot_ref(before), Bound(&acc) };
+                return std::vector<Bound>{ env.slot_ref(slot), env.slot_ref(before), Bound(&acc) };
             });
     }
 
-    if (skip & 4) {  // no ADM (vv_create's flag bit 18: a context for CIEDE2000 or CAMBI alone)
-        v1AdmEnd = 0;
+    if (env.skip & 4)  // no ADM (vv_create's flag bit 18: a context for CIEDE2000 or CAMBI alone)
         return error;
-    }
     const float cos_1deg_sq = cos(1.0 * M_PI / 180.0) * cos(1.0 * M_PI / 180.0);
     uint32_t cosBits;
     memcpy(&cosBits, &cos_1deg_sq, sizeof cosBits);
     const uint32_t cosMantissa = (cosBits & 0x7FFFFFu) | 0x800000u;  // cos_1deg_sq = mantissa * 2^-24
 
-    admParamValues.assign((size_t)kScales * kAdmParams, 0);
+    std::vector<int32_t> admParamValues((size_t)kScales * kAdmParams, 0);
     if (int created = gpu.create_buffer(admParams, admParamValues.size() * sizeof(int32_t), Memory::device))
         return created;
     {   // scale 0's rows and workgroups across, the most of any scale
@@ -96,9 +108,9 @@ int vv_context::build_passes_v1()
         // (set 0 holds scale 2's bands only: rows of its width, not scale 0's)
         const int bandStride = set == 0 ? (((w + 1) / 2 + 1) / 2 + 1) / 2 : ((w + 1) / 2 + 1) / 2;
         const int outStride = (w + 1) / 2;
-        if (!v1_rfactors(options, scale, rfactorV1[scale]))
+        if (!v1_rfactors(options, scale, rfactors[scale]))
             return fail(-3, "VMAF v1: no contrast sensitivity table for this viewing distance and display height");
-        const float *rfactor = rfactorV1[scale];
+        const float *rfactor = rfactors[scale];
         uint32_t i_rfactor[3];
         if (scale == 0) {
             if (fabs(options.viewDistance * options.displayHeight - kAdmNormViewDist * kAdmRefDisplayHeight) < 1.0e-8 &&
@@ -256,7 +268,7 @@ int vv_context::build_passes_v1()
                                     constants, sizeof constants, chunks, groups(rows, kAdmBandRows));
                 if (!error && direct)
                     error = builder.per_slot(scored, slots, [&](Slot &slot) {
-                        return std::vector<Bound>{ slot_ref(slot), slot_dis(slot), Bound(&divTable), Bound(&admParams),
+                        return std::vector<Bound>{ env.slot_ref(slot), env.slot_dis(slot), Bound(&divTable), Bound(&admParams),
                                                    Bound(&acc), Bound(&bandsRef[1]), Bound(&bandsDis[1]),
                                                    Bound(&admPartial) };
                     });
@@ -276,13 +288,10 @@ int vv_context::build_passes_v1()
         inH = bh;
         inStride = bandStride;
     }
-    v1AdmEnd = scored.size();
     if (!error)
-        error = upload(admParams, admParamValues.data(), admParamValues.size() * sizeof(int32_t));
+        error = env.upload(admParams, admParamValues.data(), admParamValues.size() * sizeof(int32_t));
     return error;
 }
-
-namespace vv {
 
 // As libvmaf's CPU code (integer_adm.c): a scale's numerator from adm_cm /
 // i4_adm_cm's sums, with the noise weight the caller gives (0 for the
@@ -345,10 +354,9 @@ float v1_csf_den(const uint64_t *accum, int w, int h, int scale, const float rfa
 
 // As libvmaf's CPU code: integer_compute_adm's sums and extract()'s ADM3.
 // out: adm3, aim, adm2.
-void v1_adm(const vv_context &context, const uint64_t *slots, double out[3])
+void VmafV1Features::adm(const uint64_t *slots, int w, int h, double out[3]) const
 {
-    const V1Options &o = context.options;
-    int w = context.w, h = context.h;
+    const V1Options &o = options;
     const double numden_limit = 1e-10 * (w * h) / (1920.0 * 1080.0);
     double num = 0, den = 0, aim_num = 0;
     for (int scale = 0; scale < 4; ++scale) {
@@ -362,7 +370,7 @@ void v1_adm(const vv_context &context, const uint64_t *slots, double out[3])
             num_scale = 0.0f;
             aim_num_scale = 0.0f;
         } else {
-            den_scale = v1_csf_den(&slots[kSlotCsfDen + scale * 3], w, h, scale, context.rfactorV1[scale],
+            den_scale = v1_csf_den(&slots[kSlotCsfDen + scale * 3], w, h, scale, rfactors[scale],
                                    o.noiseWeight);
             num_scale = v1_cm(cm, w, h, scale, o.noiseWeight);
             aim_num_scale = v1_cm(aim, w, h, scale, 0.0);
@@ -384,6 +392,65 @@ void v1_adm(const vv_context &context, const uint64_t *slots, double out[3])
     out[0] = adm3 > o.minValue ? adm3 : o.minValue;
     out[1] = score_aim;
     out[2] = score;
+}
+
+// As libvmaf's flush() of integer_motion.c: motion2 and motion3 from all the frames' SAD scores.
+int VmafV1Features::features(const Blocks<FrameRecord> &records, unsigned w, unsigned h, double *out,
+                             unsigned frames) const
+{
+    const size_t count = records.size();
+    const V1Options &o = options;
+    const unsigned n = (unsigned)std::min<size_t>(frames, count);
+    const unsigned min_idx = o.fiveFrameWindow ? 2 : 1, stride = o.fiveFrameWindow ? 2 : 1;
+    std::vector<double> sad(count);
+    for (size_t i = 0; i < count; ++i) {
+        double score = 0.;
+        if (i >= min_idx) {
+            const double scaled = (double)records[i].sad / 256. / (w * h) * 1.0;  // motion_fps_weight
+            score = scaled < o.motionMax ? scaled : o.motionMax;
+        }
+        sad[i] = score;
+    }
+    // motion_blend() with the default blend factor 1: the score itself.
+    double stamp_value = 0.;
+    if (count > min_idx)
+        stamp_value = sad[min_idx] < o.motionMax ? sad[min_idx] : o.motionMax;
+    double prev_processed = 0.;
+    for (size_t i = 0; i < count; ++i) {
+        double motion2;
+        if (i < min_idx) {
+            motion2 = 0.;
+        } else {
+            const int lo_idx = (int)i - (int)(stride - 1);
+            const size_t hi_idx = i + 1;
+            if (hi_idx >= count) {
+                motion2 = sad[i];
+            } else if (lo_idx >= (int)min_idx) {
+                motion2 = sad[(size_t)lo_idx] < sad[hi_idx] ? sad[(size_t)lo_idx] : sad[hi_idx];
+            } else {
+                motion2 = sad[hi_idx];
+            }
+        }
+        double motion3;
+        if (i < min_idx) {
+            motion3 = stamp_value;
+            prev_processed = stamp_value;
+        } else {
+            const double processed = motion2 < o.motionMax ? motion2 : o.motionMax;
+            motion3 = o.movingAverage ? (processed + prev_processed) / 2.0 : processed;
+            prev_processed = processed;
+        }
+        if (i < n) {
+            double *row = out + i * 6;
+            row[0] = row[1] = row[2] = 0.0;
+            if (records[i].scored)
+                memcpy(row, records[i].v1Adm, sizeof records[i].v1Adm);
+            row[3] = motion3;
+            row[4] = motion2;
+            row[5] = sad[i];
+        }
+    }
+    return (int)count;
 }
 
 } // namespace vv

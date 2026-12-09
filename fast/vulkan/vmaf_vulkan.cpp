@@ -33,16 +33,17 @@
 // as the bundled libvmaf is: powf(), pow() and log2() in the score functions
 // then are the same functions as in libvmaf's own conversion of the sums.
 //
-// This file holds the C API (vv_*), the context's set-up (init) and its
-// teardown. The rest of the engine, by concern: vk_loader (Vulkan's
-// instance and function tables), device (VulkanDevice: the GPU's device,
-// its buffers and queue),
-// passes (pipelines, descriptor sets, passes), frame_slots (the frames in
-// flight, their way in, collect), recorder.cpp (a frame's GPU work),
-// submitter.cpp, profiler.cpp, and a file per feature: vmaf_features
-// (VMAF v0.6.1 and NEG), vmaf_v1_features, cambi_feature, speed_feature,
+// This file holds the C API (vv_*), the context's set-up (init, from
+// settings.h's flags and knobs) and its teardown. The rest of the engine, by
+// concern: vk_loader (Vulkan's instance and function tables), device
+// (VulkanDevice: the GPU's device, its buffers and queue), passes (pipelines,
+// descriptor sets, passes), frame_slots (the frames in flight, their way in,
+// collect), recorder.cpp (a frame's GPU work), submitter.cpp, profiler.cpp,
+// and a file per feature: vmaf_features (VMAF v0.6.1 and NEG: VmafFeatures),
+// vmaf_v1_features (VmafV1Features), cambi_feature, speed_feature,
 // ciede_ms_ssim, conversion.cpp (the HDR models' pictures) and pictures.cpp
-// (vv_pictures). context.h declares vv_context, which they all implement.
+// (vv_pictures). context.h declares vv_context, which owns them all; the
+// feature classes build their passes from what build_env.h's BuildEnv gives.
 #include "context.h"
 
 #define VV_EXPORT extern "C" __declspec(dllexport)
@@ -78,6 +79,33 @@ vv_context::~vv_context()
     // pool, the pipelines, last the command pool and the device)
 }
 
+// The VV_* knobs, as the routes they are applied to read them.
+vv::Tuning vv::Tuning::read()
+{
+    Tuning t;
+    auto on = [](const char *name, bool &knob) {
+        if (const char *text = getenv(name))
+            knob = strcmp(text, "0") != 0;
+    };
+    on("VV_ADM_FUSED", t.admFused);
+    on("VV_DIRECT_FRAMES", t.directFrames);
+    on("VV_BAR_FRAMES", t.barFrames);
+    on("VV_VIF_FUSED", t.vifFused);
+    on("VV_ADM_BOTH", t.admBoth);
+    on("VV_COMPUTE_QUEUE", t.computeOnlyQueue);
+    on("VV_SAMPLES16", t.samples16);
+    on("VV_SAMPLES8", t.samples8);
+    if (const char *text = getenv("VV_COPY_THREADS"))
+        t.copyThreads = (unsigned)std::clamp(atoi(text), 1, 16);
+    if (const char *text = getenv("VV_SUBGROUP"))
+        t.subgroups = text;
+    if (const char *file = getenv("VV_PIPELINE_STATS"))
+        t.pipelineStats = file;
+    if (const char *file = getenv("VV_GPU_TIME"))
+        t.gpuTimeFile = file;
+    return t;
+}
+
 int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int flags)
 {
     InstanceApi *api = instance_api();
@@ -90,25 +118,68 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     w = width;
     h = height;
     bpc = bitDepth;
+    const CreateFlags f = CreateFlags::decode(flags);
+    const Tuning tuning = Tuning::read();
 
     if (int error = gpu.select(api, deviceIndex))
         return error;
-    skip = (flags >> 16) & 7;
-    passLimit = (flags >> 20) & 0xFF;
-    shared = (flags >> 19) & 1;
+    skip = f.skip;
+    passLimit = f.passLimit;
+    shared = f.shared;
     // A decoder's pictures to be converted (vv_v1_convert): copied out of the
     // slots for the conversion, never read where they are.
-    convertsShared = shared && (flags >> 1) & 1;
-    pictures = shared && !convertsShared && (flags >> 2) & 1;  // (VMAF v1 only: decided below, once the device is made)
+    convertsShared = shared && f.convert;
+    pictures = shared && !convertsShared && f.pictures;  // (VMAF v1 only: decided below, once the device is made)
     DeviceRequest request;
     request.shared = shared;
-    request.nativeDouble = flags & 1;
+    request.nativeDouble = f.nativeDouble;
+    request.computeOnlyQueue = tuning.computeOnlyQueue;
+    request.samples16 = tuning.samples16;
+    request.samples8 = tuning.samples8;
+    request.pipelineStats = tuning.pipelineStats;
     if (int error = gpu.open(request))
         return error;
-    const DeviceApi &vk = gpu.vk;
-    const VkDevice device = gpu.device;
-    const VkPhysicalDeviceProperties &properties = gpu.properties;
-    const VkPhysicalDeviceMemoryProperties &memoryProperties = gpu.memoryProperties;
+    choose_subgroup_sizes(tuning);
+    choose_routes(f, tuning);
+
+    if (int error = builder.create_pool())
+        return error;
+    builder.unordered[0] = &picRef;
+    builder.unordered[1] = &picDis;
+    builder.unordered[2] = &divTable;
+    builder.unordered[3] = &vmaf.logTable;
+    builder.unordered[4] = &acc;
+    builder.pictures[0] = &picRef;
+    builder.pictures[1] = &picDis;
+    const VkDeviceSize stagingBytes = lay_out_staging();
+    if (int error = create_buffers())
+        return error;
+    if (int error = make_slots(f, stagingBytes))
+        return error;
+    // Timing tests (VV_GPU_TIME=<file>): the profiler's timestamps (vv_profile),
+    // and its report appended to the file when the context closes (~vv_context).
+    if (!tuning.gpuTimeFile.empty()) {
+        profiler.timeFile = tuning.gpuTimeFile;
+        if (int error = profiler.enable(frames, slots.size()))
+            return error;
+    }
+    if (int error = upload_tables())
+        return error;
+    if (int error = clear_buffers())
+        return error;
+    // VMAF v0.6.1's passes that read the frames where the slots' staging holds them (direct): a set each slot.
+    for (size_t i = 0; direct && !v1 && i < slots.size(); ++i)
+        builder.slotPictures.emplace_back(Bound(&slots[i].staging),
+                                          shared ? Bound(&dis_buffer(slots[i]), disOffset, VK_WHOLE_SIZE)
+                                                 : Bound(&slots[i].stagingDis));
+    if (int error = build_passes())
+        return error;
+    return compile_pipelines();
+}
+
+// The shaders' SIMD widths where the driver's choice is not the fastest, and VV_SUBGROUP's.
+void vv_context::choose_subgroup_sizes(const Tuning &tuning)
+{
     if (gpu.narrowSubgroup) {
         for (int shader : { kShader_cambi_cvalues_slide_16, kShader_cambi_cvalues_slide_24,
                             kShader_cambi_cvalues_slide, kShader_adm_fused_0_8,
@@ -125,7 +196,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     // 22.3 -> 33.0 pairs a second). The others at the driver's choice. Subgroup
     // operations are only integer sums here (the same in any order): the
     // width changes no sum.
-    if (gpu.subgroupSizeControl && properties.vendorID == 0x8086) {
+    if (gpu.subgroupSizeControl && gpu.properties.vendorID == 0x8086) {
         for (int i = 0; i < kShaderCount; ++i) {
             const char *name = shader_name(i);
             if (!strncmp(name, "adm_", 4))
@@ -135,14 +206,37 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
                 pipelines.subgroupSizes[i] = 16;
         }
     }
-    if (const char *text = getenv("VV_ADM_FUSED"))
-        admFused = strcmp(text, "0") != 0;
+    // For experiments: VV_SUBGROUP="shader=16,shader=8" or "*=16".
+    const std::string &spec = tuning.subgroups;
+    size_t at = 0;
+    while (at < spec.size()) {
+        size_t end = spec.find(',', at);
+        std::string item = spec.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        size_t equals = item.find('=');
+        if (equals != std::string::npos) {
+            std::string name = item.substr(0, equals);
+            uint32_t size = (uint32_t)atoi(item.c_str() + equals + 1);
+            for (int i = 0; i < kShaderCount; ++i)
+                if (name == "*" || name == shader_name(i))
+                    pipelines.subgroupSizes[i] = size;
+        }
+        if (end == std::string::npos)
+            break;
+        at = end + 1;
+    }
+}
+
+// The routes the frames and the passes take on this GPU: from the flags, the
+// GPU's kind and capabilities, and the knobs.
+void vv_context::choose_routes(const CreateFlags &f, const Tuning &tuning)
+{
+    const VkPhysicalDeviceProperties &properties = gpu.properties;
+    const VkPhysicalDeviceMemoryProperties &memoryProperties = gpu.memoryProperties;
     if (properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
         copier.threads = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
-    if (const char *text = getenv("VV_COPY_THREADS"))
-        copier.threads = (unsigned)std::clamp(atoi(text), 1, 16);
-    if (const char *text = getenv("VV_DIRECT_FRAMES"))
-        direct = strcmp(text, "0") != 0;
+    if (tuning.copyThreads)
+        copier.threads = tuning.copyThreads;
+    direct = tuning.directFrames;
     // Only where the staging memory is the GPU's own (an integrated GPU, or
     // barFrames): a discrete GPU's shaders would read system memory across
     // PCIe -- an RTX 5090's 4K pair took 13.6 ms of GPU time that way against
@@ -155,15 +249,14 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         const VkMemoryPropertyFlags bar = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
                                           | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         const VkDeviceSize frameBytes = (v1 ? 3ull : 2ull) * (((uint32_t)w * (bpc > 8 ? 2 : 1) + 3) & ~3u) * (uint32_t)h;
-        const VkDeviceSize needed = frameBytes * (VkDeviceSize)(((flags >> 8) & 0xFF) ? std::clamp((flags >> 8) & 0xFF, 1, 16) : 3);
+        const VkDeviceSize needed = frameBytes * (VkDeviceSize)f.slot_count();
         for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i) {
             const VkMemoryType &type = memoryProperties.memoryTypes[i];
             const VkDeviceSize heap = memoryProperties.memoryHeaps[type.heapIndex].size;
             if ((type.propertyFlags & bar) == bar && heap >= (1ull << 30) && needed * 8 <= heap)
                 barFrames = true;
         }
-        if (const char *text = getenv("VV_BAR_FRAMES"))
-            barFrames = barFrames && strcmp(text, "0") != 0;
+        barFrames = barFrames && tuning.barFrames;
     }
     // VMAF v1: read where they are, in the GPU's own memory, when a decoder
     // writes them (shared); host memory, which the GPU reads more slowly than
@@ -178,51 +271,25 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         barFrames = barFrames && direct;
     }
     gpu.uploadsInDeviceMemory = barFrames || gpu.integratedGpu;
-    if (const char *text = getenv("VV_VIF_FUSED"))
-        vifFused = strcmp(text, "0") != 0;
     // vif_fused adds up its group's sums with subgroup arithmetic (Vulkan
     // 1.1's, optional): without it, VIF's two passes.
-    vifFused = vifFused && gpu.subgroupSums;
-    if (const char *text = getenv("VV_ADM_BOTH"))
-        admBoth = strcmp(text, "0") != 0;
-    // For experiments: VV_SUBGROUP="shader=16,shader=8" or "*=16".
-    if (const char *text = getenv("VV_SUBGROUP")) {
-        std::string spec = text;
-        size_t at = 0;
-        while (at < spec.size()) {
-            size_t end = spec.find(',', at);
-            std::string item = spec.substr(at, end == std::string::npos ? std::string::npos : end - at);
-            size_t equals = item.find('=');
-            if (equals != std::string::npos) {
-                std::string name = item.substr(0, equals);
-                uint32_t size = (uint32_t)atoi(item.c_str() + equals + 1);
-                for (int i = 0; i < kShaderCount; ++i)
-                    if (name == "*" || name == shader_name(i))
-                        pipelines.subgroupSizes[i] = size;
-            }
-            if (end == std::string::npos)
-                break;
-            at = end + 1;
-        }
-    }
-    decoupleVariant = (flags >> 28) & 7;
-    admFused = admFused && admBoth && !v1 && !decoupleVariant && !passLimit;
+    vmaf.vifFused = tuning.vifFused && gpu.subgroupSums;
+    vmaf.admBoth = tuning.admBoth;
+    vmaf.decoupleVariant = f.decoupleVariant;
+    vmaf.admFused = tuning.admFused && vmaf.admBoth && !v1 && !vmaf.decoupleVariant && !passLimit;
 
     // The pictures from a decoder's textures: VMAF v1 at 8 or 10 bits (NV12,
     // P010), motion against the frame before (not the five-frame window).
-    pictures = pictures && v1 && (bpc == 8 || bpc == 10) && !options.fiveFrameWindow && gpu.memoryHandleProperties;
-    split = shared && !pictures && (flags >> 3) & 1;  // the pictures need no planes in the slots
+    pictures = pictures && v1 && (bpc == 8 || bpc == 10) && !vmafV1.options.fiveFrameWindow
+               && gpu.memoryHandleProperties;
+    split = shared && !pictures && f.split;  // the pictures need no planes in the slots
+}
 
-    if (int error = builder.create_pool())
-        return error;
-    builder.unordered[0] = &picRef;
-    builder.unordered[1] = &picDis;
-    builder.unordered[2] = &divTable;
-    builder.unordered[3] = &logTable;
-    builder.unordered[4] = &acc;
-    builder.pictures[0] = &picRef;
-    builder.pictures[1] = &picDis;
-
+// The frames' planes in a slot's staging buffer: their rows, the distorted
+// plane's place and (VMAF v1 from a decoder) the chroma planes'. Returns the
+// staging buffer's bytes.
+VkDeviceSize vv_context::lay_out_staging()
+{
     const uint32_t sampleBytes = bpc > 8 ? 2 : 1;
     strideBytes = ((uint32_t)w * sampleBytes + 3) & ~3u;
     planeBytes = strideBytes * (uint32_t)h;
@@ -247,32 +314,43 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     // decoder to import (at 4K they were 3 x 47 MB).
     if (pictures)
         stagingBytes = 4096;
+    return stagingBytes;
+}
+
+// The features' buffers, from one table in the order they are made (the
+// order is behaviour: a buffer takes the first memory type with room, and a
+// GPU's small mappable heap can run out). A buffer a context does not use
+// holds 4 bytes.
+int vv_context::create_buffers()
+{
     const VkDeviceSize pixels = (VkDeviceSize)w * h;
     const int w1 = (w + 1) / 2, h1 = (h + 1) / 2, w2 = (w1 + 1) / 2, h2 = (h1 + 1) / 2;
     const int rw1 = (w / 2 + 1) / 2, rh1 = (h / 2 + 1) / 2;
     const VkDeviceSize v0 = v1 ? 0 : 1, only1 = v1 ? 1 : 0;  // buffers one of the two uses hold 4 bytes in the other
     // VIF's vertical results: only the two-pass VIF writes them (vif_fused
     // keeps them in group memory) -- 166 MB at 4K.
-    const VkDeviceSize twoPass = vifFused && !gpu.nativeDouble ? 0 : 1;
+    const VkDeviceSize twoPass = vmaf.vifFused && !gpu.nativeDouble ? 0 : 1;
     // ADM's decoupled images: only the separate decouple and masking passes
     // write them -- adm_dcm keeps them in group memory (190 MB at 4K).
-    const VkDeviceSize decoupled = admFused ? 0 : 1;
+    const VkDeviceSize decoupled = vmaf.admFused ? 0 : 1;
     // VMAF v1 without motion or ADM (flag bits 16 and 18): the previous
     // reference and ADM's band images are not made (at 4K 16-bit, 33 and
     // about 30 MB).
     const VkDeviceSize prevUsed = v1 && (skip & 1) ? 0 : 1, bandsUsed = v1 && (skip & 4) ? 0 : 1;
+    VmafFeatures &m = vmaf;
+    Buffer (&picPrev)[2] = vmafV1.picPrev;
     struct { Buffer *buffer; VkDeviceSize bytes; } sized[] = {
         { &picRef, direct ? 4 : planeBytes }, { &picDis, direct ? 4 : planeBytes },
         // Motion's blur, 16-bit: two pixels a word.
-        { &blur[0], (VkDeviceSize)(w + 1) / 2 * h * 4 * v0 + 4 }, { &blur[1], (VkDeviceSize)(w + 1) / 2 * h * 4 * v0 + 4 },
-        { &vifTmp, pixels * 4 * kVifTmpWords * v0 * twoPass + 4 },
+        { &m.blur[0], (VkDeviceSize)(w + 1) / 2 * h * 4 * v0 + 4 }, { &m.blur[1], (VkDeviceSize)(w + 1) / 2 * h * 4 * v0 + 4 },
+        { &m.vifTmp, pixels * 4 * kVifTmpWords * v0 * twoPass + 4 },
         // vif_fused keeps both pictures' samples in rdRef (a word each position).
-        { &rdRef[0], (VkDeviceSize)w1 * h1 * 4 * v0 + 4 }, { &rdDis[0], (VkDeviceSize)w1 * h1 * 4 * v0 * twoPass + 4 },
-        { &rdRef[1], (VkDeviceSize)rw1 * rh1 * 4 * v0 + 4 }, { &rdDis[1], (VkDeviceSize)rw1 * rh1 * 4 * v0 * twoPass + 4 },
+        { &m.rdRef[0], (VkDeviceSize)w1 * h1 * 4 * v0 + 4 }, { &m.rdDis[0], (VkDeviceSize)w1 * h1 * 4 * v0 * twoPass + 4 },
+        { &m.rdRef[1], (VkDeviceSize)rw1 * rh1 * 4 * v0 + 4 }, { &m.rdDis[1], (VkDeviceSize)rw1 * rh1 * 4 * v0 * twoPass + 4 },
         // VMAF v1's previous reference, unless read from its slot (direct).
         { &picPrev[0], planeBytes * only1 * (direct ? 0 : 1) * prevUsed + 4 },
         { &picPrev[1], planeBytes * only1 * (direct ? 0 : 1) * prevUsed + 4 },
-        { &logTable, 16384 * 4 }, { &divTable, 65536 * 4 },
+        { &m.logTable, 16384 * 4 }, { &divTable, 65536 * 4 },
         // VMAF v0.6.1's: scales 0 and 2 two words a position at scale 0, 1 and 3
         // three. VMAF v1's ADM (adm_fused.slang): scale 2's bands at [0], as
         // wide as they are, and scale 1's or 3's at [1], four words a position.
@@ -280,34 +358,40 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         { &bandsDis[0], (v1 ? (VkDeviceSize)((w2 + 1) / 2) * ((h2 + 1) / 2) * 16 : (VkDeviceSize)w1 * h1 * 8) * bandsUsed + 4 },
         { &bandsRef[1], (VkDeviceSize)w2 * h2 * (v1 ? 16 : 12) * bandsUsed + 4 },
         { &bandsDis[1], (VkDeviceSize)w2 * h2 * (v1 ? 16 : 12) * bandsUsed + 4 },
-        { &bandsARef[0], (VkDeviceSize)w1 * h1 * 4 * v0 + 4 }, { &bandsADis[0], (VkDeviceSize)w1 * h1 * 4 * v0 + 4 },
-        { &bandsARef[1], (VkDeviceSize)w2 * h2 * 4 * v0 + 4 }, { &bandsADis[1], (VkDeviceSize)w2 * h2 * 4 * v0 + 4 },
+        { &m.bandsARef[0], (VkDeviceSize)w1 * h1 * 4 * v0 + 4 }, { &m.bandsADis[0], (VkDeviceSize)w1 * h1 * 4 * v0 + 4 },
+        { &m.bandsARef[1], (VkDeviceSize)w2 * h2 * 4 * v0 + 4 }, { &m.bandsADis[1], (VkDeviceSize)w2 * h2 * 4 * v0 + 4 },
         // VMAF v1 passes nothing between ADM's passes (adm_fused.slang).
-        { &admR, (VkDeviceSize)w1 * h1 * 16 * v0 * decoupled + 4 },
-        { &admA, (VkDeviceSize)w1 * h1 * 16 * v0 * decoupled + 4 },
-        { &admF, (VkDeviceSize)w1 * h1 * 16 * v0 * decoupled + 4 }, { &acc, kSlots * 8 },
-        { &admRB, (VkDeviceSize)w1 * h1 * 16 * v0 * (admBoth ? 1 : 0) * decoupled + 4 },
-        { &admAB, (VkDeviceSize)w1 * h1 * 16 * v0 * (admBoth ? 1 : 0) * decoupled + 4 },
-        { &admFB, (VkDeviceSize)w1 * h1 * 16 * v0 * (admBoth ? 1 : 0) * decoupled + 4 },
+        { &m.admR, (VkDeviceSize)w1 * h1 * 16 * v0 * decoupled + 4 },
+        { &m.admA, (VkDeviceSize)w1 * h1 * 16 * v0 * decoupled + 4 },
+        { &m.admF, (VkDeviceSize)w1 * h1 * 16 * v0 * decoupled + 4 }, { &acc, kSlots * 8 },
+        { &m.admRB, (VkDeviceSize)w1 * h1 * 16 * v0 * (m.admBoth ? 1 : 0) * decoupled + 4 },
+        { &m.admAB, (VkDeviceSize)w1 * h1 * 16 * v0 * (m.admBoth ? 1 : 0) * decoupled + 4 },
+        { &m.admFB, (VkDeviceSize)w1 * h1 * 16 * v0 * (m.admBoth ? 1 : 0) * decoupled + 4 },
         // Six 64-bit sums a row of contrast masking at each scale: at most its
         // band images' rows.
-        { &admRows[0], (VkDeviceSize)h1 * 6 * 8 * (admFused ? 1 : 0) + 4 },
-        { &admRows[1], (VkDeviceSize)h2 * 6 * 8 * (admFused ? 1 : 0) + 4 },
-        { &admRows[2], (VkDeviceSize)((h2 + 1) / 2) * 6 * 8 * (admFused ? 1 : 0) + 4 },
-        { &admRows[3], (VkDeviceSize)((h2 + 3) / 4) * 6 * 8 * (admFused ? 1 : 0) + 4 },
+        { &m.admRows[0], (VkDeviceSize)h1 * 6 * 8 * (m.admFused ? 1 : 0) + 4 },
+        { &m.admRows[1], (VkDeviceSize)h2 * 6 * 8 * (m.admFused ? 1 : 0) + 4 },
+        { &m.admRows[2], (VkDeviceSize)((h2 + 1) / 2) * 6 * 8 * (m.admFused ? 1 : 0) + 4 },
+        { &m.admRows[3], (VkDeviceSize)((h2 + 3) / 4) * 6 * 8 * (m.admFused ? 1 : 0) + 4 },
     };
     for (auto &entry : sized) {
         if (int error = gpu.create_buffer(*entry.buffer, entry.bytes, Memory::device))
             return error;
     }
+    return 0;
+}
 
-    const int depth = std::clamp((flags >> 8) & 0xFF, 1, 16);
-    slots.resize((size_t)(((flags >> 8) & 0xFF) ? depth : 3));
+// The frames in flight's slots: their command buffers, fences and buffers.
+int vv_context::make_slots(const CreateFlags &f, VkDeviceSize stagingBytes)
+{
+    const DeviceApi &vk = gpu.vk;
+    const VkDevice device = gpu.device;
+    slots.resize(f.slot_count());
     // VMAF v1 read where they are: the slots' pictures stay as long as the
     // frames after read them as their previous (staging()): a slot or two
     // more, for as many frames in flight.
     if (v1 && direct && !pictures)
-        slots.resize(std::min<size_t>(16, slots.size() + (options.fiveFrameWindow ? 2 : 1)));
+        slots.resize(std::min<size_t>(16, slots.size() + vmafV1.motion_lag()));
     std::vector<VkCommandBuffer> commands(slots.size());
     VkCommandBufferAllocateInfo allocate = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
     allocate.commandPool = gpu.commandPool;
@@ -315,6 +399,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     allocate.commandBufferCount = (uint32_t)slots.size();
     if (vk.vkAllocateCommandBuffers(device, &allocate, commands.data()) != VK_SUCCESS)
         return fail(-1, "vkAllocateCommandBuffers failed");
+    const bool apart = direct && !shared;  // VMAF v0.6.1's distorted plane in stagingDis (lay_out_staging)
     for (size_t i = 0; i < slots.size(); ++i) {
         Slot &slot = slots[i];
         slot.commands = commands[i];
@@ -329,22 +414,19 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         if (int error = gpu.create_buffer(slot.result, kSlots * 8, Memory::readback))
             return error;
     }
-    // Timing tests (VV_GPU_TIME=<file>): the profiler's timestamps (vv_profile),
-    // and its report appended to the file when the context closes (~vv_context).
-    if (const char *file = getenv("VV_GPU_TIME"); file && *file) {
-        profiler.timeFile = file;
-        if (int error = profiler.enable(frames, slots.size()))
-            return error;
-    }
-    // The tables, and zeros where a first frame reads before anything wrote:
-    // the previous blur (as the CUDA code's memset) and the band images.
+    return 0;
+}
+
+// The tables the passes read: VIF's logarithms and ADM's divisions.
+int vv_context::upload_tables()
+{
     std::vector<uint32_t> table(65536);
     for (uint32_t i = 0; i < 32768; ++i)
         table[i] = cuda_log_generate(32768 + i);  // log2(32768..65535) * 2048: values 30720..32768
     // Two entries a word (vif_stats.slang's log_generate).
     for (uint32_t i = 0; i < 16384; ++i)
         table[i] = table[2 * i] | (table[2 * i + 1] << 16);
-    if (int error = upload(logTable, table.data(), 16384 * 4))
+    if (int error = upload(vmaf.logTable, table.data(), 16384 * 4))
         return error;
     const float div_Q_factor = 1073741824;  // 2^30
     for (int i = -32768; i < 32768; ++i) {
@@ -353,30 +435,45 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         table[(size_t)(i + 32768)] = i == 0 ? 0 : v1 ? (uint32_t)(1073741824 / i)
                                                     : (uint32_t)(int32_t)(div_Q_factor / float(i));
     }
-    if (int error = upload(divTable, table.data(), 65536 * 4))
-        return error;
-    {
-        VkCommandBuffer cb = slots[0].commands;
-        VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vk.vkBeginCommandBuffer(cb, &begin);
-        for (Buffer *buffer : { &blur[0], &blur[1], &vifTmp, &rdRef[0], &rdDis[0], &rdRef[1], &rdDis[1],
-                                &bandsRef[0], &bandsDis[0], &bandsRef[1], &bandsDis[1], &bandsARef[0],
-                                &bandsADis[0], &bandsARef[1], &bandsADis[1], &admR, &admA, &admF,
-                                &admRB, &admAB, &admFB, &picPrev[0], &picPrev[1] })
-            vk.vkCmdFillBuffer(cb, buffer->buffer, 0, VK_WHOLE_SIZE, 0);
-        vk.vkEndCommandBuffer(cb);
-        if (gpu.run_now(cb) != VK_SUCCESS)
-            return fail(-1, "clearing the GPU buffers failed");
-    }
-    // VMAF v0.6.1's passes that read the frames where the slots' staging holds them (direct): a set each slot.
-    for (size_t i = 0; direct && !v1 && i < slots.size(); ++i)
-        builder.slotPictures.emplace_back(Bound(&slots[i].staging),
-                                          shared ? Bound(&dis_buffer(slots[i]), disOffset, VK_WHOLE_SIZE)
-                                                 : Bound(&slots[i].stagingDis));
-    if (int error = build_passes())
-        return error;
-    return compile_pipelines();
+    return upload(divTable, table.data(), 65536 * 4);
+}
+
+// Zeros where a first frame reads before anything wrote: the previous blur
+// (as the CUDA code's memset) and the band images.
+int vv_context::clear_buffers()
+{
+    const DeviceApi &vk = gpu.vk;
+    VmafFeatures &m = vmaf;
+    VkCommandBuffer cb = slots[0].commands;
+    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk.vkBeginCommandBuffer(cb, &begin);
+    for (Buffer *buffer : { &m.blur[0], &m.blur[1], &m.vifTmp, &m.rdRef[0], &m.rdDis[0], &m.rdRef[1], &m.rdDis[1],
+                            &bandsRef[0], &bandsDis[0], &bandsRef[1], &bandsDis[1], &m.bandsARef[0],
+                            &m.bandsADis[0], &m.bandsARef[1], &m.bandsADis[1], &m.admR, &m.admA, &m.admF,
+                            &m.admRB, &m.admAB, &m.admFB, &vmafV1.picPrev[0], &vmafV1.picPrev[1] })
+        vk.vkCmdFillBuffer(cb, buffer->buffer, 0, VK_WHOLE_SIZE, 0);
+    vk.vkEndCommandBuffer(cb);
+    if (gpu.run_now(cb) != VK_SUCCESS)
+        return fail(-1, "clearing the GPU buffers failed");
+    return 0;
+}
+
+BuildEnv vv_context::build_env()
+{
+    return BuildEnv{ gpu, builder, slots, w, h, bpc, strideBytes, planeBytes, disOffset, skip, direct, split,
+                     pictures, picRef, picDis, acc, divTable, bandsRef, bandsDis, motion, scored,
+                     [this](Buffer &target, const void *data, size_t bytes) { return upload(target, data, bytes); } };
+}
+
+// VMAF v0.6.1's and NEG's passes, or VMAF v1's.
+int vv_context::build_passes()
+{
+    if (!v1)
+        return vmaf.build(build_env());
+    const int error = vmafV1.build(build_env());
+    v1AdmEnd = scored.size();  // (scored holds VMAF v1's ADM passes only, until CAMBI's: vv_v1_cambi)
+    return error;
 }
 
 // --------------------------------------------------------------------- API
@@ -924,37 +1021,7 @@ VV_EXPORT int vv_profile_text(vv_context *context, char *out, int bytes)
 // the frame was scored, 0 when only its motion was (the others are 0 then).
 VV_EXPORT int vv_features(vv_context *context, unsigned index, double *out)
 {
-    const Blocks<FrameRecord> &records = context->records;
-    if (index >= records.size())
-        return fail(-3, "no such frame");
-    const unsigned w = (unsigned)context->w, h = (unsigned)context->h;
-    for (int i = 0; i < kFeatures; ++i)
-        out[i] = 0.0;
-    // As libvmaf (integer_motion_cuda.c): the first frame's motion is 0, and
-    // motion2 is the lesser of a frame's motion and the next frame's.
-    auto motion = [&](unsigned frame) {
-        return frame == 0 ? 0.0 : normalize_and_scale_sad(records[frame].sad, w, h);
-    };
-    const double own = motion(index);
-    out[kMotion] = own;
-    if (index == 0) {
-        out[kMotion2] = 0.0;
-    } else if (index + 1 < records.size()) {
-        const double next = motion(index + 1);
-        out[kMotion2] = own < next ? own : next;
-    } else {
-        out[kMotion2] = own;
-    }
-    const FrameRecord &frame = records[index];
-    if (!frame.scored)
-        return 0;
-    for (int scale = 0; scale < kScales; ++scale) {
-        out[kVifScale0 + scale] = frame.vif[0][scale];
-        out[kVifScale0Neg + scale] = frame.vif[1][scale];
-    }
-    out[kAdm2] = frame.adm[0];
-    out[kAdm2Neg] = frame.adm[1];
-    return 1;
+    return VmafFeatures::features(context->records, index, (unsigned)context->w, (unsigned)context->h, out);
 }
 
 // A frame's raw sums (kSlots 64-bit values), for tests: kept for the first
@@ -977,10 +1044,11 @@ VV_EXPORT const char *vv_device_name(vv_context *context) { return context->gpu.
 // 13 bandsARef[0], 14 bandsADis[0], 15 bandsARef[1], 16 bandsADis[1]. 3-6 hold h, v, d (adm_hvd).
 VV_EXPORT int vv_read_buffer(vv_context *context, int which, void *out, uint64_t bytes)
 {
-    Buffer *all[] = { &context->admR, &context->admA, &context->admF, &context->bandsRef[0], &context->bandsDis[0],
-                      &context->bandsRef[1], &context->bandsDis[1], &context->vifTmp, &context->divTable,
-                      &context->logTable, &context->admRB, &context->admAB, &context->admFB,
-                      &context->bandsARef[0], &context->bandsADis[0], &context->bandsARef[1], &context->bandsADis[1] };
+    VmafFeatures &m = context->vmaf;
+    Buffer *all[] = { &m.admR, &m.admA, &m.admF, &context->bandsRef[0], &context->bandsDis[0],
+                      &context->bandsRef[1], &context->bandsDis[1], &m.vifTmp, &context->divTable,
+                      &m.logTable, &m.admRB, &m.admAB, &m.admFB,
+                      &m.bandsARef[0], &m.bandsADis[0], &m.bandsARef[1], &m.bandsADis[1] };
     if (which < 0 || which >= (int)(sizeof all / sizeof all[0]))
         return fail(-3, "no such buffer");
     if (int error = context->collect(context->slots[0]))  // slot 0's command buffer: not while its frame is in flight
@@ -1031,7 +1099,7 @@ VV_EXPORT int vv_create_v1_ex(vv_context **out, int device, int width, int heigh
         return fail(-3, "VMAF v1: fewer options than its nine");
     vv_context *context = new vv_context();
     context->v1 = true;
-    V1Options &o = context->options;
+    V1Options &o = context->vmafV1.options;
     o.viewDistance = options[0];
     o.displayHeight = (int)options[1];
     o.csfMode = (int)options[2];
@@ -1060,59 +1128,5 @@ VV_EXPORT int vv_create_v1_ex(vv_context **out, int device, int width, int heigh
 // derives it from all the frames' SAD scores. Returns the number of frames.
 VV_EXPORT int vv_features_v1(vv_context *context, double *out, unsigned frames)
 {
-    const Blocks<FrameRecord> &records = context->records;
-    const size_t count = records.size();
-    const V1Options &o = context->options;
-    const unsigned n = (unsigned)std::min<size_t>(frames, count);
-    const unsigned w = (unsigned)context->w, h = (unsigned)context->h;
-    const unsigned min_idx = o.fiveFrameWindow ? 2 : 1, stride = o.fiveFrameWindow ? 2 : 1;
-    std::vector<double> sad(count);
-    for (size_t i = 0; i < count; ++i) {
-        double score = 0.;
-        if (i >= min_idx) {
-            const double scaled = (double)records[i].sad / 256. / (w * h) * 1.0;  // motion_fps_weight
-            score = scaled < o.motionMax ? scaled : o.motionMax;
-        }
-        sad[i] = score;
-    }
-    // motion_blend() with the default blend factor 1: the score itself.
-    double stamp_value = 0.;
-    if (count > min_idx)
-        stamp_value = sad[min_idx] < o.motionMax ? sad[min_idx] : o.motionMax;
-    double prev_processed = 0.;
-    for (size_t i = 0; i < count; ++i) {
-        double motion2;
-        if (i < min_idx) {
-            motion2 = 0.;
-        } else {
-            const int lo_idx = (int)i - (int)(stride - 1);
-            const size_t hi_idx = i + 1;
-            if (hi_idx >= count) {
-                motion2 = sad[i];
-            } else if (lo_idx >= (int)min_idx) {
-                motion2 = sad[(size_t)lo_idx] < sad[hi_idx] ? sad[(size_t)lo_idx] : sad[hi_idx];
-            } else {
-                motion2 = sad[hi_idx];
-            }
-        }
-        double motion3;
-        if (i < min_idx) {
-            motion3 = stamp_value;
-            prev_processed = stamp_value;
-        } else {
-            const double processed = motion2 < o.motionMax ? motion2 : o.motionMax;
-            motion3 = o.movingAverage ? (processed + prev_processed) / 2.0 : processed;
-            prev_processed = processed;
-        }
-        if (i < n) {
-            double *row = out + i * 6;
-            row[0] = row[1] = row[2] = 0.0;
-            if (records[i].scored)
-                memcpy(row, records[i].v1Adm, sizeof records[i].v1Adm);
-            row[3] = motion3;
-            row[4] = motion2;
-            row[5] = sad[i];
-        }
-    }
-    return (int)count;
+    return context->vmafV1.features(context->records, (unsigned)context->w, (unsigned)context->h, out, frames);
 }

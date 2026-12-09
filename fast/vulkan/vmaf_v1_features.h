@@ -9,7 +9,8 @@
 
 #include <stdint.h>
 
-struct vv_context;
+#include "build_env.h"
+#include "frame_records.h"
 
 namespace vv {
 
@@ -27,7 +28,29 @@ struct V1Options {
     bool movingAverage = false;
 };
 
-// A scored frame's adm3, aim and adm2 from its sums.
-void v1_adm(const vv_context &context, const uint64_t *slots, double out[3]);
+// VMAF v1's motion3 and ADM3 as libvmaf's CPU code calculates them
+// (integer_motion.c, integer_adm.c): the options, the buffers only their
+// passes use, the passes, and the features from the sums.
+struct VmafV1Features {
+    V1Options options;
+    // Frame i's reference, kept in picPrev[i % 2] once the frame is done, as
+    // the next frames' previous one (motion); not made where the passes read
+    // it in its slot (direct).
+    Buffer picPrev[2];
+    float rfactors[kScales][3] = {};  // each scale's contrast sensitivity factors (h, v, d)
+    // adm_fused.slang's parameters per scale (kAdmParams words each).
+    // adm_fused.slang's BAND (scale 0's; 16 at the others, which are small) and OWN.
+    enum { kAdmParams = 56, kAdmBandRows = 32, kAdmBandRowsSmall = 8, kAdmOwnColumns = 126 };
+    Buffer admParams, admPartial;
+
+    // How many frames before a frame its motion's previous reference is: 2 in the five-frame window, else 1.
+    unsigned motion_lag() const { return options.fiveFrameWindow ? 2u : 1u; }
+    // Motion's passes (by frame parity) into env.motion, ADM's into env.scored (none with flag bit 18).
+    int build(const BuildEnv &env);
+    // A scored frame's adm3, aim and adm2 from its sums, for a w x h picture.
+    void adm(const uint64_t *slots, int w, int h, double out[3]) const;
+    // Every frame's features (vv_features_v1: six doubles each) from their records; the number of frames.
+    int features(const Blocks<FrameRecord> &records, unsigned w, unsigned h, double *out, unsigned frames) const;
+};
 
 } // namespace vv

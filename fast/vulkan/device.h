@@ -39,6 +39,10 @@ enum class Memory {
 struct DeviceRequest {
     bool shared = false;        // its frames from a decoder on this GPU (vv_create's flag bit 19)
     bool nativeDouble = false;  // the GPU's double where it has one (flag bit 0)
+    // The knobs (Tuning) of the device's choices: a compute queue without graphics, 16- and 8-bit samples in the
+    // shaders where the GPU has them, and VV_PIPELINE_STATS' file.
+    bool computeOnlyQueue = true, samples16 = true, samples8 = true;
+    std::string pipelineStats;
 };
 
 struct VulkanDevice {
