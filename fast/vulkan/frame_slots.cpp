@@ -7,31 +7,38 @@
 // The frames in flight: their way in, and their sums read back.
 #include "context.h"
 
+// A frame's results, once the GPU is done with it: its sums read, its
+// scores into its record (the CPU's parts handed to the pools).
 int vv_context::collect(Slot &slot)
 {
-    const DeviceApi &vk = gpu.vk;
     if (!slot.busy)
         return 0;
-    const double waitStart = profile ? now_ns() : 0.0;
-    if (submitter.joinable()) {  // its fence signals only once the submit thread has submitted it
-        std::unique_lock<std::mutex> lock(submitMutex);
-        const bool submitted = submitDone.wait_for(lock, std::chrono::seconds(60), [&] {
-            return !slot.queued || !submitError.empty();
-        });
-        if (!submitError.empty()) {
+    if (int error = wait_frame(slot))
+        return error;
+    profiler.read((size_t)(&slot - slots.data()));
+    uint64_t sums[kSlots];
+    read_sums(slot, sums);
+    const unsigned cambiPooledScales = hand_off_cambi(slot, sums);
+    score_frame(slot, sums, cambiPooledScales);
+    if (speed && slot.scored)  // est_params on the pool's threads, from a copy of the planes
+        speedPool.submit(slot.index, (const float *)slot.speedKeep.mapped);
+    return 0;
+}
+
+// Until the slot's frame is done on the GPU: submitted (by the submit thread,
+// when it runs), then its fence signalled, and reset for the next.
+int vv_context::wait_frame(Slot &slot)
+{
+    const DeviceApi &vk = gpu.vk;
+    const double waitStart = profiler.cpu_start();
+    if (submitter.running()) {  // its fence signals only once the submit thread has submitted it
+        if (int error = submitter.wait_submitted((size_t)(&slot - slots.data()))) {
             failed = true;
-            return fail(-5, submitError);
-        }
-        if (!submitted) {
-            failed = true;
-            return fail(-5, "the decoder did not copy a frame in 60 seconds");
+            return error;
         }
     }
     VkResult result = vk.vkWaitForFences(gpu.device, 1, &slot.fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
-    if (profile) {
-        cpuNs[kCpuWait] += now_ns() - waitStart;
-        ++cpuCount[kCpuWait];
-    }
+    profiler.cpu_add(Profiler::kCpuWait, waitStart);
     slot.busy = false;
     if (result != VK_SUCCESS) {
         failed = true;
@@ -39,32 +46,24 @@ int vv_context::collect(Slot &slot)
                                              : "the GPU failed (" + std::to_string(result) + ")");
     }
     vk.vkResetFences(gpu.device, 1, &slot.fence);
-    if (profile) {
-        const size_t s = (size_t)(&slot - slots.data());
-        const std::vector<int> &labels = slotLabels[s];
-        std::vector<uint64_t> stamps(labels.size() + 1);
-        if (!labels.empty() &&
-            vk.vkGetQueryPoolResults(gpu.device, queryPool, (uint32_t)(s * kQueriesPerSlot), (uint32_t)stamps.size(),
-                                     stamps.size() * 8, stamps.data(), 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            profilePairNs += (double)(stamps[labels.size()] - stamps[0]) * timestampNs;
-            ++profilePairs;
-            profileFirst = profilePairs == 1 ? stamps[0] : std::min(profileFirst, stamps[0]);
-            profileLast = std::max(profileLast, stamps[labels.size()]);
-            for (size_t i = 0; i < labels.size(); ++i) {
-                gpuNs[labels[i]] += (double)(stamps[i + 1] - stamps[i]) * timestampNs;
-                ++gpuCount[labels[i]];
-            }
-        }
-    }
-    uint64_t sums[kSlots];
+    return 0;
+}
+
+// The frame's sums from its slot's result buffer (and the first frames' kept for vv_sums).
+void vv_context::read_sums(const Slot &slot, uint64_t sums[kSlots])
+{
     const uint32_t *words = (const uint32_t *)slot.result.mapped;
     for (int i = 0; i < kSlots; ++i)
         sums[i] = (uint64_t)words[2 * i] | ((uint64_t)words[2 * i + 1] << 32);
     if (slot.index < rawSums.size())
-        memcpy(rawSums[slot.index].data(), sums, sizeof sums);
-    // The scales whose top k the GPU could not sum exactly (bits): spatial_pooling
-    // on the CPU, on cambiPool's threads, from a copy of their c-values; the pool
-    // works out the frame's score, which flush() puts into its record.
+        memcpy(rawSums[slot.index].data(), sums, kSlots * sizeof(uint64_t));
+}
+
+// The scales whose top k the GPU could not sum exactly (bits): spatial_pooling
+// on the CPU, on cambiPool's threads, from a copy of their c-values; the pool
+// works out the frame's score, which flush() puts into its record.
+unsigned vv_context::hand_off_cambi(const Slot &slot, const uint64_t sums[kSlots])
+{
     unsigned cambiPooledScales = 0;
     if (cambi && slot.scored) {
         for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
@@ -73,7 +72,7 @@ int vv_context::collect(Slot &slot)
         }
     }
     if (cambiPooledScales) {
-        const double copyStart = profile ? now_ns() : 0.0;
+        const double copyStart = profiler.cpu_start();
         std::vector<float> values = cambiPool.buffer();
         const float *kept = (const float *)slot.cambiKeep.mapped;
         for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
@@ -83,34 +82,35 @@ int vv_context::collect(Slot &slot)
             }
         }
         cambiPool.submit(slot.index, sums, cambiPooledScales, std::move(values));
-        if (profile) {
-            cpuNs[kCpuCambiCopy] += now_ns() - copyStart;
-            ++cpuCount[kCpuCambiCopy];
-        }
+        profiler.cpu_add(Profiler::kCpuCambiCopy, copyStart);
     }
+    return cambiPooledScales;
+}
+
+// The frame's record: its motion, and a scored frame's features from the sums.
+void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlots], unsigned cambiPooledScales)
+{
     FrameRecord &frame = records[slot.index];
     frame.sad = sums[kSlotSad];
     frame.scored = slot.scored ? 1 : 0;
-    if (slot.scored) {  // the options all of this reads are fixed before the first frame
-        for (int limit = 0; limit < 2; ++limit) {
-            double vif[kScales];
-            vif_scores(sums, limit, vif);
-            for (int scale = 0; scale < kScales; ++scale)
-                frame.vif[limit][scale] = (float)vif[scale];  // exact: each is a float quotient
-            frame.adm[limit] = adm_score(sums, limit, (unsigned)w, (unsigned)h);
-        }
-        if (!(v1 && (skip & 4)))  // (VMAF v1 without ADM: no ADM passes, v1AdmEnd 0)
-            v1_adm(*this, sums, frame.v1Adm);
-        if (cambi && !cambiPooledScales)
-            frame.cambiError = (int8_t)cambi_score(sums, nullptr, 0, frame.cambi);
-        if (ciede)  // ciede.c's: 45 - 20 log10 of the mean dE00 (+inf for identical pictures, as there)
-            frame.ciede = 45.0 - 20.0 * log10((double)sums[kSlotCiede] * (1.0 / 1048576.0) / ((double)w * h));
-        for (int plane = 0; plane < msSsimPlanes; ++plane)
-            frame.msSsim[plane] = ms_ssim_score(sums, plane, msSsimSize[plane]);
+    if (!slot.scored)
+        return;
+    // (the options all of this reads are fixed before the first frame)
+    for (int limit = 0; limit < 2; ++limit) {
+        double vif[kScales];
+        vif_scores(sums, limit, vif);
+        for (int scale = 0; scale < kScales; ++scale)
+            frame.vif[limit][scale] = (float)vif[scale];  // exact: each is a float quotient
+        frame.adm[limit] = adm_score(sums, limit, (unsigned)w, (unsigned)h);
     }
-    if (speed && slot.scored)  // est_params on the pool's threads, from a copy of the planes
-        speedPool.submit(slot.index, (const float *)slot.speedKeep.mapped);
-    return 0;
+    if (!(v1 && (skip & 4)))  // (VMAF v1 without ADM: no ADM passes, v1AdmEnd 0)
+        v1_adm(*this, sums, frame.v1Adm);
+    if (cambi && !cambiPooledScales)
+        frame.cambiError = (int8_t)cambi_score(sums, nullptr, 0, frame.cambi);
+    if (ciede)  // ciede.c's: 45 - 20 log10 of the mean dE00 (+inf for identical pictures, as there)
+        frame.ciede = 45.0 - 20.0 * log10((double)sums[kSlotCiede] * (1.0 / 1048576.0) / ((double)w * h));
+    for (int plane = 0; plane < msSsimPlanes; ++plane)
+        frame.msSsim[plane] = ms_ssim_score(sums, plane, msSsimSize[plane]);
 }
 
 // The next frame pair's two luma planes in the memory the GPU reads them
@@ -143,14 +143,14 @@ int vv_context::staging(uint8_t **ref, uint8_t **dis)
     return 0;
 }
 
-// Rows [rows * part / copyThreads, rows * (part + 1) / copyThreads) of each
-// plane of copyJob.
-void vv_context::copy_part(unsigned part)
+// Rows [rows * part / threads, rows * (part + 1) / threads) of each plane of
+// the job.
+void PlaneCopier::copy_part(unsigned part)
 {
-    for (int index = 0; index < copyJob.count; ++index) {
-        const CopyPlane &plane = copyJob.planes[index];
-        const uint32_t y0 = (uint32_t)((uint64_t)plane.rows * part / copyThreads);
-        const uint32_t y1 = (uint32_t)((uint64_t)plane.rows * (part + 1) / copyThreads);
+    for (int index = 0; index < job.count; ++index) {
+        const CopyPlane &plane = job.planes[index];
+        const uint32_t y0 = (uint32_t)((uint64_t)plane.rows * part / threads);
+        const uint32_t y1 = (uint32_t)((uint64_t)plane.rows * (part + 1) / threads);
         if (y1 <= y0)
             continue;
         uint8_t *to = plane.to + (size_t)y0 * plane.toStride;
@@ -166,47 +166,59 @@ void vv_context::copy_part(unsigned part)
     }
 }
 
-// copyJob's planes copied: split by rows among copyThreads threads (the
-// caller's and the copiers, started the first time).
-void vv_context::copy_planes()
+void PlaneCopier::run()
 {
-    if (copiers.empty() && copyThreads > 1) {
+    if (copiers.empty() && threads > 1) {
         try {
-            for (unsigned part = 1; part < copyThreads; ++part)
-                copiers.emplace_back(&vv_context::copier, this, part);
+            for (unsigned part = 1; part < threads; ++part)
+                copiers.emplace_back(&PlaneCopier::copier, this, part);
         } catch (const std::system_error &) {
-            copyThreads = (unsigned)copiers.size() + 1;  // the parts the threads made take
+            threads = (unsigned)copiers.size() + 1;  // the parts the threads made take
         }
     }
     if (!copiers.empty()) {
         {
-            std::lock_guard<std::mutex> lock(copyMutex);
-            ++copyGeneration;
-            copyPending = (unsigned)copiers.size();
+            std::lock_guard<std::mutex> lock(mutex);
+            ++generation;
+            pending = (unsigned)copiers.size();
         }
-        copyStart.notify_all();
+        start.notify_all();
     }
     copy_part(0);
     if (!copiers.empty()) {
-        std::unique_lock<std::mutex> lock(copyMutex);
-        copyDone.wait(lock, [&] { return copyPending == 0; });
+        std::unique_lock<std::mutex> lock(mutex);
+        done.wait(lock, [&] { return pending == 0; });
     }
 }
 
-void vv_context::copier(unsigned part)
+void PlaneCopier::stop()
+{
+    if (copiers.empty())
+        return;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        quit = true;
+    }
+    start.notify_all();
+    for (std::thread &thread : copiers)
+        thread.join();
+    copiers.clear();
+}
+
+void PlaneCopier::copier(unsigned part)
 {
     unsigned seen = 0;
-    std::unique_lock<std::mutex> lock(copyMutex);
+    std::unique_lock<std::mutex> lock(mutex);
     for (;;) {
-        copyStart.wait(lock, [&] { return copyQuit || copyGeneration != seen; });
-        if (copyQuit)
+        start.wait(lock, [&] { return quit || generation != seen; });
+        if (quit)
             return;
-        seen = copyGeneration;
+        seen = generation;
         lock.unlock();
         copy_part(part);
         lock.lock();
-        if (--copyPending == 0)
-            copyDone.notify_one();
+        if (--pending == 0)
+            done.notify_one();
     }
 }
 
@@ -219,18 +231,16 @@ int vv_context::submit(const uint8_t *ref, ptrdiff_t refStride, const uint8_t *d
         return fail(-3, "this context converts its pictures: they go in with vv_submit_v1");
     if (int error = staging(&targets[0], &targets[1]))
         return error;
-    const double copyBegun = profile ? now_ns() : 0.0;
+    const double copyBegun = profiler.cpu_start();
     const size_t rowBytes = (size_t)w * (bpc > 8 ? 2 : 1);
-    copyJob.count = 0;
+    PlaneCopier::Job &job = copier.job;
+    job.count = 0;
     if (reference_read())
-        copyJob.planes[copyJob.count++] = { targets[0], strideBytes, ref, refStride, rowBytes, (uint32_t)h };
+        job.planes[job.count++] = { targets[0], strideBytes, ref, refStride, rowBytes, (uint32_t)h };
     if (score)
-        copyJob.planes[copyJob.count++] = { targets[1], strideBytes, dis, disStride, rowBytes, (uint32_t)h };
-    copy_planes();
-    if (profile) {
-        cpuNs[kCpuCopy] += now_ns() - copyBegun;
-        ++cpuCount[kCpuCopy];
-    }
+        job.planes[job.count++] = { targets[1], strideBytes, dis, disStride, rowBytes, (uint32_t)h };
+    copier.run();
+    profiler.cpu_add(Profiler::kCpuCopy, copyBegun);
     return commit(score);
 }
 
@@ -258,12 +268,13 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
     uint8_t *targets[2];
     if (int error = staging(&targets[0], &targets[1]))
         return error;
-    const double copyStart = profile ? now_ns() : 0.0;
-    // The planes copied as VMAF v0.6.1's are, on copyThreads threads (one
+    const double copyStart = profiler.cpu_start();
+    // The planes copied as VMAF v0.6.1's are, on the copier's threads (one
     // thread held VMAF v1 from system memory to its copying speed: RTX 5090,
     // 4K 10-bit, about 420 frame pairs a second).
     const size_t sampleBytes = bpc > 8 ? 2 : 1;
-    copyJob.count = 0;
+    PlaneCopier::Job &job = copier.job;
+    job.count = 0;
     if (converting) {
         // The source pictures into the slot's part of convertSource, rows
         // packed: commit converts them into picRef, picDis and the chroma.
@@ -272,37 +283,33 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
         for (int side = 0; side < (score ? 2 : 1); ++side) {
             const ConvertSide &c = convertSides[side];
             for (int p = 0; p < 3; ++p)
-                copyJob.planes[copyJob.count++] = { base + c.planeOffset[p], (uint32_t)c.planeW[p] * 2,
-                                                    planes[3 * side + p], strides[3 * side + p],
-                                                    (size_t)c.planeW[p] * 2, c.planeH[p] };
+                job.planes[job.count++] = { base + c.planeOffset[p], (uint32_t)c.planeW[p] * 2,
+                                            planes[3 * side + p], strides[3 * side + p], (size_t)c.planeW[p] * 2,
+                                            c.planeH[p] };
         }
     } else {
-        copyJob.planes[copyJob.count++] = { targets[0], strideBytes, planes[0], strides[0], (size_t)w * sampleBytes,
-                                            (uint32_t)h };
+        job.planes[job.count++] = { targets[0], strideBytes, planes[0], strides[0], (size_t)w * sampleBytes,
+                                    (uint32_t)h };
         if (score)
-            copyJob.planes[copyJob.count++] = { targets[1], strideBytes, planes[3], strides[3],
-                                                (size_t)w * sampleBytes, (uint32_t)h };
+            job.planes[job.count++] = { targets[1], strideBytes, planes[3], strides[3], (size_t)w * sampleBytes,
+                                        (uint32_t)h };
     }
     if (speed && score && !converting) {
         uint8_t *chroma = (uint8_t *)pending->speedChroma.mapped;
         const int order[4] = { 1, 2, 4, 5 };  // ref U, ref V, dis U, dis V
         for (int i = 0; i < 4; ++i)
-            copyJob.planes[copyJob.count++] = { chroma + (size_t)i * chromaPlaneBytes, chromaStrideBytes,
-                                                planes[order[i]], strides[order[i]], chromaW * sampleBytes,
-                                                chromaH };
+            job.planes[job.count++] = { chroma + (size_t)i * chromaPlaneBytes, chromaStrideBytes,
+                                        planes[order[i]], strides[order[i]], chromaW * sampleBytes, chromaH };
     }
     if (chroma_copied() && score) {
         uint8_t *chroma = (uint8_t *)pending->ciedeChroma.mapped;
         const int order[4] = { 1, 2, 4, 5 };  // ref U, ref V, dis U, dis V
         for (int i = 0; i < 4; ++i)
-            copyJob.planes[copyJob.count++] = { chroma + (size_t)i * ciedePlaneBytes, ciedeStrideBytes,
-                                                planes[order[i]], strides[order[i]], ciedeW * sampleBytes, ciedeH };
+            job.planes[job.count++] = { chroma + (size_t)i * ciedePlaneBytes, ciedeStrideBytes,
+                                        planes[order[i]], strides[order[i]], ciedeW * sampleBytes, ciedeH };
     }
-    copy_planes();
-    if (profile) {
-        cpuNs[kCpuCopy] += now_ns() - copyStart;
-        ++cpuCount[kCpuCopy];
-    }
+    copier.run();
+    profiler.cpu_add(Profiler::kCpuCopy, copyStart);
     return commit(score);
 }
 

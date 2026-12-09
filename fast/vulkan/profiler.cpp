@@ -5,9 +5,14 @@
 // LICENSE at the root of this repository.
 //
 // Profiling: the GPU's time per pass, the CPU's per step (vv_profile).
-#include "context.h"
+#include "profiler.h"
 
-double vv_context::now_ns() const
+#include <algorithm>
+#include <cstdio>
+
+namespace vv {
+
+double now_ns()
 {
     static const double period = [] {
         LARGE_INTEGER frequency;
@@ -19,10 +24,15 @@ double vv_context::now_ns() const
     return (double)counter.QuadPart * period;
 }
 
-int vv_context::enable_profile()
+Profiler::~Profiler()
 {
-    const DeviceApi &vk = gpu.vk;
-    if (frames || profile)
+    if (pool)
+        gpu.vk.vkDestroyQueryPool(gpu.device, pool, nullptr);
+}
+
+int Profiler::enable(unsigned frames, size_t slots)
+{
+    if (frames || enabled)
         return fail(-3, "profiling is started before the first frame");
     VkPhysicalDeviceProperties properties;
     gpu.api->vkGetPhysicalDeviceProperties(gpu.physical, &properties);
@@ -35,10 +45,62 @@ int vv_context::enable_profile()
     timestampNs = properties.limits.timestampPeriod;
     VkQueryPoolCreateInfo info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
     info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    info.queryCount = (uint32_t)(kQueriesPerSlot * slots.size());
-    if (vk.vkCreateQueryPool(gpu.device, &info, nullptr, &queryPool) != VK_SUCCESS)
+    info.queryCount = (uint32_t)(kQueriesPerSlot * slots);
+    if (gpu.vk.vkCreateQueryPool(gpu.device, &info, nullptr, &pool) != VK_SUCCESS)
         return fail(-1, "vkCreateQueryPool failed");
-    slotLabels.assign(slots.size(), {});
-    profile = true;
+    slotLabels.assign(slots, {});
+    enabled = true;
     return 0;
 }
+
+void Profiler::begin(VkCommandBuffer commands, size_t slot)
+{
+    if (!enabled)
+        return;
+    const uint32_t base = (uint32_t)(slot * kQueriesPerSlot);
+    slotLabels[slot].clear();
+    gpu.vk.vkCmdResetQueryPool(commands, pool, base, kQueriesPerSlot);
+    gpu.vk.vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, base);
+}
+
+void Profiler::read(size_t slot)
+{
+    if (!enabled)
+        return;
+    const std::vector<int> &labels = slotLabels[slot];
+    std::vector<uint64_t> stamps(labels.size() + 1);
+    if (!labels.empty() &&
+        gpu.vk.vkGetQueryPoolResults(gpu.device, pool, (uint32_t)(slot * kQueriesPerSlot), (uint32_t)stamps.size(),
+                                     stamps.size() * 8, stamps.data(), 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        pairNs += (double)(stamps[labels.size()] - stamps[0]) * timestampNs;
+        ++pairs;
+        first = pairs == 1 ? stamps[0] : std::min(first, stamps[0]);
+        last = std::max(last, stamps[labels.size()]);
+        for (size_t i = 0; i < labels.size(); ++i) {
+            gpuNs[labels[i]] += (double)(stamps[i + 1] - stamps[i]) * timestampNs;
+            ++gpuCount[labels[i]];
+        }
+    }
+}
+
+void Profiler::write_report(int w, int h) const
+{
+    FILE *file = fopen(timeFile.c_str(), "a");
+    if (!file)
+        return;
+    const double pairMs = pairs ? pairNs / pairs / 1e6 : 0.0;
+    const double span = last > first ? (double)(last - first) * timestampNs : 0.0;
+    fprintf(file, "%dx%d %u pairs: %.3f ms a pair on the GPU, %.3f ms a pair from first to last, busy %.1f%%\n",
+            w, h, pairs, pairMs, pairs ? span / pairs / 1e6 : 0.0, span > 0 ? 100.0 * pairNs / span : 0.0);
+    std::vector<int> order;
+    for (int i = 0; i < kLabels; ++i)
+        if (gpuNs[i] > 0)
+            order.push_back(i);
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return gpuNs[a] > gpuNs[b]; });
+    for (int i : order)
+        fprintf(file, "    %8.3f ms  %s\n", pairs ? gpuNs[i] / pairs / 1e6 : 0.0,
+                i < kShaderCount ? shader_name(i) : i == kUpload ? "(frames in)" : "(sums out)");
+    fclose(file);
+}
+
+} // namespace vv

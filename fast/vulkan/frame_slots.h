@@ -4,8 +4,14 @@
 // (https://opensource.org/licenses/BSDplusPatent); see
 // LICENSE at the root of this repository.
 //
-// A frame in flight's slot: its buffers, command buffer and fence.
+// A frame in flight's slot: its buffers, command buffer and fence; and the
+// copy of the frames' planes into it.
 #pragma once
+
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "passes.h"
 
@@ -44,11 +50,57 @@ struct Slot {
     VkCommandBuffer commands = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     bool busy = false;
-    // Committed, but not yet submitted by the submit thread (vv_context::
-    // submitter): its fence cannot signal before. Under submitMutex.
-    bool queued = false;
     bool scored = false;
     unsigned index = 0;
+};
+
+// The copy of a frame's planes from the caller's memory into its slot (vv_submit,
+// vv_submit_v1), split by rows among `threads` threads: the caller's and
+// copiers, started by the first copy. On discrete GPUs, where the copy crosses
+// PCIe: one thread's writes do not fill it (an RTX 5090's 4K 10-bit pair, into
+// its memory: 1.57 ms with one thread, 1.04 with four). Not on integrated ones,
+// whose GPU reads the same memory the threads write (Core Ultra 9 285K's iGPU:
+// 4K 13.97 -> 14.25 ms a pair with four). VV_COPY_THREADS=N to compare.
+class PlaneCopier {
+public:
+    PlaneCopier() = default;
+    ~PlaneCopier() { stop(); }
+    PlaneCopier(const PlaneCopier &) = delete;
+    PlaneCopier &operator=(const PlaneCopier &) = delete;
+
+    // A plane to copy: rows of rowBytes from `from` (fromStride apart) to `to`
+    // (toStride apart). VMAF v0.6.1's two lumas, or VMAF v1's lumas and the
+    // chroma planes SpEED reads.
+    struct CopyPlane {
+        uint8_t *to;
+        size_t toStride;
+        const uint8_t *from;
+        ptrdiff_t fromStride;
+        size_t rowBytes;
+        uint32_t rows;
+    };
+    struct Job {
+        CopyPlane planes[10];  // two luma planes, SpEED's four chroma planes and CIEDE2000's
+        int count;
+    };
+
+    // The job's planes copied (the copiers started the first time).
+    void run();
+    // The copiers ended (the context's teardown, first).
+    void stop();
+
+    unsigned threads = 1;
+    Job job = {};
+
+private:
+    void copy_part(unsigned part);
+    void copier(unsigned part);
+
+    std::vector<std::thread> copiers;
+    std::mutex mutex;
+    std::condition_variable start, done;
+    unsigned generation = 0, pending = 0;
+    bool quit = false;
 };
 
 } // namespace vv

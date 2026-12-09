@@ -49,55 +49,19 @@
 
 vv_context::~vv_context()
 {
-    if (!copiers.empty()) {
-        {
-            std::lock_guard<std::mutex> lock(copyMutex);
-            copyQuit = true;
-        }
-        copyStart.notify_all();
-        for (std::thread &thread : copiers)
-            thread.join();
-    }
-    if (submitter.joinable()) {
-        {
-            std::lock_guard<std::mutex> lock(submitMutex);
-            submitStop = true;
-        }
-        submitWork.notify_all();
-        submitter.join();  // a wait for the decoder ends within its 100 ms
-        for (const Submission &dropped : submissions)  // (a run stopped early): never submitted
-            slots[dropped.slot].busy = slots[dropped.slot].queued = false;
-        submissions.clear();
-    }
+    copier.stop();
+    for (size_t dropped : submitter.stop())  // (a run stopped early): never submitted
+        slots[dropped].busy = false;
     if (!gpu.device)
         return;  // (no device: nothing was made)
     gpu.wait_idle();
     const DeviceApi &vk = gpu.vk;
     const VkDevice device = gpu.device;
-    if (profile && !timeFile.empty()) {  // VV_GPU_TIME's report (enable_profile)
+    if (profiler.on() && !profiler.timeFile.empty()) {  // VV_GPU_TIME's report
         for (Slot &slot : slots)
             collect(slot);
-        if (FILE *file = fopen(timeFile.c_str(), "a")) {
-            const double pairMs = profilePairs ? profilePairNs / profilePairs / 1e6 : 0.0;
-            const double span = profileLast > profileFirst ? (double)(profileLast - profileFirst) * timestampNs : 0.0;
-            fprintf(file, "%dx%d %u pairs: %.3f ms a pair on the GPU, %.3f ms a pair from first to last, busy %.1f%%\n",
-                    w, h, profilePairs, pairMs, profilePairs ? span / profilePairs / 1e6 : 0.0,
-                    span > 0 ? 100.0 * profilePairNs / span : 0.0);
-            std::vector<int> order;
-            for (int i = 0; i < kProfileLabels; ++i)
-                if (gpuNs[i] > 0)
-                    order.push_back(i);
-            std::sort(order.begin(), order.end(), [&](int a, int b) { return gpuNs[a] > gpuNs[b]; });
-            for (int i : order)
-                fprintf(file, "    %8.3f ms  %s\n", profilePairs ? gpuNs[i] / profilePairs / 1e6 : 0.0,
-                        i < kShaderCount ? shader_name(i) : i == kProfileUpload ? "(frames in)" : "(sums out)");
-            fclose(file);
-        }
+        profiler.write_report(w, h);
     }
-    if (copied)
-        gpu.destroySemaphore(device, copied, nullptr);
-    if (queryPool)
-        vk.vkDestroyQueryPool(device, queryPool, nullptr);
     for (Slot &slot : slots) {
         if (slot.fence)
             vk.vkDestroyFence(device, slot.fence, nullptr);
@@ -110,8 +74,8 @@ vv_context::~vv_context()
     }
     // The buffers live in the context's parts, which are still alive here (the registry holds pointers to them).
     gpu.free_buffers();
-    // (then the members' destructors, after this body: the descriptor pool, the pipelines, last the command pool and
-    // the device)
+    // (then the members' destructors, after this body: the decoder's semaphore, the query pool, the descriptor
+    // pool, the pipelines, last the command pool and the device)
 }
 
 int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int flags)
@@ -174,9 +138,9 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     if (const char *text = getenv("VV_ADM_FUSED"))
         admFused = strcmp(text, "0") != 0;
     if (properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
-        copyThreads = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
+        copier.threads = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
     if (const char *text = getenv("VV_COPY_THREADS"))
-        copyThreads = (unsigned)std::clamp(atoi(text), 1, 16);
+        copier.threads = (unsigned)std::clamp(atoi(text), 1, 16);
     if (const char *text = getenv("VV_DIRECT_FRAMES"))
         direct = strcmp(text, "0") != 0;
     // Only where the staging memory is the GPU's own (an integrated GPU, or
@@ -368,8 +332,8 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     // Timing tests (VV_GPU_TIME=<file>): the profiler's timestamps (vv_profile),
     // and its report appended to the file when the context closes (~vv_context).
     if (const char *file = getenv("VV_GPU_TIME"); file && *file) {
-        timeFile = file;
-        if (int error = enable_profile())
+        profiler.timeFile = file;
+        if (int error = profiler.enable(frames, slots.size()))
             return error;
     }
     // The tables, and zeros where a first frame reads before anything wrote:
@@ -551,32 +515,7 @@ VV_EXPORT int vv_import_timeline(vv_context *context, void *handle)
         return fail(-3, "this context takes its frames from host memory");
     if (!context->gpu.timelines)
         return fail(-4, "this GPU's Vulkan takes no timeline semaphores from other APIs");
-    if (context->copied)
-        return fail(-3, "a timeline semaphore is already imported");
-    VkSemaphoreTypeCreateInfo type = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
-    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-    VkSemaphoreCreateInfo info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    info.pNext = &type;
-    VkSemaphore semaphore = VK_NULL_HANDLE;
-    if (context->gpu.createSemaphore(context->gpu.device, &info, nullptr, &semaphore) != VK_SUCCESS)
-        return fail(-1, "vkCreateSemaphore failed");
-    VkImportSemaphoreWin32HandleInfoKHR import = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR };
-    import.semaphore = semaphore;
-    import.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-    import.handle = handle;
-    if (context->gpu.importSemaphore(context->gpu.device, &import) != VK_SUCCESS) {
-        context->gpu.destroySemaphore(context->gpu.device, semaphore, nullptr);
-        return fail(-4, "Vulkan cannot take the decoder's timeline semaphore");
-    }
-    context->copied = semaphore;
-    try {
-        context->submitter = std::thread(&vv_context::submit_thread, context);
-    } catch (const std::system_error &) {
-        context->copied = VK_NULL_HANDLE;
-        context->gpu.destroySemaphore(context->gpu.device, semaphore, nullptr);
-        return fail(-1, "the submit thread could not start");
-    }
-    return 0;
+    return context->submitter.import_timeline(handle, context->slots);
 }
 
 // The next vv_commit's frame is in its slot once the imported timeline
@@ -584,9 +523,9 @@ VV_EXPORT int vv_import_timeline(vv_context *context, void *handle)
 // submit thread submits its work then, and the caller need not wait.
 VV_EXPORT int vv_commit_after(vv_context *context, uint64_t value)
 {
-    if (!context->copied)
+    if (!context->submitter.imported())
         return fail(-3, "no timeline semaphore is imported");
-    context->copiedValue = value;
+    context->submitter.commit_after(value);
     return 0;
 }
 
@@ -945,30 +884,33 @@ VV_EXPORT int vv_v1_ms_ssim_scores(vv_context *context, double *out, unsigned fr
 // every pass on the GPU (timestamps; the passes run one after the other) and
 // the CPU's steps. vv_profile_text writes what was summed so far, a line
 // each: the name, the milliseconds in all, how many times.
-VV_EXPORT int vv_profile(vv_context *context) { return context->enable_profile(); }
+VV_EXPORT int vv_profile(vv_context *context)
+{
+    return context->profiler.enable(context->frames, context->slots.size());
+}
 
 VV_EXPORT int vv_profile_text(vv_context *context, char *out, int bytes)
 {
     std::string text;
     char line[160];
-    for (int i = 0; i < vv_context::kProfileLabels; ++i) {
-        if (!context->gpuCount[i])
+    Profiler &profiler = context->profiler;
+    for (int i = 0; i < Profiler::kLabels; ++i) {
+        if (!profiler.gpuCount[i])
             continue;
-        const char *name = i == vv_context::kProfileUpload ? "(upload)"
-                         : i == vv_context::kProfileCopies ? "(copies)" : shader_name(i);
-        snprintf(line, sizeof line, "gpu %s %.3f %llu\n", name, context->gpuNs[i] / 1e6,
-                 (unsigned long long)context->gpuCount[i]);
+        const char *name = i == Profiler::kUpload ? "(upload)" : i == Profiler::kCopies ? "(copies)" : shader_name(i);
+        snprintf(line, sizeof line, "gpu %s %.3f %llu\n", name, profiler.gpuNs[i] / 1e6,
+                 (unsigned long long)profiler.gpuCount[i]);
         text += line;
     }
     // (the pools' time on their threads)
-    std::tie(context->cpuNs[vv_context::kCpuSpeed], context->cpuCount[vv_context::kCpuSpeed]) = context->speedPool.busy();
-    std::tie(context->cpuNs[vv_context::kCpuCambiPool], context->cpuCount[vv_context::kCpuCambiPool]) =
+    std::tie(profiler.cpuNs[Profiler::kCpuSpeed], profiler.cpuCount[Profiler::kCpuSpeed]) = context->speedPool.busy();
+    std::tie(profiler.cpuNs[Profiler::kCpuCambiPool], profiler.cpuCount[Profiler::kCpuCambiPool]) =
         context->cambiPool.busy();
-    static const char *const steps[vv_context::kCpuSteps] = { "copy", "record", "wait", "speed_threads", "cambi_copy",
-                                                              "cambi_threads" };
-    for (int i = 0; i < vv_context::kCpuSteps; ++i) {
-        snprintf(line, sizeof line, "cpu %s %.3f %llu\n", steps[i], context->cpuNs[i] / 1e6,
-                 (unsigned long long)context->cpuCount[i]);
+    static const char *const steps[Profiler::kCpuSteps] = { "copy", "record", "wait", "speed_threads", "cambi_copy",
+                                                            "cambi_threads" };
+    for (int i = 0; i < Profiler::kCpuSteps; ++i) {
+        snprintf(line, sizeof line, "cpu %s %.3f %llu\n", steps[i], profiler.cpuNs[i] / 1e6,
+                 (unsigned long long)profiler.cpuCount[i]);
         text += line;
     }
     if (out && bytes > 0) {

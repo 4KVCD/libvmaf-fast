@@ -12,6 +12,8 @@
 #include "frame_records.h"
 #include "passes.h"
 #include "frame_slots.h"
+#include "profiler.h"
+#include "submitter.h"
 #include "vmaf_features.h"
 #include "vmaf_v1_features.h"
 #include "speed_feature.h"
@@ -29,6 +31,10 @@ struct vv_context {
     // The shaders' pipelines and the passes' descriptor sets: destroyed after every other part, before the device.
     Pipelines pipelines{ gpu };
     PassBuilder builder{ gpu, pipelines };
+    // The frames' timing (vv_profile, VV_GPU_TIME), their submission, the copy of their planes in.
+    Profiler profiler{ gpu };
+    Submitter submitter{ gpu };
+    PlaneCopier copier;
 
     int w = 0, h = 0, bpc = 8;
     // VMAF v1: ADM3 and motion3 as libvmaf's CPU code calculates them.
@@ -82,31 +88,6 @@ struct vv_context {
     // allocation only once a process: NVIDIA's on Windows refused a second
     // import of one, by CUDA or by another Vulkan device alike.
     bool split = false;
-    // A decoder's timeline semaphore (vv_import_timeline, where the device takes them: gpu.timelines): its GPU
-    // copies into the slots signal it, and a frame is submitted once the value of its own (vv_commit_after) is
-    // reached, so that neither the decoder nor the caller waits for the copies.
-    VkSemaphore copied = VK_NULL_HANDLE;
-    uint64_t copiedValue = 0;  // the next commit's, 0: none
-    // The submit thread, started by vv_import_timeline: it takes every
-    // committed frame in order, waits on the CPU (asleep) until the decoder's
-    // copies of it are done, then submits it. Not a submission that waits on
-    // the GPU: NVIDIA's driver (616.92, RTX 5090) services a GPU wait on a
-    // semaphore of another device with a thread of its own that polls the
-    // clock, one per waiting device (1080p VMAF, NEG and v1 of a minute: the
-    // run's CPU time 18.5 s with the GPU waiting, 13.3 s waited here, same
-    // wall time).
-    struct Submission {
-        size_t slot;
-        uint64_t after;  // the timeline value to wait for, 0: none
-    };
-    std::thread submitter;
-    std::mutex submitMutex;  // the members below and the slots' `queued`
-    std::condition_variable submitWork, submitDone;
-    std::deque<Submission> submissions;
-    bool submitStop = false;
-    std::string submitError;  // the thread's failure, reported on the caller's thread
-    void submit_thread();
-    VkResult submit_frame(Slot &slot, uint64_t after);
     Buffer picRef, picDis, blur[2], vifTmp, rdRef[2], rdDis[2], logTable, divTable;
     // ADM's band images by scale parity: h, v, d (bandsRef, bandsDis) and a
     // (bandsARef, bandsADis), as common.slang's adm_hvd describes.
@@ -258,20 +239,6 @@ struct vv_context {
     int test_convert(int side, const uint16_t *const planes[3], const ptrdiff_t strides[3], uint16_t *const out[3],
                      const ptrdiff_t outStrides[3]);
 
-    // Profiling (vv_profile, for the speed work): the GPU's time per pass,
-    // summed by shader, from timestamps around each, and the CPU's per step.
-    bool profile = false;
-    VkQueryPool queryPool = VK_NULL_HANDLE;
-    double timestampNs = 1.0;
-    enum { kQueriesPerSlot = 1024, kProfileUpload = kShaderCount, kProfileCopies, kProfileLabels };
-    std::vector<std::vector<int>> slotLabels;  // per slot: what each interval between its timestamps was
-    double gpuNs[kProfileLabels] = {};
-    uint64_t gpuCount[kProfileLabels] = {};
-    enum { kCpuCopy, kCpuRecord, kCpuWait, kCpuSpeed, kCpuCambiCopy, kCpuCambiPool, kCpuSteps };
-    double cpuNs[kCpuSteps] = {};
-    uint64_t cpuCount[kCpuSteps] = {};
-    double now_ns() const;
-    int enable_profile();
 
     std::vector<Slot> slots;
     unsigned nextSlot = 0;
@@ -281,15 +248,6 @@ struct vv_context {
     int cambi_score(const uint64_t *sums, const double *pooled, unsigned pooledScales, double &out) const;
     bool failed = false;
 
-    // Timing tests (VV_GPU_TIME=<file>): the profiler's (enable_profile), its
-    // report appended to the file when the context closes: each pair's time on
-    // the GPU, from its first timestamp to its last, and the time from the
-    // first pair's start to the last one's end (the difference: the GPU idle
-    // between pairs), and each step's.
-    std::string timeFile;
-    double profilePairNs = 0;
-    unsigned profilePairs = 0;
-    uint64_t profileFirst = 0, profileLast = 0;
 
     ~vv_context();
     int init(int deviceIndex, int width, int height, int bitDepth, int flags);
@@ -330,42 +288,33 @@ struct vv_context {
     int upload(Buffer &target, const void *data, size_t bytes);
     int build_passes();
     int submit(const uint8_t *ref, ptrdiff_t refStride, const uint8_t *dis, ptrdiff_t disStride, bool score);
-    // submit's copy of the planes into staging, split by rows among
-    // copyThreads threads: the caller's and copiers, started by the first
-    // submit. On discrete GPUs, where the copy crosses PCIe: one thread's
-    // writes do not fill it (an RTX 5090's 4K 10-bit pair, into its memory:
-    // 1.57 ms with one thread, 1.04 with four). Not on integrated ones,
-    // whose GPU reads the same memory the threads write (Core Ultra 9 285K's
-    // iGPU: 4K 13.97 -> 14.25 ms a pair with four). VV_COPY_THREADS=N to
-    // compare.
-    unsigned copyThreads = 1;
-    std::vector<std::thread> copiers;
-    std::mutex copyMutex;
-    std::condition_variable copyStart, copyDone;
-    unsigned copyGeneration = 0, copyPending = 0;
-    bool copyQuit = false;
-    // A plane to copy: rows of rowBytes from `from` (fromStride apart) to `to`
-    // (toStride apart). VMAF v0.6.1's two lumas, or VMAF v1's lumas and the
-    // chroma planes SpEED reads.
-    struct CopyPlane {
-        uint8_t *to;
-        size_t toStride;
-        const uint8_t *from;
-        ptrdiff_t fromStride;
-        size_t rowBytes;
-        uint32_t rows;
-    };
-    struct {
-        CopyPlane planes[10];  // two luma planes, SpEED's four chroma planes and CIEDE2000's
-        int count;
-    } copyJob = {};
-    void copy_part(unsigned part);
-    void copy_planes();
-    void copier(unsigned part);
     int submit_v1(const uint8_t *const planes[6], const ptrdiff_t strides[6], bool score);
     int staging(uint8_t **ref, uint8_t **dis);
     int commit(bool score);
+    // What a frame's recording steps share: the device's functions, the
+    // command buffer, the frame's slot and its place, the frame's number and
+    // whether it is scored.
+    struct Recording {
+        const DeviceApi &vk;
+        VkCommandBuffer cb;
+        Slot &slot;
+        size_t slotIndex;
+        unsigned index;
+        bool score;
+    };
+    void record_inputs(const Recording &r);
+    void clear_sums(const Recording &r);
+    void record_pass(const Recording &r, const Pass &pass);
+    void record_turns(const Recording &r, const std::vector<Pass> *const lists[6], bool moves);
+    void record_levels(const Recording &r, const std::vector<Pass> *const lists[6]);
+    void record_serial(const Recording &r, const std::vector<Pass> *const lists[6]);
+    void keep_previous_reference(const Recording &r);
+    void read_back(const Recording &r);
     Slot *pending = nullptr;
     int collect(Slot &slot);
+    int wait_frame(Slot &slot);
+    void read_sums(const Slot &slot, uint64_t sums[kSlots]);
+    unsigned hand_off_cambi(const Slot &slot, const uint64_t sums[kSlots]);
+    void score_frame(const Slot &slot, const uint64_t sums[kSlots], unsigned cambiPooledScales);
     int flush();
 };
