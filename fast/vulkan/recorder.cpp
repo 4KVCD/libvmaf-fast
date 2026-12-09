@@ -1,0 +1,276 @@
+// Derived from libvmaf (https://github.com/Netflix/vmaf), whose CUDA feature
+// extractors are Copyright 2016-2023 Netflix, Inc. and Copyright 2021 NVIDIA
+// Corporation, licensed under the BSD+Patent License
+// (https://opensource.org/licenses/BSDplusPatent); see
+// LICENSE at the root of this repository.
+//
+// A frame's GPU work recorded into its slot's command buffer (commit), in
+// steps: the frames in, the sums cleared, the passes (VMAF v1's in turns,
+// VMAF v0.6.1's by level, or one after the other when profiling), VMAF v1's
+// reference kept, the sums out.
+#include "context.h"
+
+int vv_context::commit(bool score)
+{
+    if (!pending)
+        return fail(-3, "no frame was started");
+    if (pictures && pending->pictureRef < 0)  // (its staging buffer has no planes: a few bytes)
+        return fail(-3, "vv_pictures: the frame's pictures were not given");
+    Slot &slot = *pending;
+    pending = nullptr;
+    nextSlot = (nextSlot + 1) % (unsigned)slots.size();
+    if (pictures) {  // the frame's reference: the next frame's previous one (its motion), now that it is committed
+        pictureImport.committed(slot);
+    }
+    const double recordStart = profiler.cpu_start();
+    const size_t slotIndex = (size_t)(&slot - slots.data());
+
+    const unsigned index = frames++;
+    records.add();
+    if (index < kRawFrames)
+        rawSums.emplace_back();
+    slot.index = index;
+    slot.scored = score;
+
+    const Recording r = { gpu.vk, slot.commands, slot, slotIndex, index, score };
+    const DeviceApi &vk = r.vk;
+    vk.vkResetCommandBuffer(r.cb, 0);
+    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk.vkBeginCommandBuffer(r.cb, &begin);
+    // Profiling (vv_profile, VV_GPU_TIME): a timestamp at the start, and one
+    // after each step, once the GPU is done with everything before it.
+    profiler.begin(r.cb, slotIndex);
+    barrier(vk, r.cb, kCompute | kTransfer, kTransfer);
+    record_inputs(r);
+    clear_sums(r);
+    barrier(vk, r.cb, kTransfer, kCompute | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+    if (pictures)
+        pictureImport.barriers(r.cb, slot, true);
+    profiler.stamp(r.cb, slotIndex, Profiler::kUpload);
+    if (conversion.on)  // the frame's pictures converted on the GPU, ending with a barrier
+        conversion.record(vk, pipelines, r.cb, slotIndex, score ? 3u : 1u,
+                          [&](int label) { profiler.stamp(r.cb, slotIndex, label); });
+    const bool moves = !v1 || index >= vmafV1.motion_lag();
+    SpeedFeature::SlotPart *speedSlot = speed.on ? &speed.slotParts[slotIndex] : nullptr;
+    const std::vector<Pass> *lists[6] = { moves ? &motion[index % 2] : nullptr, score ? &scored : nullptr,
+                                          score && cambi.on ? &cambi.slotParts[slotIndex].keepPasses : nullptr,
+                                          // (shared and converting: from speedChroma, which the conversion
+                                          // writes; without shared, speedPasses read it)
+                                          score && speedSlot ? (speedSlot->chromaFromHost || (shared && conversion.on)
+                                                                    ? &speedSlot->speedPassesHost
+                                                                    : &speedSlot->speedPasses)
+                                                             : nullptr,
+                                          score && ciede.on ? &ciede.slotPasses[slotIndex] : nullptr,
+                                          score && msSsim.planes ? &msSsim.slotParts[slotIndex].passes : nullptr };
+    if (shared && speedSlot)
+        speedSlot->chromaFromHost = false;  // the next frame's: from staging unless vv_chroma_staging says
+    const bool inTurns = !profiler.on() && !passLimit;
+    if (v1 && inTurns)
+        record_turns(r, lists, moves);
+    else if (inTurns)
+        record_levels(r, lists);
+    else
+        record_serial(r, lists);
+    if (v1 && !direct && !(skip & 1))  // read from its slot otherwise (staging()); only motion reads it
+        keep_previous_reference(r);
+    if (pictures)
+        pictureImport.barriers(r.cb, slot, false);
+    read_back(r);
+    vk.vkEndCommandBuffer(r.cb);
+    if (int error = submitter.submit(slots, slotIndex)) {
+        failed = true;
+        return error;
+    }
+    slot.busy = true;
+    profiler.cpu_add(Profiler::kCpuRecord, recordStart);
+    return 0;
+}
+
+// The frame's pictures where the passes read them: copied into picRef and
+// picDis, or (shared) a converted source's into convertSource, or a plane the
+// CPU wrote (vv_shared_host_plane) where the decoder writes the other.
+void vv_context::record_inputs(const Recording &r)
+{
+    const DeviceApi &vk = r.vk;
+    Slot &slot = r.slot;
+    // (converting: the conversion writes them, after the barrier below)
+    if (!direct && !conversion.on && pictures_copied()) {
+        VkBufferCopy copy = { 0, 0, planeBytes };
+        if (reference_read())
+            vk.vkCmdCopyBuffer(r.cb, slot.staging.buffer, picRef.buffer, 1, &copy);
+        if (r.score) {
+            copy.srcOffset = disOffset;
+            vk.vkCmdCopyBuffer(r.cb, dis_buffer(slot).buffer, picDis.buffer, 1, &copy);
+        }
+    } else if (shared && conversion.on) {
+        // The source pictures the decoder wrote into the shared buffers
+        // (vv_convert_source), into the slot's part of convertSource.
+        for (int side = 0; side < (r.score ? 2 : 1); ++side) {
+            const VkBufferCopy copy = { shared_source_offset(side),
+                                        r.slotIndex * conversion.convertSourceBytes
+                                            + conversion.convertSides[side].planeOffset[0],
+                                        conversion.convert_side_bytes(side) };
+            vk.vkCmdCopyBuffer(r.cb, (side ? dis_buffer(slot) : slot.staging).buffer, conversion.convertSource.buffer,
+                               1, &copy);
+        }
+    } else if (shared) {
+        // A plane the CPU wrote (vv_shared_host_plane) goes where the decoder
+        // writes the other: the reference's at 0, the distorted's at disOffset.
+        for (int i = 0; i < 2; ++i) {
+            if (slot.planeFromHost[i] && (i == 0 || r.score)) {
+                const VkBufferCopy copy = { 0, i ? (VkDeviceSize)disOffset : 0, planeBytes };
+                vk.vkCmdCopyBuffer(r.cb, slot.hostPlane[i].buffer, (i ? dis_buffer(slot) : slot.staging).buffer, 1,
+                                   &copy);
+            }
+        }
+    }
+    slot.planeFromHost[0] = slot.planeFromHost[1] = false;  // the next frame's: from the decoder unless it says
+}
+
+// The sums the passes add to (acc), and VMAF's fused ADM rows, zeroed.
+void vv_context::clear_sums(const Recording &r)
+{
+    r.vk.vkCmdFillBuffer(r.cb, acc.buffer, 0, VK_WHOLE_SIZE, 0);
+    if (vmaf.admFused && r.score) {
+        for (const Buffer &rows : vmaf.admRows)
+            r.vk.vkCmdFillBuffer(r.cb, rows.buffer, 0, VK_WHOLE_SIZE, 0);
+    }
+}
+
+// One pass: its pipeline, its set (the slot's, where it has one each), its
+// push constants (with the frame's pictures' places, vv_pictures), its dispatch.
+inline void vv_context::record_pass(const Recording &r, const Pass &pass)
+{
+    if (!pass.groups[0] || !pass.groups[1])
+        return;
+    const DeviceApi &vk = r.vk;
+    const Pipeline &pipeline = pipelines[pass.shader];
+    vk.vkCmdBindPipeline(r.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pass.pipeline);
+    const VkDescriptorSet set = pass.slotSets.empty() ? pass.set : pass.slotSets[r.slotIndex];
+    if (pass.pictureRole) {  // the frame's pictures (vv_pictures), and their places
+        pictureImport.descriptors(set, pass, r.slot);
+        uint32_t pushed[kPushBytes / 4];
+        memcpy(pushed, pass.constants, kPushBytes);
+        memcpy(pushed + kPushBytes / 4 - 6, r.slot.places, sizeof r.slot.places);
+        vk.vkCmdBindDescriptorSets(r.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
+        vk.vkCmdPushConstants(r.cb, pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushBytes, pushed);
+    } else {
+        vk.vkCmdBindDescriptorSets(r.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
+        vk.vkCmdPushConstants(r.cb, pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pass.constantBytes,
+                              pass.constants);
+    }
+    if (pass.indirect)
+        vk.vkCmdDispatchIndirect(r.cb, pass.indirect, pass.indirectOffset);
+    else
+        vk.vkCmdDispatch(r.cb, pass.groups[0], pass.groups[1], pass.groups[2]);
+}
+
+// VMAF v1's features, independent of each other -- motion, ADM, CAMBI (and
+// its kept c-values), SpEED, CIEDE2000, MS-SSIM -- each a chain of passes that
+// wait for the one before, recorded in turns: a pass (or passes that overlap)
+// of each chain, then one barrier, so that each waits for its own chain's and
+// the others' passes run beside it (the small ones left the GPU idle between
+// barriers, at 1080p most).
+void vv_context::record_turns(const Recording &r, const std::vector<Pass> *const lists[6], bool moves)
+{
+    std::vector<std::vector<const Pass *>> chains(6);
+    if (moves)
+        for (const Pass &pass : motion[r.index % 2]) chains[0].push_back(&pass);
+    if (r.score) {
+        for (size_t i = 0; i < v1AdmEnd && i < scored.size(); ++i) chains[1].push_back(&scored[i]);
+        for (size_t i = v1AdmEnd; i < scored.size(); ++i) chains[2].push_back(&scored[i]);
+        if (cambi.on)
+            for (const Pass &pass : cambi.slotParts[r.slotIndex].keepPasses) chains[2].push_back(&pass);
+    }
+    for (int c = 3; c < 6; ++c)
+        if (lists[c])
+            for (const Pass &pass : *lists[c]) chains[(size_t)c].push_back(&pass);
+    size_t at[6] = {};
+    // The stage each chain starts at: CAMBI's first (CLEAR's), the rest after
+    // it (the best of the orders tried on a Radeon 780M, by a few percent);
+    // CIEDE2000's single pass and MS-SSIM's first turn with CAMBI's first.
+    const int offsets[6] = { 1, 1, 0, 2, 0, 0 };
+    int stage = 0;
+    for (bool waiting = true; waiting; ++stage) {
+        waiting = false;
+        bool recorded = false;
+        for (size_t c = 0; c < chains.size(); ++c) {
+            if (at[c] < chains[c].size()) waiting = true;
+            if (stage < offsets[c]) continue;
+            while (at[c] < chains[c].size()) {  // the chain's next pass, with those it overlaps
+                const Pass &pass = *chains[c][at[c]++];
+                record_pass(r, pass);
+                recorded = true;
+                if (!pass.overlapNext)
+                    break;
+            }
+        }
+        if (recorded)
+            barrier(r.vk, r.cb, kCompute, kCompute | kTransfer | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+    }
+}
+
+// VMAF v0.6.1 and NEG level by level, a barrier after each: the passes that
+// depend on no other of the level (motion, VIF's and ADM's chains) overlap,
+// and the GPU is not drained between every two. The motion and scored lists
+// share no buffer (Pass::level is within a list): their levels run together.
+void vv_context::record_levels(const Recording &r, const std::vector<Pass> *const lists[6])
+{
+    uint32_t levels = 0;
+    for (int l = 0; l < 6; ++l)
+        for (size_t i = 0; lists[l] && i < lists[l]->size(); ++i)
+            levels = std::max(levels, (*lists[l])[i].level + 1);
+    for (uint32_t level = 0; level < levels; ++level) {
+        for (int l = 0; l < 6; ++l)
+            for (size_t i = 0; lists[l] && i < lists[l]->size(); ++i)
+                if ((*lists[l])[i].level == level)
+                    record_pass(r, (*lists[l])[i]);
+        barrier(r.vk, r.cb, kCompute, kCompute | kTransfer);
+    }
+}
+
+// Profiling and pass limits (the diagnosis): the passes in their order, each
+// finished before the next (its timestamp, its buffers).
+void vv_context::record_serial(const Recording &r, const std::vector<Pass> *const lists[6])
+{
+    for (int l = 0; l < 6; ++l) {
+        const std::vector<Pass> *list = lists[l];
+        if (!list)
+            continue;
+        int done = 0;
+        for (const Pass &pass : *list) {
+            if (list == &scored && passLimit && done++ >= passLimit)
+                break;
+            if (!pass.groups[0] || !pass.groups[1])
+                continue;
+            record_pass(r, pass);
+            barrier(r.vk, r.cb, kCompute, kCompute | kTransfer | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+            profiler.stamp(r.cb, r.slotIndex, pass.shader);
+        }
+    }
+}
+
+// VMAF v1 with the frames copied into picRef: the reference kept as the next
+// frames' previous one (motion).
+void vv_context::keep_previous_reference(const Recording &r)
+{
+    barrier(r.vk, r.cb, kCompute, kTransfer);
+    VkBufferCopy keep = { 0, 0, planeBytes };
+    r.vk.vkCmdCopyBuffer(r.cb, picRef.buffer, vmafV1.picPrev[r.index % 2].buffer, 1, &keep);
+}
+
+// The sums copied into the slot's result buffer, and what the shaders and the
+// copy wrote into host-visible buffers made visible to the host once the
+// fence is signalled.
+void vv_context::read_back(const Recording &r)
+{
+    VkBufferCopy back = { 0, 0, kSlots * 8 };
+    r.vk.vkCmdCopyBuffer(r.cb, acc.buffer, r.slot.result.buffer, 1, &back);
+    profiler.stamp(r.cb, r.slotIndex, Profiler::kCopies);
+    VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    r.vk.vkCmdPipelineBarrier(r.cb, kCompute | kTransfer, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0,
+                              nullptr);
+}
