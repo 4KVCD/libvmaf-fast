@@ -1,0 +1,285 @@
+// Derived from libvmaf (https://github.com/Netflix/vmaf), whose CUDA feature
+// extractors are Copyright 2016-2023 Netflix, Inc. and Copyright 2021 NVIDIA
+// Corporation, licensed under the BSD+Patent License
+// (https://opensource.org/licenses/BSDplusPatent); see
+// LICENSE at the root of this repository.
+//
+// VMAF v1's CAMBI on the GPU.
+#include "context.h"
+#include "cambi_lut.h"
+
+// CAMBI's passes, after VMAF v1's (scored frames only), from the distorted
+// luma (picDis): the steps of cambi_score, one shader stage each
+// (shaders/cambi.slang), and spatial_pooling's top k found by a radix
+// select over the c-values' bits, three levels of 12, 12 and 8 bits.
+int vv_context::enable_cambi(const double *values)
+{
+    if (!v1)
+        return fail(-3, "CAMBI is calculated in a VMAF v1 context only");
+    if (frames || cambi)
+        return fail(-3, "CAMBI is started before the first frame");
+    V1CambiOptions &o = cambiOptions;
+    o.high_res_speedup = (int)values[0];
+    o.vis_lum_threshold = values[1];
+    o.max_val = values[2];
+    o.topk = values[3];
+    o.window_size = (int)values[4];
+    o.tvi_threshold = values[5];
+    o.max_log_contrast = (int)values[6];
+    o.eotf = (int)values[7];
+    cambiPoolOnCpu = ((int)values[8] & 1) != 0;
+    cambiBruteForce = ((int)values[8] & 2) != 0;
+    if (int error = v1_cambi_constants(&o, (unsigned)w, (unsigned)h, &cambiConst))
+        return fail(error, "CAMBI: cambi.c's init refuses this picture or these options");
+    const V1CambiConstants &c = cambiConst;
+    if (c.num_diffs != 4)
+        return fail(-4, "CAMBI: only max_log_contrast 2 (4 contrasts) is calculated on the GPU");
+    if (c.window_size * c.window_size >= CAMBI_RECIPROCAL_LUT_SIZE)
+        return fail(-3, "CAMBI: the window is larger than the reciprocal table");
+
+    const VkDeviceSize pixels = (VkDeviceSize)w * h;
+    const int histWords = V1_CAMBI_SCALES * 3 * 4096;
+    // The full picture's mask only where scale 0 is the full picture (no
+    // speedup): FRONT writes scale 0's decimated one otherwise.
+    const VkDeviceSize full = c.speedup ? 1 : pixels;
+    struct { Buffer *buffer; VkDeviceSize bytes; } sized[] = {
+        { &cambiMaskFull, full * 4 },
+        { &cambiReciprocal, sizeof kCambiReciprocal }, { &cambiHist, (VkDeviceSize)histWords * 4 },
+        { &cambiState, 36 * 4 },  // shaders/cambi.slang's state (STATE_*)
+    };
+    for (auto &entry : sized) {
+        if (int error = create_buffer(*entry.buffer, entry.bytes, false))
+            return error;
+    }
+    for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
+        const VkDeviceSize n = (VkDeviceSize)c.scale_w[scale] * c.scale_h[scale];
+        const bool decimated = scale > 0 || c.speedup;
+        if (int error = create_buffer(cambiFiltered[scale], n * 4, false))
+            return error;
+        if (int error = create_buffer(cambiC[scale], n * 4, false))
+            return error;
+        if (decimated) {
+            if (int error = create_buffer(cambiMask[scale], n * 4, false))
+                return error;
+        }
+    }
+    if (int error = upload(cambiReciprocal, kCambiReciprocal, sizeof kCambiReciprocal))
+        return error;
+    {   // level 0's sums start at 0 (SELECT puts them back to 0 for the next frame)
+        const uint32_t zeros[36] = {};
+        if (int error = upload(cambiState, zeros, sizeof zeros))
+            return error;
+    }
+    if (int error = create_buffer(cambiArgs, V1_CAMBI_SCALES * 3 * 4, false))
+        return error;
+    VkDeviceSize keepWords = 0;
+    for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
+        cambiKeepOffset[scale] = keepWords;
+        keepWords += (VkDeviceSize)c.scale_w[scale] * c.scale_h[scale];
+    }
+    for (Slot &slot : slots) {
+        if (int error = create_buffer(slot.cambiKeep, keepWords * 4, true))
+            return error;
+    }
+
+    int error = 0;
+    {
+        const uint32_t constants[] = { (uint32_t)histWords };
+        error = add_pass(scored, kShader_cambi_clear, { &cambiHist }, constants, sizeof constants,
+                         groups(histWords, 256), 1);
+    }
+    if (!error) {
+        // PRE, DERIV and MASK, and scale 0's DECIMATE with the speedup: FRONT.
+        const uint32_t step = c.speedup ? 2 : 1;
+        const uint32_t outW = c.speedup ? (uint32_t)c.scale_w[0] : (uint32_t)w;
+        const uint32_t outH = c.speedup ? (uint32_t)c.scale_h[0] : (uint32_t)h;
+        const uint32_t constants[] = { (uint32_t)w, (uint32_t)h, strideBytes / 4, (uint32_t)bpc,
+                                       bpc < 10 ? 1u : 0u, (uint32_t)kSlotCambiInvalid, (uint32_t)c.mask_index,
+                                       step, outW, outH };
+        const int front = pictures
+            ? (c.speedup ? (bpc > 8 ? kShader_cambi_front_16_img : kShader_cambi_front_8_img)
+                         : (bpc > 8 ? kShader_cambi_front_16_1_img : kShader_cambi_front_8_1_img))
+            : (c.speedup ? (bpc > 8 ? kShader_cambi_front_16 : kShader_cambi_front_8)
+                         : (bpc > 8 ? kShader_cambi_front_16_1 : kShader_cambi_front_8_1));
+        // (scale 0's MODE too: it writes scale 0's filtered image)
+        uint32_t pushed[kPushBytes / 4] = {};
+        memcpy(pushed, constants, sizeof constants);
+        error = add_pass(scored, front,
+                         { pictures ? kPictureBinding : Bound(&picDis), &cambiFiltered[0],
+                           c.speedup ? &cambiMask[0] : &cambiMaskFull, &acc },
+                         pushed, pictures ? kPushBytes : (uint32_t)sizeof constants, groups((int)outW, 16),
+                         groups((int)outH, 16));
+        if (!error && direct)
+            error = per_slot(scored, [&](Slot &slot) {
+                return std::vector<Bound>{ pictures ? kPictureBinding : slot_dis(slot), Bound(&cambiFiltered[0]),
+                                           Bound(c.speedup ? &cambiMask[0] : &cambiMaskFull), Bound(&acc) };
+            });
+        if (!error && pictures)
+            scored.back().pictureRole = kPictureCambi;
+    }
+    // Each scale's image is the one before's filtered one decimated, its mask
+    // the one before's decimated: MODE reads them every other pixel and row.
+    Buffer *image = &cambiFiltered[0];  // (FRONT's)
+    Buffer *mask = c.speedup ? &cambiMask[0] : &cambiMaskFull;
+    int inW = c.scale_w[0];
+    // The scales' c-values (each from its filtered image and mask) after all
+    // of those, together: the small scales' few workgroups, one row after
+    // another, took about as long as scale 0's, the GPU mostly idle.
+    std::vector<Pass> cvalues;
+    for (int scale = 0; scale < V1_CAMBI_SCALES && !error; ++scale) {
+        const int sw = c.scale_w[scale], sh = c.scale_h[scale];
+        if (scale > 0) {  // (scale 0's: FRONT's)
+            Buffer *const maskIn = mask;
+            if (scale > 0)
+                mask = &cambiMask[scale];  // MODE decimates it
+            const uint32_t constants[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)inW, scale > 0 ? 2u : 1u };
+            error = add_pass(scored, kShader_cambi_mode, { image, &cambiFiltered[scale], maskIn, mask },
+                             constants, sizeof constants, groups(sw, 16), groups(sh, 16));
+        }
+        if (!error) {
+            // The sliding counts (CVALUES_SLIDE) for windows of at most 65, in
+            // bands of these rows a workgroup: fewer for the smaller scales,
+            // whose few workgroups (each a band's rows one after another) the
+            // GPU otherwise waited on -- on a Radeon 780M, of 16 at every
+            // scale, 2.42 -> 2.30 ms a frame at 4K and 1.08 -> 0.89 at 1080p
+            // (taller bands, with fewer rows of each band's first window
+            // counted, were slower: 32 and 64 rows took 2.85 and 3.54 at 4K).
+            static const uint32_t kRows[V1_CAMBI_SCALES] = { 16, 8, 8, 4, 4 };
+            const uint32_t rows = kRows[scale];
+            uint32_t constants[15] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)(c.window_size >> 1),
+                                       (uint32_t)c.vlt_luma, (uint32_t)c.v_band_base, (uint32_t)c.v_band_size };
+            for (int d = 0; d < 4; ++d) {
+                constants[6 + d] = (uint32_t)c.tvi_for_diff[d];
+                constants[10 + d] = (uint32_t)c.diff_weights[d];
+            }
+            constants[14] = rows;
+            const bool slide = (c.window_size >> 1) <= 32 && c.v_band_size <= 32 * 56 && !cambiBruteForce;
+            // The variant of the smallest shared tile that takes the pad: HDR
+            // VMAF's 5158x2160 pictures (a letterboxed 4K film scaled to the
+            // model's 2160 rows) have pad 20.
+            const int pad = c.window_size >> 1;
+            const int slideShader = pad <= 16   ? kShader_cambi_cvalues_slide_16
+                                    : pad <= 24 ? kShader_cambi_cvalues_slide_24
+                                                : kShader_cambi_cvalues_slide;
+            error = slide ? add_pass(cvalues, slideShader, { &cambiFiltered[scale], mask, &cambiC[scale],
+                                     &cambiReciprocal }, constants, sizeof constants, groups(sw, 64), groups(sh, (int)rows))
+                          : add_pass(cvalues, kShader_cambi_cvalues, { &cambiFiltered[scale], mask, &cambiC[scale],
+                                     &cambiReciprocal }, constants, sizeof constants, groups(sw, 16), groups(sh, 16));
+        }
+        image = &cambiFiltered[scale];
+        inW = sw;
+    }
+    for (size_t i = 0; i < cvalues.size(); ++i) {
+        cvalues[i].overlapNext = i + 1 < cvalues.size();
+        scored.push_back(cvalues[i]);
+    }
+    // spatial_pooling's top k of the five scales together: the radix select's
+    // three levels (HIST, SELECT) and the sum above the k-th largest (SUM).
+    uint32_t sizes[12] = {};
+    uint32_t mostGroups = 0;
+    for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
+        sizes[1 + scale] = (uint32_t)(c.scale_w[scale] * c.scale_h[scale]);
+        sizes[6 + scale] = std::min<uint32_t>(groups((int)sizes[1 + scale], 256), 128);
+        mostGroups = std::max(mostGroups, sizes[6 + scale]);
+    }
+    for (uint32_t level = 0; level < 3 && !error; ++level) {
+        sizes[0] = level;
+        error = add_pass(scored, kShader_cambi_hist, { &cambiC[0], &cambiC[1], &cambiC[2], &cambiC[3], &cambiC[4],
+                         &cambiHist, &cambiState }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
+        if (!error) {
+            uint32_t select[12] = { level };
+            for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
+                select[1 + scale] = (uint32_t)c.topk_elements[scale];
+                select[7 + scale] = sizes[1 + scale];  // the scale's c-values
+            }
+            select[6] = (uint32_t)kSlotCambi;
+            error = add_pass(scored, kShader_cambi_select, { &cambiHist, &cambiState, &acc }, select, sizeof select, 1,
+                             V1_CAMBI_SCALES);
+        }
+    }
+    if (!error) {
+        sizes[11] = (uint32_t)kSlotCambi;
+        error = add_pass(scored, kShader_cambi_sum, { &cambiC[0], &cambiC[1], &cambiC[2], &cambiC[3], &cambiC[4],
+                         &cambiState, &acc }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
+    }
+    if (!error) {
+        uint32_t constants[7] = { cambiPoolOnCpu ? 1u : 0u, (uint32_t)kSlotCambi };
+        for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale)
+            constants[2 + scale] = groups(c.scale_w[scale] * c.scale_h[scale], 256);
+        error = add_pass(scored, kShader_cambi_args, { &acc, &cambiArgs }, constants, sizeof constants, 1, 1);
+    }
+    for (Slot &slot : slots) {
+        for (int scale = 0; scale < V1_CAMBI_SCALES && !error; ++scale) {
+            const uint32_t constants[] = { (uint32_t)(c.scale_w[scale] * c.scale_h[scale]),
+                                           (uint32_t)cambiKeepOffset[scale] };
+            error = add_pass(slot.cambiKeepPasses, kShader_cambi_keep, { &cambiC[scale], &slot.cambiKeep }, constants,
+                             sizeof constants, 1, 1);
+            if (!error) {
+                slot.cambiKeepPasses.back().indirect = cambiArgs.buffer;
+                slot.cambiKeepPasses.back().indirectOffset = (VkDeviceSize)scale * 3 * 4;
+                // (the scales' copies, of their own buffers: side by side)
+                slot.cambiKeepPasses.back().overlapNext = scale + 1 < V1_CAMBI_SCALES;
+            }
+        }
+    }
+    if (error)
+        return error;
+    if (int compiled = compile_pipelines())  // the passes added here
+        return compiled;
+    // The pool's scorer reads only what is fixed from here on (cambiConst, cambiOptions).
+    cambiPool.configure([this](const uint64_t *sums, unsigned scales, float *values, double &out) {
+        double pooled[V1_CAMBI_SCALES] = {};
+        for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
+            if (!(scales & (1u << scale)))
+                continue;
+            const unsigned sw = (unsigned)cambiConst.scale_w[scale], sh = (unsigned)cambiConst.scale_h[scale];
+            pooled[scale] = v1_cambi_pool(values, cambiOptions.topk, sw, sh);
+            values += (size_t)sw * sh;
+        }
+        return cambi_score(sums, pooled, scales, out);
+    }, (int)std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u));  // as SpEED's
+    cambi = true;
+    return 0;
+}
+
+namespace {
+
+// A c-value's bits as units of 2^-24, false when it is not a whole number of them.
+bool cambi_units(uint32_t bits, uint64_t &units)
+{
+    if (bits == 0) { units = 0; return true; }
+    const uint32_t e = bits >> 23;
+    const uint64_t mantissa = (bits & 0x7FFFFFu) | 0x800000u;
+    if (e < 126 || e >= 142) return false;
+    units = mantissa << (e - 126);
+    return true;
+}
+
+}  // namespace
+
+// A scored frame's CAMBI score (cambi.c's, with cambi_max_val) from its
+// sums and the scales pooled on the CPU (`pooled`, bits `pooledScales`):
+// 0, or -5 when it has a sample above its bit depth's largest (as cambi.c
+// fails), -6 when its top k is not exact in a double.
+int vv_context::cambi_score(const uint64_t *sums, const double *pooled, unsigned pooledScales, double &out) const
+{
+    const V1CambiConstants &c = cambiConst;
+    if (sums[kSlotCambiInvalid] & 1)
+        return -5;
+    double scores[V1_CAMBI_SCALES];
+    for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
+        if (pooledScales & (1u << scale)) {
+            scores[scale] = pooled[scale];
+            continue;
+        }
+        const uint64_t *s = &sums[kSlotCambi + scale * 4];
+        uint64_t threshold;
+        const bool exact = (s[3] & 1) == 0 && cambi_units((uint32_t)s[1], threshold);
+        const uint64_t total = exact ? s[0] + s[2] * threshold : 0;
+        if (!exact || total >= (1ull << 53))
+            return -6;
+        scores[scale] = (double)total * (1.0 / 16777216.0) / c.topk_elements[scale];
+    }
+    out = v1_cambi_score(scores, c.pixels_in_window, cambiOptions.max_val);
+    return 0;
+}

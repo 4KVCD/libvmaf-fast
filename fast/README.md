@@ -3,8 +3,9 @@
 What this fork adds and how it works is on the [landing page](../README.md).
 Everything the fork adds lives under `fast/`:
 
-- `fast/vulkan`: the Vulkan engine (Slang compute shaders and
-  `vmaf_vulkan.cpp`), built into `vmaf_vulkan.dll`.
+- `fast/vulkan`: the Vulkan engine (Slang compute shaders, and the C++ of
+  `vmaf_vulkan.cpp`, its C API, and the parts it is made of), built into
+  `vmaf_vulkan.dll`.
 - `fast/scripts`: the build and packaging scripts.
 - `fast/python/vmaf_fast`: Python bindings, the reference for using the DLLs.
 - `fast/tests`: the bit-exact comparisons, the driver diagnosis and the
