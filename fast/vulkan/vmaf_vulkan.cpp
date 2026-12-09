@@ -589,7 +589,9 @@ struct Slot {
     bool planeFromHost[2] = { false, false };
     Buffer speedKeep;                 // and the filtered planes est_params reads (host-visible)
     std::vector<Pass> speedPasses;
-    Buffer ciedeChroma;               // CIEDE2000 and MS-SSIM YUV: the pair's chroma planes (host-visible)
+    // CIEDE2000 and MS-SSIM YUV: the pair's chroma planes (host-visible; not
+    // made where the decoders copy them into `staging`: chroma_planes)
+    Buffer ciedeChroma;
     std::vector<Pass> ciedePasses;
     Buffer msSsimScales;              // MS-SSIM: scales 1 to 4 of the pair's planes (msSsimScaleAt)
     std::vector<Pass> msSsimPasses;
@@ -1115,14 +1117,31 @@ struct vv_context {
     // CIEDE2000 (vv_v1_ciede, shaders/ciede.slang): from the luma the
     // features read and the 4:2:0 chroma in each slot's ciedeChroma, whole
     // planes ((w + 1) / 2 x (h + 1) / 2, as libvmaf's pictures hold them;
-    // SpEED's chroma drops an odd last row and column).
+    // SpEED's chroma drops an odd last row and column) -- or, where the
+    // decoders copy the chroma into the slots' staging (chroma_in_staging),
+    // from there. ciedePlaneBytes: from one plane's start to the next's.
     bool ciede = false;
     uint32_t ciedeW = 0, ciedeH = 0, ciedeStrideBytes = 0, ciedePlaneBytes = 0;
     int enable_ciede();
     // The slots' ciedeChroma, made by the first of CIEDE2000 and MS-SSIM YUV
     // to need it; submit_v1 copies the chroma into it while chroma_copied.
+    // In a shared context the chroma planes in staging take its place.
     int make_chroma_copies();
     bool chroma_copied() const { return ciede || msSsimPlanes == 3; }
+    // A shared context whose staging holds all four chroma planes where
+    // CIEDE2000 and MS-SSIM YUV read them (sharedChroma): not split (two
+    // buffers), not pictures (no staging), not converting (the conversion
+    // reads them), and an even size (w / 2 x h / 2 is then the whole chroma).
+    bool chroma_in_staging() const
+    {
+        return v1 && shared && !split && !pictures && !converting && w % 2 == 0 && h % 2 == 0;
+    }
+    // The buffer range CIEDE2000 and MS-SSIM YUV read the slot's chroma from
+    Bound chroma_planes(Slot &slot)
+    {
+        return chroma_in_staging() ? Bound(&slot.staging, sharedChroma, 4ull * sharedChromaSpacing)
+                                   : Bound(&slot.ciedeChroma);
+    }
     // CIEDE2000's and MS-SSIM's passes read the luma from the slots' staging
     // where that is the GPU's own memory (an integrated GPU, barFrames) and
     // nothing else reads the pictures (flag bits 16 and 18): no copy into
@@ -1282,8 +1301,8 @@ struct vv_context {
     // staging buffer too (ref U, ref V, dis U, dis V), from sharedChroma, each
     // sharedChromaSpacing bytes after the one before (vv_shared_chroma). In
     // split mode, the reference's two there and the distorted's two at the
-    // same place in stagingDis.
-    uint32_t sharedChroma = 0, sharedChromaSpacing = 0;
+    // same place in stagingDis. Their rows sharedChromaStride bytes apart.
+    uint32_t sharedChroma = 0, sharedChromaSpacing = 0, sharedChromaStride = 0;
     // The buffer that holds a slot's distorted plane, at disOffset.
     Buffer &dis_buffer(Slot &slot) { return split ? slot.stagingDis : slot.staging; }
     Bound slot_ref(Slot &slot) { return Bound(&slot.staging, 0, planeBytes); }
@@ -2956,6 +2975,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         const uint32_t chromaStride = ((uint32_t)(w / 2) * (bpc > 8 ? 2 : 1) + 3) & ~3u;
         sharedChroma = (uint32_t)((stagingBytes + 255) & ~VkDeviceSize(255));
         sharedChromaSpacing = (chromaStride * (uint32_t)(h / 2) + 255) & ~255u;
+        sharedChromaStride = chromaStride;
         stagingBytes = (VkDeviceSize)sharedChroma + (split ? 2ull : 4ull) * sharedChromaSpacing;
     }
     // The pictures read where a decoder left them (vv_pictures): nothing is
@@ -3450,22 +3470,23 @@ int vv_context::enable_speed(const double *values)
 }
 
 // CIEDE2000's pass (shaders/ciede.slang): a thread per 2x2 luma block, the
-// pair's chroma copied into the slot's ciedeChroma by submit_v1.
+// pair's chroma copied into the slot's ciedeChroma by submit_v1, or by the
+// decoders into the slot's staging (chroma_in_staging).
 int vv_context::enable_ciede()
 {
     if (!v1)
         return fail(-3, "CIEDE2000 is calculated in a VMAF v1 context only");
     if (frames || ciede)
         return fail(-3, "CIEDE2000 is started before the first frame");
-    // A decoder's frames (their chroma is not copied where the pass reads
-    // it) and converted ones (the conversion writes SpEED's chroma only):
-    // the caller scores those on the CPU.
-    if (shared || converting)
-        return fail(-4, "CIEDE2000 on the GPU takes its frames from host memory (vv_submit_v1)");
+    // Converted frames (the conversion writes SpEED's chroma only) and a
+    // decoder's frames whose chroma is not where the pass reads it: the
+    // caller scores those on the CPU.
+    if (converting || (shared && !chroma_in_staging()))
+        return fail(-4, "CIEDE2000 on the GPU takes these frames from host memory (vv_submit_v1)");
     if (int error = make_chroma_copies())
         return error;
     const uint32_t constants[] = { (uint32_t)w, (uint32_t)h, strideBytes / 4, ciedeW, ciedeH, ciedeStrideBytes / 4,
-                                   (uint32_t)bpc, kSlotCiede };
+                                   (uint32_t)bpc, kSlotCiede, ciedePlaneBytes / 4 };
     const int shader = bpc > 8 ? kShader_ciede_16 : kShader_ciede_8;
     for (Slot &slot : slots) {
         // The luma where the other features read it: the slot's own (direct)
@@ -3473,7 +3494,7 @@ int vv_context::enable_ciede()
         const bool fromSlot = direct || luma_from_staging();
         const Bound ref = fromSlot ? slot_ref(slot) : Bound(&picRef);
         const Bound dis = fromSlot ? slot_dis(slot) : Bound(&picDis);
-        if (int error = add_pass(slot.ciedePasses, shader, { ref, dis, &slot.ciedeChroma, &acc }, constants,
+        if (int error = add_pass(slot.ciedePasses, shader, { ref, dis, chroma_planes(slot), &acc }, constants,
                                  sizeof constants, groups(ciedeW, 16), groups(ciedeH, 16)))
             return error;
     }
@@ -3487,6 +3508,13 @@ int vv_context::make_chroma_copies()
 {
     if (ciedeW)  // made already
         return 0;
+    if (chroma_in_staging()) {  // the decoders' copies, w / 2 x h / 2 (even w and h)
+        ciedeW = (uint32_t)w / 2;
+        ciedeH = (uint32_t)h / 2;
+        ciedeStrideBytes = sharedChromaStride;
+        ciedePlaneBytes = sharedChromaSpacing;
+        return 0;
+    }
     const uint32_t chromaWidth = (uint32_t)(w + 1) / 2, chromaHeight = (uint32_t)(h + 1) / 2;
     const uint32_t stride = (chromaWidth * (bpc > 8 ? 2 : 1) + 3) & ~3u;
     for (Slot &slot : slots) {
@@ -3535,9 +3563,12 @@ int vv_context::enable_ms_ssim(int planes)
         return fail(-3, "MS-SSIM is started once, before the first frame");
     if (planes != 1 && planes != 3)
         return fail(-3, "MS-SSIM takes the luma (1) or Y, Cb and Cr (3)");
-    // as CIEDE2000: its passes read the planes vv_submit_v1 copies into the slots
-    if (shared || converting)
-        return fail(-4, "MS-SSIM on the GPU takes its frames from host memory (vv_submit_v1)");
+    // The chroma as CIEDE2000's: from the planes vv_submit_v1 copies into the
+    // slots, or the decoders into their staging. The luma also where a
+    // decoder writes it into the shared slots: the passes then read it there
+    // (direct, fromSlot below), as VMAF's do.
+    if (converting || (shared && planes != 1 && !chroma_in_staging()))
+        return fail(-4, "MS-SSIM on the GPU takes converted pictures and Cb and Cr from host memory (vv_submit_v1)");
     // The chroma planes as float_ms_ssim takes them: libvmaf's pictures' w / 2
     // x h / 2 (rounding down: an odd width's last column of ciedeChroma, which
     // holds (w + 1) / 2, is not read).
@@ -3573,13 +3604,13 @@ int vv_context::enable_ms_ssim(int planes)
         for (int scale = 0; scale < kMsSsimScales; ++scale) {
             for (int plane = 0; plane < planes; ++plane) {
                 // Scale 0: the luma where CIEDE2000 reads it, or the chroma
-                // plane in ciedeChroma (ref U, ref V, dis U, dis V); then
-                // msSsimScales.
+                // plane where CIEDE2000 reads it (chroma_planes: ref U, ref V,
+                // dis U, dis V); then msSsimScales.
                 Bound ref = fromSlot ? slot_ref(slot) : Bound(&picRef);
                 Bound dis = fromSlot ? slot_dis(slot) : Bound(&picDis);
                 uint32_t stride = strideBytes / 4, refFirst = 0, disFirst = 0;
                 if (plane) {
-                    ref = dis = Bound(&slot.ciedeChroma);
+                    ref = dis = chroma_planes(slot);
                     stride = ciedeStrideBytes / 4;
                     refFirst = (uint32_t)(plane - 1) * ciedePlaneBytes / 4;
                     disFirst = (uint32_t)(plane + 1) * ciedePlaneBytes / 4;
@@ -5483,8 +5514,9 @@ VV_EXPORT int vv_shared_host_plane(vv_context *context, int which, uint8_t **pla
     return 0;
 }
 
-// For a context made with flag bit 19 (frames from GPU memory) with SpEED:
-// where in each slot's staging buffer (the memory vv_export gives) the four
+// For a context made with flag bit 19 (frames from GPU memory) with SpEED,
+// or with CIEDE2000 or MS-SSIM YUV (vv_v1_ciede, vv_v1_ms_ssim 3; even w and
+// h, not split, not converting): where in each slot's staging buffer (the memory vv_export gives) the four
 // chroma planes go -- the reference's U and V, then the distorted's, from
 // *offset, *spacing bytes apart, rows *stride bytes apart (w/2 x h/2
 // samples). In split mode (flag bit 3) each of the slot's two buffers
@@ -5493,11 +5525,12 @@ VV_EXPORT int vv_shared_host_plane(vv_context *context, int which, uint8_t **pla
 // vv_chroma_staging instead.
 VV_EXPORT int vv_shared_chroma(vv_context *context, uint64_t *offset, uint32_t *spacing, uint32_t *stride)
 {
-    if (!context->shared || !context->speed)
+    const bool read = context->speed || (context->chroma_copied() && context->chroma_in_staging());
+    if (!context->shared || !read)
         return fail(-3, "no chroma in the shared buffers");
     *offset = context->sharedChroma;
     *spacing = context->sharedChromaSpacing;
-    *stride = context->chromaStrideBytes;
+    *stride = context->sharedChromaStride;  // SpEED's chromaStrideBytes too (w / 2 samples, rows a word apart)
     return 0;
 }
 

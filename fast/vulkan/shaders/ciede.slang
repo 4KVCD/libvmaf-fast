@@ -29,7 +29,9 @@
 
 [[vk::push_constant]] uniform uint pc[32];
 // pc: w, h, luma stride (words), chroma w and h ((w + 1) / 2, (h + 1) / 2),
-// chroma stride (words), bit depth, the sum's slot.
+// chroma stride (words), bit depth, the sum's slot, the words from one chroma
+// plane's start to the next's (ch rows in the host frames' copies; in a
+// shared context's staging, the planes start on 256-byte boundaries).
 [[vk::binding(0, 0)]] StructuredBuffer<uint> refLuma;
 [[vk::binding(1, 0)]] StructuredBuffer<uint> disLuma;
 [[vk::binding(2, 0)]] StructuredBuffer<uint> chroma;  // ref U, ref V, dis U, dis V
@@ -261,12 +263,25 @@ float ciede2000(float3 c1, float3 c2)
 groupshared uint64_t gSum[256];
 groupshared uint gSubgroups;
 
+// Chroma plane `plane`'s sample at (x, y) (planes: ref U, ref V, dis U,
+// dis V): as pixel(), each plane planeWords words after the one before.
+uint chroma_pixel(int plane, int x, int y, int strideWords, uint planeWords)
+{
+    const uint row = uint(plane) * planeWords + uint(y * strideWords);
+#if BPC16
+    return (chroma[row + uint(x >> 1)] >> ((x & 1) * 16)) & 0xFFFFu;
+#else
+    return (chroma[row + uint(x >> 2)] >> ((x & 3) * 8)) & 0xFFu;
+#endif
+}
+
 [shader("compute")]
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
 {
     const int w = int(pc[0]), h = int(pc[1]), strideWords = int(pc[2]);
     const int cw = int(pc[3]), ch = int(pc[4]), chromaStride = int(pc[5]);
+    const uint planeWords = pc[8];
     const float scale = float(1u << (pc[6] - 8u));
     const int cx = int(id.x), cy = int(id.y);
     if (local == 0)
@@ -274,11 +289,10 @@ void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     uint64_t sum = 0;
     if (cx < cw && cy < ch) {
-        // The four planes one after another, ch rows each.
-        const float refU = float(pixel(chroma, cx, cy, chromaStride));
-        const float refV = float(pixel(chroma, cx, cy + ch, chromaStride));
-        const float disU = float(pixel(chroma, cx, cy + 2 * ch, chromaStride));
-        const float disV = float(pixel(chroma, cx, cy + 3 * ch, chromaStride));
+        const float refU = float(chroma_pixel(0, cx, cy, chromaStride, planeWords));
+        const float refV = float(chroma_pixel(1, cx, cy, chromaStride, planeWords));
+        const float disU = float(chroma_pixel(2, cx, cy, chromaStride, planeWords));
+        const float disV = float(chroma_pixel(3, cx, cy, chromaStride, planeWords));
         // (an odd width or height: the last chroma column or row has one luma column or row)
         const int x0 = 2 * cx, y0 = 2 * cy, x1 = min(x0 + 2, w), y1 = min(y0 + 2, h);
         // Identical pixels' dE00 is exactly 0 (also in ciede.c): skipped
