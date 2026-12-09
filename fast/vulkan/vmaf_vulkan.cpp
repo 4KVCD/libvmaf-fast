@@ -87,9 +87,9 @@
     X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer) \
     X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdDispatchIndirect) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdFillBuffer) X(vkCreateFence) X(vkDestroyFence) \
-    X(vkWaitForFences) X(vkResetFences) X(vkQueueSubmit) X(vkDeviceWaitIdle) X(vkGetFenceStatus) \
+    X(vkWaitForFences) X(vkResetFences) X(vkQueueSubmit) X(vkDeviceWaitIdle) \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) \
-    X(vkCmdCopyImageToBuffer) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) \
+    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) \
     X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkCreateImageView) X(vkDestroyImageView)
 
 namespace {
@@ -988,22 +988,8 @@ struct vv_context {
     std::mutex queueMutex;
     void submit_thread();
     VkResult submit_frame(Slot &slot, uint64_t after);
-    bool queued(const Slot &slot);
     VkResult run_now(VkCommandBuffer commands);
     uint8_t deviceUuid[VK_UUID_SIZE] = {}, driverUuid[VK_UUID_SIZE] = {};
-    // Or a decoder on this GPU writes them into Direct3D 11 textures, which
-    // the context imports (vv_import_texture) and copies from on the GPU
-    // (vv_commit_textures): the frames never leave the GPU's memory.
-    struct Imported {
-        VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-    };
-    std::vector<Imported> imported;
-    PFN_vkGetMemoryWin32HandlePropertiesKHR getHandleProperties = nullptr;
-    int pendingTextures[2] = { -1, -1 };
-    int import_texture(void *handle, int *index);
-    int commit_textures(int ref, int dis, bool score);
-    unsigned completed();
     // The SIMD width each shader is compiled for (VK_EXT_subgroup_size_control:
     // 8, 16 or 32 lanes on Intel's GPUs), 0 for the driver's choice.
     uint32_t subgroupSizes[kShaderCount] = {};
@@ -1364,10 +1350,6 @@ vv_context::~vv_context()
     }
     for (Buffer *buffer : buffers)
         free_buffer(*buffer);
-    for (Imported &texture : imported) {
-        if (texture.image) vk.vkDestroyImage(device, texture.image, nullptr);
-        if (texture.memory) vk.vkFreeMemory(device, texture.memory, nullptr);
-    }
     for (Pipeline &pipeline : pipelines) {
         if (pipeline.pipeline) vk.vkDestroyPipeline(device, pipeline.pipeline, nullptr);
         for (const auto &version : pipeline.versions)
@@ -2596,7 +2578,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     };
     std::vector<const char *> extensions;
     // Win32 external memory, where the driver has it: for frames from a
-    // decoder (shared, or Direct3D textures imported).
+    // decoder (shared, or its Direct3D textures: vv_pictures).
     const bool externalMemory = has(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
     if (shared && !externalMemory)
         return fail(-4, deviceName + " cannot share its memory with a decoder");
@@ -2884,7 +2866,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
             return fail(-4, deviceName + " cannot share its memory with a decoder");
     }
     if (externalMemory)
-        getHandleProperties = memoryHandleProperties = (PFN_vkGetMemoryWin32HandlePropertiesKHR)api->vkGetDeviceProcAddr(
+        memoryHandleProperties = (PFN_vkGetMemoryWin32HandlePropertiesKHR)api->vkGetDeviceProcAddr(
             device, "vkGetMemoryWin32HandlePropertiesKHR");
     // The pictures from a decoder's textures: VMAF v1 at 8 or 10 bits (NV12,
     // P010), motion against the frame before (not the five-frame window).
@@ -4082,15 +4064,6 @@ void vv_context::submit_thread()
     }
 }
 
-// Whether a committed frame is still waiting for the submit thread.
-bool vv_context::queued(const Slot &slot)
-{
-    if (!submitter.joinable())
-        return false;
-    std::lock_guard<std::mutex> lock(submitMutex);
-    return slot.queued;
-}
-
 // One command buffer run to its end (set-up, tests): submitted, then the
 // device waited for.
 VkResult vv_context::run_now(VkCommandBuffer commands)
@@ -4447,43 +4420,7 @@ int vv_context::commit(bool score)
         vk.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, queryBase);
     }
     barrier(vk, cb, kCompute | kTransfer, kTransfer);
-    if (pendingTextures[0] >= 0) {
-        // From the decoder's Direct3D textures: taken over from the
-        // "external" queue family for the copy and handed back after it,
-        // in the general layout throughout (the memory is Direct3D's).
-        const int textures[2] = { pendingTextures[0], score ? pendingTextures[1] : -1 };
-        Buffer *targets[2] = { direct ? &slot.staging : &picRef,
-                               direct ? (shared ? &dis_buffer(slot) : &slot.stagingDis) : &picDis };
-        const VkDeviceSize offsets[2] = { 0, direct && shared ? (VkDeviceSize)disOffset : 0 };
-        pendingTextures[0] = pendingTextures[1] = -1;
-        for (int i = 0; i < 2; ++i) {
-            if (textures[i] < 0)
-                continue;
-            VkImageMemoryBarrier take = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-            take.srcAccessMask = 0;
-            take.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            take.oldLayout = take.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            take.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-            take.dstQueueFamilyIndex = queueFamily;
-            take.image = imported[(size_t)textures[i]].image;
-            take.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
-                                    nullptr, 0, nullptr, 1, &take);
-            VkBufferImageCopy region = {};
-            region.bufferOffset = offsets[i];
-            region.bufferRowLength = strideBytes / (bpc > 8 ? 2 : 1);
-            region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-            region.imageExtent = { (uint32_t)w, (uint32_t)h, 1 };
-            vk.vkCmdCopyImageToBuffer(cb, take.image, VK_IMAGE_LAYOUT_GENERAL, targets[i]->buffer, 1, &region);
-            VkImageMemoryBarrier give = take;
-            give.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            give.dstAccessMask = 0;
-            give.srcQueueFamilyIndex = queueFamily;
-            give.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-            vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
-                                    nullptr, 0, nullptr, 1, &give);
-        }
-    } else if (!direct && !converting && pictures_copied()) {  // (converting: the conversion writes them, after the barrier below)
+    if (!direct && !converting && pictures_copied()) {  // (converting: the conversion writes them, after the barrier below)
         VkBufferCopy copy = { 0, 0, planeBytes };
         if (reference_read())
             vk.vkCmdCopyBuffer(cb, slot.staging.buffer, picRef.buffer, 1, &copy);
@@ -4682,97 +4619,6 @@ int vv_context::commit(bool score)
     }
     return 0;
 }
-
-// A Direct3D 11 texture shared by its NT handle (D3D11_RESOURCE_MISC_SHARED_
-// NTHANDLE), the context's size and R16_UINT (more than 8 bits) or R8_UINT:
-// one frame's luma, as a decoder writes it. The handle stays the caller's.
-int vv_context::import_texture(void *handle, int *index)
-{
-    if (!getHandleProperties)
-        return fail(-4, deviceName + " cannot import Direct3D textures");
-    const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
-    VkExternalMemoryImageCreateInfo external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
-    external.handleTypes = type;
-    VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
-    info.pNext = &external;
-    info.imageType = VK_IMAGE_TYPE_2D;
-    info.format = bpc > 8 ? VK_FORMAT_R16_UINT : VK_FORMAT_R8_UINT;
-    info.extent = { (uint32_t)w, (uint32_t)h, 1 };
-    info.mipLevels = info.arrayLayers = 1;
-    info.samples = VK_SAMPLE_COUNT_1_BIT;
-    info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    imported.emplace_back();
-    Imported &texture = imported.back();
-    if (vk.vkCreateImage(device, &info, nullptr, &texture.image) != VK_SUCCESS)
-        return fail(-1, "vkCreateImage failed for a Direct3D texture");
-    VkMemoryWin32HandlePropertiesKHR properties = { VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR };
-    VkResult result = getHandleProperties(device, type, (HANDLE)handle, &properties);
-    if (result != VK_SUCCESS)
-        return fail(-1, "the Direct3D texture's handle was refused (" + std::to_string(result) + ")");
-    VkMemoryRequirements requirements;
-    vk.vkGetImageMemoryRequirements(device, texture.image, &requirements);
-    const uint32_t bits = requirements.memoryTypeBits & (properties.memoryTypeBits ? properties.memoryTypeBits : ~0u);
-    if (!bits)
-        return fail(-1, "no memory type takes the Direct3D texture");
-    uint32_t memoryType = 0;
-    while (!(bits & (1u << memoryType)))
-        ++memoryType;
-    VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
-    dedicated.image = texture.image;
-    VkImportMemoryWin32HandleInfoKHR import = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR };
-    import.pNext = &dedicated;
-    import.handleType = type;
-    import.handle = (HANDLE)handle;
-    VkMemoryAllocateInfo allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-    allocate.pNext = &import;
-    allocate.allocationSize = requirements.size;
-    allocate.memoryTypeIndex = memoryType;
-    result = vk.vkAllocateMemory(device, &allocate, nullptr, &texture.memory);
-    if (result != VK_SUCCESS)
-        return fail(-1, "importing the Direct3D texture failed (" + std::to_string(result) + ")");
-    if (vk.vkBindImageMemory(device, texture.image, texture.memory, 0) != VK_SUCCESS)
-        return fail(-1, "vkBindImageMemory failed for a Direct3D texture");
-    *index = (int)imported.size() - 1;
-    return 0;
-}
-
-// The next frame pair from two imported textures (`dis` unused when the
-// frame is not scored). The caller must not let the decoder write either
-// texture again before completed() counts this frame.
-int vv_context::commit_textures(int ref, int dis, bool score)
-{
-    if (pictures)  // (its staging buffers hold no planes: a few bytes, which the copy would overrun)
-        return fail(-3, "this context reads the pictures where a decoder left them (vv_pictures)");
-    const int count = (int)imported.size();
-    if (ref < 0 || ref >= count || (score && (dis < 0 || dis >= count)))
-        return fail(-3, "no such imported texture");
-    uint8_t *unused[2];
-    if (int error = staging(&unused[0], &unused[1]))
-        return error;
-    pendingTextures[0] = ref;
-    pendingTextures[1] = score ? dis : -1;
-    return commit(score);
-}
-
-// How many frames the GPU has finished, without waiting: the oldest frames'
-// slots whose fences have signalled are collected.
-unsigned vv_context::completed()
-{
-    for (size_t i = 0; i < slots.size(); ++i) {
-        Slot &slot = slots[(nextSlot + i) % slots.size()];
-        if (!slot.busy)
-            continue;
-        if (queued(slot) || vk.vkGetFenceStatus(device, slot.fence) != VK_SUCCESS || collect(slot))
-            break;
-    }
-    unsigned busy = 0;
-    for (const Slot &slot : slots)
-        busy += slot.busy ? 1 : 0;
-    return frames - busy;
-}
-
 
 // A decoder's texture (its KMT handle, `width` x `height`, NV12 or P010 as
 // the context's bit depth says), imported the first time it comes: its index
@@ -5224,26 +5070,6 @@ VV_EXPORT int vv_shared_device(vv_context *context, uint8_t *deviceUuid, uint8_t
 
 // Waits for every submitted frame.
 VV_EXPORT int vv_flush(vv_context *context) { return context->flush(); }
-// Frames from a Direct3D 11 decoder on this GPU (Intel's, through oneVPL):
-// each shared texture is imported once (*index), then each frame pair is
-// committed by its two textures' indices. vv_completed gives how many
-// frames the GPU has finished, so the decoder may reuse their textures.
-VV_EXPORT int vv_import_texture(vv_context *context, void *handle, int *index)
-{
-    return context->import_texture(handle, index);
-}
-
-VV_EXPORT int vv_commit_textures(vv_context *context, int reference, int distorted, int score)
-{
-    return context->commit_textures(reference, distorted, score != 0);
-}
-
-VV_EXPORT int vv_completed(vv_context *context, unsigned *frames)
-{
-    *frames = context->completed();
-    return context->failed ? fail(-5, "the GPU failed on an earlier frame") : 0;
-}
-
 
 // VMAF v1's CAMBI of the distorted frames on the GPU, for a context made by
 // vv_create_v1, before its first frame. `options`: cambi_high_res_speedup,
