@@ -7,6 +7,10 @@
 // Pipelines and passes: what the recorded GPU work is made of (with device.h's buffers).
 #pragma once
 
+#include <initializer_list>
+#include <utility>
+#include <vector>
+
 #include "device.h"
 #include "shaders_enum.h"
 #include "vk_loader.h"
@@ -36,7 +40,7 @@ struct Pass {
     uint32_t constantBytes;
     uint32_t groups[3];
     // Its buffers, and its dependency level in its list: one more than the
-    // highest of the earlier passes it shares a buffer with (vv_context::
+    // highest of the earlier passes it shares a buffer with (PassBuilder::
     // shares). The passes of a level run with no barrier between them.
     const Buffer *bound[9];  // kMaxBindings
     uint32_t boundCount;
@@ -72,6 +76,81 @@ const Bound kPictureBinding(nullptr);  // a picture's texture (vv_pictures), bou
 
 enum { kPushBytes = 128, kMaxBindings = 9 };
 static_assert(kMaxBindings <= sizeof(Pass::bound) / sizeof(Pass::bound[0]), "Pass::bound holds a pass's buffers");
+
+// The shaders' pipelines, a Pipeline each: its module and layouts made when its first pass is added (make_layouts),
+// its pipelines compiled once every pass is in (compile), at the SIMD width chosen for it.
+class Pipelines {
+public:
+    explicit Pipelines(VulkanDevice &gpu) : gpu(gpu) {}
+    ~Pipelines();
+    Pipelines(const Pipelines &) = delete;
+    Pipelines &operator=(const Pipelines &) = delete;
+
+    const Pipeline &operator[](int shader) const { return items[shader]; }
+    int make_layouts(int shader, uint32_t bindings);
+    // Every pass's pipeline: those not made yet compiled, then given to the passes.
+    int compile(const std::vector<Pass *> &passes);
+
+    // The SIMD width each shader is compiled for (VK_EXT_subgroup_size_control:
+    // 8, 16 or 32 lanes on Intel's GPUs), 0 for the driver's choice.
+    uint32_t subgroupSizes[kShaderCount] = {};
+
+private:
+    VkPipeline find(int shader, const std::vector<uint32_t> &words) const;
+    VkResult compile_one(int shader, const std::vector<uint32_t> &words, VkPipeline *out) const;
+    void write_stats(const char *name, VkPipeline pipeline);
+
+    VulkanDevice &gpu;
+    Pipeline items[kShaderCount];
+};
+
+// Makes the passes of the lists: each pass's descriptor sets (from the pool), push constants, dispatch size and its
+// level in its list (shares).
+class PassBuilder {
+public:
+    PassBuilder(VulkanDevice &gpu, Pipelines &pipelines) : gpu(gpu), pipelines(pipelines) {}
+    ~PassBuilder();
+    PassBuilder(const PassBuilder &) = delete;
+    PassBuilder &operator=(const PassBuilder &) = delete;
+
+    int create_pool();
+    // A pass of `shader` added to `list`, bound to `bound` by binding.
+    int add(std::vector<Pass> &list, int shader, std::initializer_list<Bound> bound, const void *constants,
+            uint32_t constantBytes, uint32_t gx, uint32_t gy);
+    // The last pass added, given a set per slot: `bound(slot)` the slot's buffers.
+    template <typename Slots, typename F> int per_slot(std::vector<Pass> &list, Slots &slots, F bound);
+    VkDescriptorSet descriptor_set(int shader, const std::vector<Bound> &bound);
+
+    // The buffers whose sharing orders no passes (shares): the pictures and
+    // the division and logarithm tables, which passes only read, and acc,
+    // which they only add to atomically (acc_add64).
+    const Buffer *unordered[5] = {};
+    // VMAF v0.6.1's passes that read the frames where they read them from the
+    // frame slots' staging buffers (vv_context::direct): the pictures' buffers
+    // (picRef, picDis) and, a pair a slot, what that slot's set binds in their
+    // place. Empty: no such sets.
+    const Buffer *pictures[2] = {};
+    std::vector<std::pair<Bound, Bound>> slotPictures;
+
+private:
+    bool shares(const Pass &a, const Pass &b) const;
+
+    VulkanDevice &gpu;
+    Pipelines &pipelines;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+};
+
+template <typename Slots, typename F> int PassBuilder::per_slot(std::vector<Pass> &list, Slots &slots, F bound)
+{
+    Pass &pass = list.back();
+    for (auto &slot : slots) {
+        VkDescriptorSet set = descriptor_set(pass.shader, bound(slot));
+        if (!set)
+            return fail(-1, "vkAllocateDescriptorSets failed");
+        pass.slotSets.push_back(set);
+    }
+    return 0;
+}
 
 inline void barrier(const DeviceApi &vk, VkCommandBuffer commands, VkPipelineStageFlags from, VkPipelineStageFlags to)
 {

@@ -169,9 +169,9 @@ int vv_context::add_convert_side(int side)
         const uint32_t constants[4] = { at, placesAt, vertical, 0 };  // (the last: 0.0f)
         const uint32_t outW = plan[at + VMAF_GPU_PLAN_S_OUT_W], outH = plan[at + VMAF_GPU_PLAN_S_OUT_H];
         // A thread makes two samples of a row (convert.slang's 16 x 8 groups).
-        if (int error = add_pass(c.passes, shader, { &c.tables, &convertSource, &c.scratch, luma,
-                                 speed ? &slots[0].speedChroma : &convertChroma }, constants, sizeof constants,
-                                 groups((int)(outW + 1) / 2, 16), groups((int)outH, 8)))
+        if (int error = builder.add(c.passes, shader, { &c.tables, &convertSource, &c.scratch, luma,
+                                    speed ? &slots[0].speedChroma : &convertChroma }, constants, sizeof constants,
+                                    groups((int)(outW + 1) / 2, 16), groups((int)outH, 8)))
             return error;
         // SpEED's chroma is the slot's own: a set a slot for a step that writes it.
         bool writesChroma = false;
@@ -181,7 +181,7 @@ int vv_context::add_convert_side(int side)
             writesChroma = writesChroma || (out[VMAF_GPU_PLAN_B_KIND] == VMAF_GPU_PLAN_TARGET && out[VMAF_GPU_PLAN_B_PLANE]);
         }
         if (speed && writesChroma) {
-            if (int error = per_slot(c.passes, [&](Slot &slot) {
+            if (int error = builder.per_slot(c.passes, slots, [&](Slot &slot) {
                     return std::vector<Bound>{ &c.tables, &convertSource, &c.scratch, luma, &slot.speedChroma };
                 }))
                 return error;

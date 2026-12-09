@@ -26,7 +26,9 @@ using namespace vv;
 struct vv_context {
     // The GPU: declared first, so destroyed last (its device and command pool), after everything made from it.
     VulkanDevice gpu;
-    VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
+    // The shaders' pipelines and the passes' descriptor sets: destroyed after every other part, before the device.
+    Pipelines pipelines{ gpu };
+    PassBuilder builder{ gpu, pipelines };
 
     int w = 0, h = 0, bpc = 8;
     // VMAF v1: ADM3 and motion3 as libvmaf's CPU code calculates them.
@@ -105,11 +107,6 @@ struct vv_context {
     std::string submitError;  // the thread's failure, reported on the caller's thread
     void submit_thread();
     VkResult submit_frame(Slot &slot, uint64_t after);
-    // The SIMD width each shader is compiled for (VK_EXT_subgroup_size_control:
-    // 8, 16 or 32 lanes on Intel's GPUs), 0 for the driver's choice.
-    uint32_t subgroupSizes[kShaderCount] = {};
-
-    Pipeline pipelines[kShaderCount];
     Buffer picRef, picDis, blur[2], vifTmp, rdRef[2], rdDis[2], logTable, divTable;
     // ADM's band images by scale parity: h, v, d (bandsRef, bandsDis) and a
     // (bandsARef, bandsADis), as common.slang's adm_hvd describes.
@@ -296,17 +293,7 @@ struct vv_context {
 
     ~vv_context();
     int init(int deviceIndex, int width, int height, int bitDepth, int flags);
-    VkPipeline find_pipeline(int shader, const std::vector<uint32_t> &words) const;
-    VkResult compile_pipeline(int shader, const std::vector<uint32_t> &words, VkPipeline *out) const;
     int compile_pipelines();
-    int make_layouts(int shader, uint32_t bindings);
-    void write_pipeline_stats(const char *name, VkPipeline pipeline);
-    bool shares(const Pass &a, const Pass &b) const;
-    int add_pass(std::vector<Pass> &list, int shader, std::initializer_list<Bound> bound,
-                 const void *constants, uint32_t constantBytes, uint32_t gx, uint32_t gy);
-    VkDescriptorSet descriptor_set(int shader, const std::vector<Bound> &bound);
-    // The last pass added, given a set per slot: `bound(slot)` the slot's buffers.
-    template <typename F> int per_slot(std::vector<Pass> &list, F bound);
     // VMAF v1 from a decoder's textures (flag bit 2, vv_pictures): the pictures
     // read where the decoder left them, not copied into the slots. Imported
     // once each (pictureCache); `lastPicture`: the reference before, motion's.
@@ -382,15 +369,3 @@ struct vv_context {
     int collect(Slot &slot);
     int flush();
 };
-
-template <typename F> int vv_context::per_slot(std::vector<Pass> &list, F bound)
-{
-    Pass &pass = list.back();
-    for (Slot &slot : slots) {
-        VkDescriptorSet set = descriptor_set(pass.shader, bound(slot));
-        if (!set)
-            return fail(-1, "vkAllocateDescriptorSets failed");
-        pass.slotSets.push_back(set);
-    }
-    return 0;
-}

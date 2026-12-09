@@ -32,8 +32,8 @@ int vv_context::enable_ciede()
         const bool fromSlot = direct || luma_from_staging();
         const Bound ref = fromSlot ? slot_ref(slot) : Bound(&picRef);
         const Bound dis = fromSlot ? slot_dis(slot) : Bound(&picDis);
-        if (int error = add_pass(slot.ciedePasses, shader, { ref, dis, chroma_planes(slot), &acc }, constants,
-                                 sizeof constants, groups(ciedeW, 16), groups(ciedeH, 16)))
+        if (int error = builder.add(slot.ciedePasses, shader, { ref, dis, chroma_planes(slot), &acc }, constants,
+                                    sizeof constants, groups(ciedeW, 16), groups(ciedeH, 16)))
             return error;
     }
     if (int compiled = compile_pipelines())  // the passes added here
@@ -157,9 +157,9 @@ int vv_context::enable_ms_ssim(int planes)
                 const uint32_t ssim[] = { sw, sh, scale ? 1u : 0u, stride, refFirst, disFirst, (uint32_t)bpc, refAt, disAt,
                                           (uint32_t)(kSlotMsSsim + (plane * kMsSsimScales + scale) * 3),
                                           constantBits[0], constantBits[1], constantBits[2] };
-                if (int error = add_pass(slot.msSsimPasses, wide ? kShader_ms_ssim_16 : kShader_ms_ssim_8,
-                                         { ref, dis, &slot.msSsimScales, &acc }, ssim, sizeof ssim,
-                                         groups(sw - 10, 16), groups(sh - 10, 16)))
+                if (int error = builder.add(slot.msSsimPasses, wide ? kShader_ms_ssim_16 : kShader_ms_ssim_8,
+                                            { ref, dis, &slot.msSsimScales, &acc }, ssim, sizeof ssim,
+                                            groups(sw - 10, 16), groups(sh - 10, 16)))
                     return error;
                 slot.msSsimPasses.back().overlapNext = true;
                 if (scale + 1 == kMsSsimScales)
@@ -167,9 +167,9 @@ int vv_context::enable_ms_ssim(int planes)
                 const uint32_t nw = msSsimSize[plane][scale + 1][0], nh = msSsimSize[plane][scale + 1][1];
                 const uint32_t next[] = { sw, sh, scale ? 1u : 0u, stride, refFirst, disFirst, (uint32_t)bpc, refAt, disAt,
                                           msSsimScaleAt[plane][scale][0], msSsimScaleAt[plane][scale][1] };
-                if (int error = add_pass(slot.msSsimPasses, wide ? kShader_ms_ssim_next_16 : kShader_ms_ssim_next_8,
-                                         { ref, dis, &slot.msSsimScales, &acc }, next, sizeof next,
-                                         groups(nw, 16), groups(nh, 16)))
+                if (int error = builder.add(slot.msSsimPasses, wide ? kShader_ms_ssim_next_16 : kShader_ms_ssim_next_8,
+                                            { ref, dis, &slot.msSsimScales, &acc }, next, sizeof next,
+                                            groups(nw, 16), groups(nh, 16)))
                     return error;
                 slot.msSsimPasses.back().overlapNext = true;
             }

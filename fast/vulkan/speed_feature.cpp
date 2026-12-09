@@ -101,24 +101,26 @@ int vv_context::enable_speed(const double *values)
                 constants[3] = sharedChromaSpacing / 4;  // planeWords
             }
             if (fromStaging && pictures) {  // from the pictures' textures (vv_pictures)
-                if (int error = add_pass(list, kShader_speed_dec_img, { kPictureBinding, &speedFilterTaps,
-                                         &speedOperating, &speedScaling, kPictureBinding }, constants, kPushBytes,
-                                         groups(f.operating_w * f.operating_h * 4, perGroup), 1))
+                if (int error = builder.add(list, kShader_speed_dec_img, { kPictureBinding, &speedFilterTaps,
+                                            &speedOperating, &speedScaling, kPictureBinding }, constants, kPushBytes,
+                                            groups(f.operating_w * f.operating_h * 4, perGroup), 1))
                     return error;
                 list.back().pictureRole = kPictureSpeed;
             } else if (fromStaging && split) {  // the distorted's two planes from its own buffer
-                if (int error = add_pass(list, kShader_speed_dec_split, { chroma, &speedFilterTaps, &speedOperating,
-                                         &speedScaling, Bound(&slot.stagingDis, sharedChroma,
-                                                              2ull * sharedChromaSpacing) },
-                                         constants, sizeof dec, groups(f.operating_w * f.operating_h * 4, perGroup), 1))
+                if (int error = builder.add(list, kShader_speed_dec_split, { chroma, &speedFilterTaps, &speedOperating,
+                                            &speedScaling, Bound(&slot.stagingDis, sharedChroma,
+                                                                 2ull * sharedChromaSpacing) },
+                                            constants, sizeof dec,
+                                            groups(f.operating_w * f.operating_h * 4, perGroup), 1))
                     return error;
-            } else if (int error = add_pass(list, kShader_speed_dec, { chroma, &speedFilterTaps, &speedOperating,
-                                            &speedScaling }, constants, sizeof dec,
-                                            groups(f.operating_w * f.operating_h * 4, perGroup), 1)) {
+            } else if (int error = builder.add(list, kShader_speed_dec, { chroma, &speedFilterTaps, &speedOperating,
+                                               &speedScaling }, constants, sizeof dec,
+                                               groups(f.operating_w * f.operating_h * 4, perGroup), 1)) {
                 return error;
             }
-            if (int error = add_pass(list, kShader_speed_blur, { &speedOperating, &speedFilterTaps, &slot.speedKeep },
-                                     blur, sizeof blur, groups(f.operating_w, 16), groups(f.operating_h, 16)))
+            if (int error = builder.add(list, kShader_speed_blur,
+                                        { &speedOperating, &speedFilterTaps, &slot.speedKeep }, blur, sizeof blur,
+                                        groups(f.operating_w, 16), groups(f.operating_h, 16)))
                 return error;
             list.back().groups[2] = 4;
         }

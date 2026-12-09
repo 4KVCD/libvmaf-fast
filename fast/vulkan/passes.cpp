@@ -10,11 +10,28 @@
 
 const char *shader_name(int shader) { return kShaders[shader].name; }
 
+namespace vv {
+
+Pipelines::~Pipelines()
+{
+    if (!gpu.device)
+        return;
+    const DeviceApi &vk = gpu.vk;
+    for (Pipeline &pipeline : items) {
+        if (pipeline.pipeline) vk.vkDestroyPipeline(gpu.device, pipeline.pipeline, nullptr);
+        for (const auto &version : pipeline.versions)
+            vk.vkDestroyPipeline(gpu.device, version.second, nullptr);
+        if (pipeline.layout) vk.vkDestroyPipelineLayout(gpu.device, pipeline.layout, nullptr);
+        if (pipeline.setLayout) vk.vkDestroyDescriptorSetLayout(gpu.device, pipeline.setLayout, nullptr);
+        if (pipeline.module) vk.vkDestroyShaderModule(gpu.device, pipeline.module, nullptr);
+    }
+}
+
 // The pipeline made for `shader` and these push constants (a specialized
 // shader's for exactly these; another's for any), or none yet.
-VkPipeline vv_context::find_pipeline(int shader, const std::vector<uint32_t> &words) const
+VkPipeline Pipelines::find(int shader, const std::vector<uint32_t> &words) const
 {
-    const Pipeline &pipeline = pipelines[shader];
+    const Pipeline &pipeline = items[shader];
     if (!pipeline.specialized)
         return pipeline.pipeline;
     for (const auto &version : pipeline.versions)
@@ -25,10 +42,10 @@ VkPipeline vv_context::find_pipeline(int shader, const std::vector<uint32_t> &wo
 
 // Compiles `shader` for these push constants (its specialization constants,
 // constant k: word k, where it has any).
-VkResult vv_context::compile_pipeline(int shader, const std::vector<uint32_t> &words, VkPipeline *out) const
+VkResult Pipelines::compile_one(int shader, const std::vector<uint32_t> &words, VkPipeline *out) const
 {
     const DeviceApi &vk = gpu.vk;
-    const Pipeline &pipeline = pipelines[shader];
+    const Pipeline &pipeline = items[shader];
     VkComputePipelineCreateInfo info = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -61,26 +78,17 @@ VkResult vv_context::compile_pipeline(int shader, const std::vector<uint32_t> &w
 // time costs nothing where the driver's shader cache has the pipelines, and
 // up to a second for a size it has not met (a 10-bit VMAF context near 4K on
 // an RTX 5090: 0.65 s instead of 0.18 s).
-int vv_context::compile_pipelines()
+int Pipelines::compile(const std::vector<Pass *> &passes)
 {
     struct Job { int shader; std::vector<uint32_t> words; VkPipeline made = VK_NULL_HANDLE; VkResult result = VK_SUCCESS; };
     std::vector<Job> jobs;
-    std::vector<Pass *> passes;
-    for (std::vector<Pass> *list : { &motion[0], &motion[1], &scored, &convertSides[0].passes, &convertSides[1].passes })
-        for (Pass &pass : *list)
-            passes.push_back(&pass);
-    for (Slot &slot : slots)  // VMAF v1's per slot (CAMBI's kept c-values, SpEED, CIEDE2000, MS-SSIM)
-        for (std::vector<Pass> *list : { &slot.cambiKeepPasses, &slot.speedPasses, &slot.speedPassesHost,
-                                         &slot.ciedePasses, &slot.msSsimPasses })
-            for (Pass &pass : *list)
-                passes.push_back(&pass);
     auto words_of = [&](const Pass &pass) {
-        return pipelines[pass.shader].specialized
+        return items[pass.shader].specialized
             ? std::vector<uint32_t>(pass.constants, pass.constants + pass.constantBytes / 4) : std::vector<uint32_t>();
     };
     for (const Pass *pass : passes) {
         const std::vector<uint32_t> words = words_of(*pass);
-        if (find_pipeline(pass->shader, words))
+        if (find(pass->shader, words))
             continue;
         bool queued = false;
         for (const Job &job : jobs)
@@ -92,11 +100,11 @@ int vv_context::compile_pipelines()
         static std::mutex compiling;  // every context's, in this process
         const std::lock_guard<std::mutex> lock(compiling);
         for (Job &job : jobs)
-            job.result = compile_pipeline(job.shader, job.words, &job.made);
+            job.result = compile_one(job.shader, job.words, &job.made);
     }
     int error = 0;
     for (Job &job : jobs) {
-        Pipeline &pipeline = pipelines[job.shader];
+        Pipeline &pipeline = items[job.shader];
         if (job.result != VK_SUCCESS) {
             if (!error)
                 error = fail(-1, std::string("the GPU driver could not compile the shader ") + kShaders[job.shader].name);
@@ -107,20 +115,20 @@ int vv_context::compile_pipelines()
         else
             pipeline.pipeline = job.made;
         if (!gpu.statsFile.empty())
-            write_pipeline_stats(kShaders[job.shader].name, job.made);
+            write_stats(kShaders[job.shader].name, job.made);
     }
     for (Pass *pass : passes)
-        pass->pipeline = find_pipeline(pass->shader, words_of(*pass));
+        pass->pipeline = find(pass->shader, words_of(*pass));
     return error;
 }
 
 // The shader's module and layouts, and whether it has specialization
 // constants: a SpecId decoration (OpDecorate, opcode 71, four words,
 // decoration 1) anywhere in it.
-int vv_context::make_layouts(int shader, uint32_t bindings)
+int Pipelines::make_layouts(int shader, uint32_t bindings)
 {
     const DeviceApi &vk = gpu.vk;
-    Pipeline &pipeline = pipelines[shader];
+    Pipeline &pipeline = items[shader];
     pipeline.bindings = bindings;
     // And the bindings it only reads: variables decorated NonWritable (24)
     // and Binding (33), by their ids.
@@ -180,7 +188,7 @@ int vv_context::make_layouts(int shader, uint32_t bindings)
     return 0;
 }
 
-void vv_context::write_pipeline_stats(const char *name, VkPipeline pipeline)
+void Pipelines::write_stats(const char *name, VkPipeline pipeline)
 {
     auto properties = (PFN_vkGetPipelineExecutablePropertiesKHR)gpu.api->vkGetDeviceProcAddr(
         gpu.device, "vkGetPipelineExecutablePropertiesKHR");
@@ -244,12 +252,34 @@ void vv_context::write_pipeline_stats(const char *name, VkPipeline pipeline)
     fclose(file);
 }
 
-VkDescriptorSet vv_context::descriptor_set(int shader, const std::vector<Bound> &bound)
+PassBuilder::~PassBuilder()
+{
+    if (pool)
+        gpu.vk.vkDestroyDescriptorPool(gpu.device, pool, nullptr);
+}
+
+// A set a pass, and one a frame slot more for each pass that reads the
+// frames: VMAF v1 with CAMBI and SpEED about 150 passes and 7 a slot (up
+// to 16 slots); VMAF v0.6.1 fewer.
+int PassBuilder::create_pool()
+{
+    const VkDescriptorPoolSize poolSizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 * kMaxBindings },
+                                                { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256 } };  // (vv_pictures')
+    VkDescriptorPoolCreateInfo descriptorInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    descriptorInfo.maxSets = 512;
+    descriptorInfo.poolSizeCount = 2;
+    descriptorInfo.pPoolSizes = poolSizes;
+    if (gpu.vk.vkCreateDescriptorPool(gpu.device, &descriptorInfo, nullptr, &pool) != VK_SUCCESS)
+        return fail(-1, "vkCreateDescriptorPool failed");
+    return 0;
+}
+
+VkDescriptorSet PassBuilder::descriptor_set(int shader, const std::vector<Bound> &bound)
 {
     const DeviceApi &vk = gpu.vk;
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo allocate = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    allocate.descriptorPool = descriptorPool;
+    allocate.descriptorPool = pool;
     allocate.descriptorSetCount = 1;
     allocate.pSetLayouts = &pipelines[shader].setLayout;
     if (vk.vkAllocateDescriptorSets(gpu.device, &allocate, &set) != VK_SUCCESS)
@@ -275,13 +305,13 @@ VkDescriptorSet vv_context::descriptor_set(int shader, const std::vector<Bound> 
     return set;
 }
 
-int vv_context::add_pass(std::vector<Pass> &list, int shader, std::initializer_list<Bound> bound,
-                         const void *constants, uint32_t constantBytes, uint32_t gx, uint32_t gy)
+int PassBuilder::add(std::vector<Pass> &list, int shader, std::initializer_list<Bound> bound, const void *constants,
+                     uint32_t constantBytes, uint32_t gx, uint32_t gy)
 {
     if (bound.size() > kMaxBindings)
         return fail(-1, std::string("too many buffers bound to the shader ") + kShaders[shader].name);
     if (!pipelines[shader].module) {  // its pipeline compiled by compile_pipelines, once every pass is in
-        if (int error = make_layouts(shader, (uint32_t)bound.size()))
+        if (int error = pipelines.make_layouts(shader, (uint32_t)bound.size()))
             return error;
     } else if (pipelines[shader].bindings != (uint32_t)bound.size()) {
         // The layout was made for the first pass's bindings: every pass of a shader binds the same number.
@@ -293,19 +323,19 @@ int vv_context::add_pass(std::vector<Pass> &list, int shader, std::initializer_l
     if (!pass.set)
         return fail(-1, "vkAllocateDescriptorSets failed");
     // VMAF v0.6.1's passes that read the frames, where they read them from
-    // the frame slots' staging buffers (direct): a set for each slot. (VMAF
-    // v1's give theirs with per_slot.)
+    // the frame slots' staging buffers (slotPictures): a set for each slot.
+    // (VMAF v1's give theirs with per_slot.)
     bool perSlot = false;
     for (const Bound &entry : bound)
-        perSlot = perSlot || (direct && !v1 && entry.buffer && (entry.buffer == &picRef || entry.buffer == &picDis));
-    for (size_t i = 0; perSlot && i < slots.size(); ++i) {
+        perSlot = perSlot || (!slotPictures.empty() && entry.buffer
+                              && (entry.buffer == pictures[0] || entry.buffer == pictures[1]));
+    for (size_t i = 0; perSlot && i < slotPictures.size(); ++i) {
         std::vector<Bound> slotBound;
         for (const Bound &entry : bound) {
-            if (entry.buffer == &picRef)
-                slotBound.push_back(Bound(&slots[i].staging));
-            else if (entry.buffer == &picDis)
-                slotBound.push_back(shared ? Bound(&dis_buffer(slots[i]), disOffset, VK_WHOLE_SIZE)
-                                           : Bound(&slots[i].stagingDis));
+            if (entry.buffer == pictures[0])
+                slotBound.push_back(slotPictures[i].first);
+            else if (entry.buffer == pictures[1])
+                slotBound.push_back(slotPictures[i].second);
             else
                 slotBound.push_back(entry);
         }
@@ -331,11 +361,10 @@ int vv_context::add_pass(std::vector<Pass> &list, int shader, std::initializer_l
 
 // Whether two passes must not overlap: a buffer bound to both that either
 // writes (binds where its shader does not mark the binding NonWritable), but
-// the pictures and the division and logarithm tables, which passes only
-// read, and acc, which they only add to atomically (acc_add64). Two passes
-// that only read a buffer overlap (ADM's CSF denominator and masking of a
-// scale). (VMAF v0.6.1's lists: VMAF v1 records its own way, commit.)
-bool vv_context::shares(const Pass &a, const Pass &b) const
+// the `unordered` ones. Two passes that only read a buffer overlap (ADM's CSF
+// denominator and masking of a scale). (VMAF v0.6.1's lists: VMAF v1 records
+// its own way, commit.)
+bool PassBuilder::shares(const Pass &a, const Pass &b) const
 {
     auto writes = [&](const Pass &pass, const Buffer *buffer) {
         for (uint32_t i = 0; i < pass.boundCount; ++i)
@@ -345,8 +374,7 @@ bool vv_context::shares(const Pass &a, const Pass &b) const
     };
     for (uint32_t i = 0; i < a.boundCount; ++i) {
         const Buffer *buffer = a.bound[i];
-        if (!buffer || buffer == &picRef || buffer == &picDis || buffer == &divTable || buffer == &logTable
-            || buffer == &acc)
+        if (!buffer || std::find(std::begin(unordered), std::end(unordered), buffer) != std::end(unordered))
             continue;
         bool both = false;
         for (uint32_t j = 0; j < b.boundCount; ++j)
@@ -355,4 +383,22 @@ bool vv_context::shares(const Pass &a, const Pass &b) const
             return true;
     }
     return false;
+}
+
+} // namespace vv
+
+// Every pass's pipeline (Pipelines::compile): those of the context's lists
+// and of its slots' lists.
+int vv_context::compile_pipelines()
+{
+    std::vector<Pass *> passes;
+    for (std::vector<Pass> *list : { &motion[0], &motion[1], &scored, &convertSides[0].passes, &convertSides[1].passes })
+        for (Pass &pass : *list)
+            passes.push_back(&pass);
+    for (Slot &slot : slots)  // VMAF v1's per slot (CAMBI's kept c-values, SpEED, CIEDE2000, MS-SSIM)
+        for (std::vector<Pass> *list : { &slot.cambiKeepPasses, &slot.speedPasses, &slot.speedPassesHost,
+                                         &slot.ciedePasses, &slot.msSsimPasses })
+            for (Pass &pass : *list)
+                passes.push_back(&pass);
+    return pipelines.compile(passes);
 }

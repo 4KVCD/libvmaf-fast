@@ -85,8 +85,8 @@ int vv_context::enable_cambi(const double *values)
     int error = 0;
     {
         const uint32_t constants[] = { (uint32_t)histWords };
-        error = add_pass(scored, kShader_cambi_clear, { &cambiHist }, constants, sizeof constants,
-                         groups(histWords, 256), 1);
+        error = builder.add(scored, kShader_cambi_clear, { &cambiHist }, constants, sizeof constants,
+                            groups(histWords, 256), 1);
     }
     if (!error) {
         // PRE, DERIV and MASK, and scale 0's DECIMATE with the speedup: FRONT.
@@ -104,13 +104,13 @@ int vv_context::enable_cambi(const double *values)
         // (scale 0's MODE too: it writes scale 0's filtered image)
         uint32_t pushed[kPushBytes / 4] = {};
         memcpy(pushed, constants, sizeof constants);
-        error = add_pass(scored, front,
-                         { pictures ? kPictureBinding : Bound(&picDis), &cambiFiltered[0],
-                           c.speedup ? &cambiMask[0] : &cambiMaskFull, &acc },
-                         pushed, pictures ? kPushBytes : (uint32_t)sizeof constants, groups((int)outW, 16),
-                         groups((int)outH, 16));
+        error = builder.add(scored, front,
+                            { pictures ? kPictureBinding : Bound(&picDis), &cambiFiltered[0],
+                              c.speedup ? &cambiMask[0] : &cambiMaskFull, &acc },
+                            pushed, pictures ? kPushBytes : (uint32_t)sizeof constants, groups((int)outW, 16),
+                            groups((int)outH, 16));
         if (!error && direct)
-            error = per_slot(scored, [&](Slot &slot) {
+            error = builder.per_slot(scored, slots, [&](Slot &slot) {
                 return std::vector<Bound>{ pictures ? kPictureBinding : slot_dis(slot), Bound(&cambiFiltered[0]),
                                            Bound(c.speedup ? &cambiMask[0] : &cambiMaskFull), Bound(&acc) };
             });
@@ -133,8 +133,8 @@ int vv_context::enable_cambi(const double *values)
             if (scale > 0)
                 mask = &cambiMask[scale];  // MODE decimates it
             const uint32_t constants[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)inW, scale > 0 ? 2u : 1u };
-            error = add_pass(scored, kShader_cambi_mode, { image, &cambiFiltered[scale], maskIn, mask },
-                             constants, sizeof constants, groups(sw, 16), groups(sh, 16));
+            error = builder.add(scored, kShader_cambi_mode, { image, &cambiFiltered[scale], maskIn, mask },
+                                constants, sizeof constants, groups(sw, 16), groups(sh, 16));
         }
         if (!error) {
             // The sliding counts (CVALUES_SLIDE) for windows of at most 65, in
@@ -161,10 +161,11 @@ int vv_context::enable_cambi(const double *values)
             const int slideShader = pad <= 16   ? kShader_cambi_cvalues_slide_16
                                     : pad <= 24 ? kShader_cambi_cvalues_slide_24
                                                 : kShader_cambi_cvalues_slide;
-            error = slide ? add_pass(cvalues, slideShader, { &cambiFiltered[scale], mask, &cambiC[scale],
-                                     &cambiReciprocal }, constants, sizeof constants, groups(sw, 64), groups(sh, (int)rows))
-                          : add_pass(cvalues, kShader_cambi_cvalues, { &cambiFiltered[scale], mask, &cambiC[scale],
-                                     &cambiReciprocal }, constants, sizeof constants, groups(sw, 16), groups(sh, 16));
+            error = slide ? builder.add(cvalues, slideShader, { &cambiFiltered[scale], mask, &cambiC[scale],
+                                        &cambiReciprocal }, constants, sizeof constants, groups(sw, 64), groups(sh, (int)rows))
+                          : builder.add(cvalues, kShader_cambi_cvalues,
+                                        { &cambiFiltered[scale], mask, &cambiC[scale], &cambiReciprocal }, constants,
+                                        sizeof constants, groups(sw, 16), groups(sh, 16));
         }
         image = &cambiFiltered[scale];
         inW = sw;
@@ -184,8 +185,8 @@ int vv_context::enable_cambi(const double *values)
     }
     for (uint32_t level = 0; level < 3 && !error; ++level) {
         sizes[0] = level;
-        error = add_pass(scored, kShader_cambi_hist, { &cambiC[0], &cambiC[1], &cambiC[2], &cambiC[3], &cambiC[4],
-                         &cambiHist, &cambiState }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
+        error = builder.add(scored, kShader_cambi_hist, { &cambiC[0], &cambiC[1], &cambiC[2], &cambiC[3], &cambiC[4],
+                            &cambiHist, &cambiState }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
         if (!error) {
             uint32_t select[12] = { level };
             for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
@@ -193,27 +194,27 @@ int vv_context::enable_cambi(const double *values)
                 select[7 + scale] = sizes[1 + scale];  // the scale's c-values
             }
             select[6] = (uint32_t)kSlotCambi;
-            error = add_pass(scored, kShader_cambi_select, { &cambiHist, &cambiState, &acc }, select, sizeof select, 1,
-                             V1_CAMBI_SCALES);
+            error = builder.add(scored, kShader_cambi_select, { &cambiHist, &cambiState, &acc }, select, sizeof select,
+                                1, V1_CAMBI_SCALES);
         }
     }
     if (!error) {
         sizes[11] = (uint32_t)kSlotCambi;
-        error = add_pass(scored, kShader_cambi_sum, { &cambiC[0], &cambiC[1], &cambiC[2], &cambiC[3], &cambiC[4],
-                         &cambiState, &acc }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
+        error = builder.add(scored, kShader_cambi_sum, { &cambiC[0], &cambiC[1], &cambiC[2], &cambiC[3], &cambiC[4],
+                            &cambiState, &acc }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
     }
     if (!error) {
         uint32_t constants[7] = { cambiPoolOnCpu ? 1u : 0u, (uint32_t)kSlotCambi };
         for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale)
             constants[2 + scale] = groups(c.scale_w[scale] * c.scale_h[scale], 256);
-        error = add_pass(scored, kShader_cambi_args, { &acc, &cambiArgs }, constants, sizeof constants, 1, 1);
+        error = builder.add(scored, kShader_cambi_args, { &acc, &cambiArgs }, constants, sizeof constants, 1, 1);
     }
     for (Slot &slot : slots) {
         for (int scale = 0; scale < V1_CAMBI_SCALES && !error; ++scale) {
             const uint32_t constants[] = { (uint32_t)(c.scale_w[scale] * c.scale_h[scale]),
                                            (uint32_t)cambiKeepOffset[scale] };
-            error = add_pass(slot.cambiKeepPasses, kShader_cambi_keep, { &cambiC[scale], &slot.cambiKeep }, constants,
-                             sizeof constants, 1, 1);
+            error = builder.add(slot.cambiKeepPasses, kShader_cambi_keep, { &cambiC[scale], &slot.cambiKeep },
+                                constants, sizeof constants, 1, 1);
             if (!error) {
                 slot.cambiKeepPasses.back().indirect = cambiArgs.buffer;
                 slot.cambiKeepPasses.back().indirectOffset = (VkDeviceSize)scale * 3 * 4;

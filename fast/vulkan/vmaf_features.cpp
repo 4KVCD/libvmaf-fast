@@ -218,9 +218,9 @@ int vv_context::build_passes()
         const int32_t constants[] = { w, h, strideWords, bpc, 1 << (bpc - 1), kSlotSad };
         const int shader = gpu.subgroupSums ? (deep ? kShader_motion_16w : kShader_motion_8w)
                                         : (deep ? kShader_motion_16 : kShader_motion_8);
-        error = add_pass(motion[parity], shader,
-                         { &picRef, &blur[parity], &blur[1 - parity], &acc }, constants, sizeof constants,
-                         groups(w, 64), groups(h, 8));
+        error = builder.add(motion[parity], shader,
+                            { &picRef, &blur[parity], &blur[1 - parity], &acc }, constants, sizeof constants,
+                            groups(w, 64), groups(h, 8));
     }
 
     // VIF (integer_vif_cuda.c: filter1d_8, filter1d_16).
@@ -254,8 +254,8 @@ int vv_context::build_passes()
                 const int shader = scale == 0 ? (!deep ? (gpu.samples8 ? kShader_vif_fused_0_8s : kShader_vif_fused_0_8)
                                                  : gpu.samples16 ? kShader_vif_fused_0_16s : kShader_vif_fused_0_16)
                                               : kShader_vif_fused_1 + (scale - 1);
-                error = add_pass(scored, shader, { inRef, inDis, &rdRef[scale % 2], &rdDis[scale % 2], &acc, &logTable },
-                                 fused, sizeof fused, groups(sw, 160), groups(sh, kVifTileRows[scale]));  // its TW x TH tiles
+                error = builder.add(scored, shader, { inRef, inDis, &rdRef[scale % 2], &rdDis[scale % 2], &acc, &logTable },
+                                    fused, sizeof fused, groups(sw, 160), groups(sh, kVifTileRows[scale]));  // its TW x TH tiles
                 sourceStride = nextStride;
                 continue;
             }
@@ -263,17 +263,17 @@ int vv_context::build_passes()
                                           shiftVP, addVP, shiftSq, addSq };
             const int verticalShader = scale == 0 ? (deep ? kShader_vif_vert_0_16 : kShader_vif_vert_0_8)
                                                   : kShader_vif_vert_1 + (scale - 1);
-            error = add_pass(scored, verticalShader, { inRef, inDis, &vifTmp }, vertical, sizeof vertical,
-                             groups(sw, 16), groups(sh, 8));
+            error = builder.add(scored, verticalShader, { inRef, inDis, &vifTmp }, vertical, sizeof vertical,
+                                groups(sw, 16), groups(sh, 8));
             if (error)
                 break;
             const uint32_t horizontal[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)nextStride,
                                             (uint32_t)(kSlotVif + scale * kVifSums),
                                             (uint32_t)epsilon, (uint32_t)(epsilon >> 32) };
             const int horizontalShader = (gpu.nativeDouble ? kShader_vif_hori_native_0 : kShader_vif_hori_0) + scale;
-            error = add_pass(scored, horizontalShader,
-                             { &vifTmp, &rdRef[scale % 2], &rdDis[scale % 2], &acc, &logTable }, horizontal,
-                             sizeof horizontal, groups(sw, 64), (uint32_t)sh);
+            error = builder.add(scored, horizontalShader,
+                                { &vifTmp, &rdRef[scale % 2], &rdDis[scale % 2], &acc, &logTable }, horizontal,
+                                sizeof horizontal, groups(sw, 64), (uint32_t)sh);
             sourceStride = nextStride;
         }
     }
@@ -302,9 +302,9 @@ int vv_context::build_passes()
             const int shader = scale != 0 ? kShader_adm_dwt_1 + (scale - 1)
                                : gpu.samples16 ? (deep ? kShader_adm_dwt_0_16a : kShader_adm_dwt_0_8a)
                                            : (deep ? kShader_adm_dwt_0_16 : kShader_adm_dwt_0_8);
-            error = add_pass(scored, shader, { inRef, inDis, &bandsRef[set], &bandsDis[set], &bandsARef[set],
-                                               &bandsADis[set] }, constants,
-                             sizeof constants, groups(bw, 16), groups(bh, 8));
+            error = builder.add(scored, shader, { inRef, inDis, &bandsRef[set], &bandsDis[set], &bandsARef[set],
+                                                  &bandsADis[set] }, constants,
+                                sizeof constants, groups(bw, 16), groups(bh, 8));
             if (error)
                 break;
         }
@@ -330,9 +330,9 @@ int vv_context::build_passes()
             const uint32_t constants[] = { (uint32_t)top, (uint32_t)left, (uint32_t)right, (uint32_t)bandStride,
                                            shiftSq, addSq, shiftCub, addCub, shiftAccum, addAccum,
                                            (uint32_t)(kSlotCsfDen + scale * 3) };
-            error = add_pass(scored, scale == 0 ? kShader_adm_csf_den_0 : kShader_adm_csf_den,
-                             { &bandsRef[set], &acc }, constants, sizeof constants,
-                             groups(right - left, 1024), (uint32_t)(bottom - top));
+            error = builder.add(scored, scale == 0 ? kShader_adm_csf_den_0 : kShader_adm_csf_den,
+                                { &bandsRef[set], &acc }, constants, sizeof constants,
+                                groups(right - left, 1024), (uint32_t)(bottom - top));
             if (error)
                 break;
         }
@@ -375,13 +375,13 @@ int vv_context::build_passes()
                 constants.shiftCub[band] = shift > 0 ? (int32_t)shift : 0;
             }
             constants.rowSlot = 0;  // admRows[scale]'s first
-            error = add_pass(scored, scale == 0 ? kShader_adm_dcm_0 : kShader_adm_dcm,
-                             { &bandsRef[set], &bandsDis[set], &divTable, &admRows[scale] }, &constants, sizeof constants,
-                             groups(constants.endCol - start_col, kDcmTile[0]), groups(rows, kDcmTile[1]));
+            error = builder.add(scored, scale == 0 ? kShader_adm_dcm_0 : kShader_adm_dcm,
+                                { &bandsRef[set], &bandsDis[set], &divTable, &admRows[scale] }, &constants, sizeof constants,
+                                groups(constants.endCol - start_col, kDcmTile[0]), groups(rows, kDcmTile[1]));
             const uint32_t finish[] = { (uint32_t)rows, (uint32_t)ceil_log2(bh), 0,
                                         (uint32_t)(kSlotCm + scale * 3), (uint32_t)(kScales * 3) };
             if (!error)
-                error = add_pass(scored, kShader_adm_rows, { &admRows[scale], &acc }, finish, sizeof finish, 6, 1);
+                error = builder.add(scored, kShader_adm_rows, { &admRows[scale], &acc }, finish, sizeof finish, 6, 1);
         }
         // The enhancement gain limit: 100 (VMAF), then 1 (VMAF NEG).
         for (int limit = 0; limit < 2 && !error && !admFused; ++limit) {
@@ -400,10 +400,10 @@ int vv_context::build_passes()
                                                    (uint32_t)bandStride, (uint32_t)outStride, 100u, 1u,
                                                    i_rfactor[scale * 3], i_rfactor[scale * 3 + 1],
                                                    i_rfactor[scale * 3 + 2] };
-                    error = add_pass(scored, scale == 0 ? kShader_adm_decouple_0_both : kShader_adm_decouple_both,
-                                     { &bandsRef[set], &bandsDis[set], &admR, &admA, &admF, &divTable,
-                                       &admRB, &admAB, &admFB },
-                                     constants, sizeof constants, groups(right - left, 16), groups(bottom - top, 8));
+                    error = builder.add(scored, scale == 0 ? kShader_adm_decouple_0_both : kShader_adm_decouple_both,
+                                        { &bandsRef[set], &bandsDis[set], &admR, &admA, &admF, &divTable,
+                                          &admRB, &admAB, &admFB },
+                                        constants, sizeof constants, groups(right - left, 16), groups(bottom - top, 8));
                 } else if (!both) {
                     const uint32_t constants[] = { (uint32_t)top, (uint32_t)bottom, (uint32_t)left, (uint32_t)right,
                                                    (uint32_t)bandStride, (uint32_t)outStride,
@@ -412,9 +412,9 @@ int vv_context::build_passes()
                                                    i_rfactor[scale * 3 + 2] };
                     const int decouple0 = decoupleVariant ? kShader_adm_decouple_0_v1 + decoupleVariant - 1
                                                           : kShader_adm_decouple_0;
-                    error = add_pass(scored, scale == 0 ? decouple0 : kShader_adm_decouple,
-                                     { &bandsRef[set], &bandsDis[set], &admR, &admA, &admF, &divTable }, constants,
-                                     sizeof constants, groups(right - left, 16), groups(bottom - top, 8));
+                    error = builder.add(scored, scale == 0 ? decouple0 : kShader_adm_decouple,
+                                        { &bandsRef[set], &bandsDis[set], &admR, &admA, &admF, &divTable }, constants,
+                                        sizeof constants, groups(right - left, 16), groups(bottom - top, 8));
                 }
                 if (error)
                     break;
@@ -464,10 +464,10 @@ int vv_context::build_passes()
                 constants.addInner = constants.shiftInner ? 1 << (constants.shiftInner - 1) : 0;
                 constants.slot = (uint32_t)(kSlotCm + limit * kScales * 3 + scale * 3);
                 const bool fromB = admBoth && !decoupleVariant && limit == 1;
-                error = add_pass(scored, scale == 0 ? kShader_adm_cm_0 : kShader_adm_cm,
-                                 { fromB ? &admRB : &admR, fromB ? &admAB : &admA, fromB ? &admFB : &admF, &acc },
-                                 &constants, sizeof constants, 1,
-                                 (uint32_t)std::max(0, end_row - start_row));
+                error = builder.add(scored, scale == 0 ? kShader_adm_cm_0 : kShader_adm_cm,
+                                    { fromB ? &admRB : &admR, fromB ? &admAB : &admA, fromB ? &admFB : &admF, &acc },
+                                    &constants, sizeof constants, 1,
+                                    (uint32_t)std::max(0, end_row - start_row));
             }
         }
         inW = bw;

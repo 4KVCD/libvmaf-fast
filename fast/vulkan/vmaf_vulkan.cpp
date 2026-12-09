@@ -110,16 +110,8 @@ vv_context::~vv_context()
     }
     // The buffers live in the context's parts, which are still alive here (the registry holds pointers to them).
     gpu.free_buffers();
-    for (Pipeline &pipeline : pipelines) {
-        if (pipeline.pipeline) vk.vkDestroyPipeline(device, pipeline.pipeline, nullptr);
-        for (const auto &version : pipeline.versions)
-            vk.vkDestroyPipeline(device, version.second, nullptr);
-        if (pipeline.layout) vk.vkDestroyPipelineLayout(device, pipeline.layout, nullptr);
-        if (pipeline.setLayout) vk.vkDestroyDescriptorSetLayout(device, pipeline.setLayout, nullptr);
-        if (pipeline.module) vk.vkDestroyShaderModule(device, pipeline.module, nullptr);
-    }
-    if (descriptorPool) vk.vkDestroyDescriptorPool(device, descriptorPool, nullptr);
-    // (then gpu's destructor: the command pool and the device)
+    // (then the members' destructors, after this body: the descriptor pool, the pipelines, last the command pool and
+    // the device)
 }
 
 int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int flags)
@@ -159,7 +151,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
                             kShader_adm_fused_0_16, kShader_adm_fused, kShader_adm_fused_0_8_img,
                             kShader_adm_fused_0_16_img, kShader_adm_fused_0_8_skip, kShader_adm_fused_0_16_skip,
                             kShader_adm_fused_0_8_img_skip, kShader_adm_fused_0_16_img_skip })
-            subgroupSizes[shader] = gpu.narrowSubgroup;
+            pipelines.subgroupSizes[shader] = gpu.narrowSubgroup;
     }
     // Intel's GPUs run ADM's shaders fastest at 8 lanes (Core Ultra 9 285K's
     // iGPU: ADM 2.97 -> 2.42 ms a 1080p pair), but the fused decouple and
@@ -173,10 +165,10 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         for (int i = 0; i < kShaderCount; ++i) {
             const char *name = shader_name(i);
             if (!strncmp(name, "adm_", 4))
-                subgroupSizes[i] = !strncmp(name, "adm_dcm", 7) || !strcmp(name, "adm_csf_den_0")
-                                   || !strcmp(name, "adm_csf_den") ? 16 : 8;
+                pipelines.subgroupSizes[i] = !strncmp(name, "adm_dcm", 7) || !strcmp(name, "adm_csf_den_0")
+                                             || !strcmp(name, "adm_csf_den") ? 16 : 8;
             else if (!strncmp(name, "ms_ssim", 7))
-                subgroupSizes[i] = 16;
+                pipelines.subgroupSizes[i] = 16;
         }
     }
     if (const char *text = getenv("VV_ADM_FUSED"))
@@ -242,7 +234,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
                 uint32_t size = (uint32_t)atoi(item.c_str() + equals + 1);
                 for (int i = 0; i < kShaderCount; ++i)
                     if (name == "*" || name == shader_name(i))
-                        subgroupSizes[i] = size;
+                        pipelines.subgroupSizes[i] = size;
             }
             if (end == std::string::npos)
                 break;
@@ -257,17 +249,15 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     pictures = pictures && v1 && (bpc == 8 || bpc == 10) && !options.fiveFrameWindow && gpu.memoryHandleProperties;
     split = shared && !pictures && (flags >> 3) & 1;  // the pictures need no planes in the slots
 
-    // A set a pass, and one a frame slot more for each pass that reads the
-    // frames: VMAF v1 with CAMBI and SpEED about 150 passes and 7 a slot (up
-    // to 16 slots); VMAF v0.6.1 fewer.
-    const VkDescriptorPoolSize poolSizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 * kMaxBindings },
-                                                { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256 } };  // (vv_pictures')
-    VkDescriptorPoolCreateInfo descriptorInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    descriptorInfo.maxSets = 512;
-    descriptorInfo.poolSizeCount = 2;
-    descriptorInfo.pPoolSizes = poolSizes;
-    if (vk.vkCreateDescriptorPool(device, &descriptorInfo, nullptr, &descriptorPool) != VK_SUCCESS)
-        return fail(-1, "vkCreateDescriptorPool failed");
+    if (int error = builder.create_pool())
+        return error;
+    builder.unordered[0] = &picRef;
+    builder.unordered[1] = &picDis;
+    builder.unordered[2] = &divTable;
+    builder.unordered[3] = &logTable;
+    builder.unordered[4] = &acc;
+    builder.pictures[0] = &picRef;
+    builder.pictures[1] = &picDis;
 
     const uint32_t sampleBytes = bpc > 8 ? 2 : 1;
     strideBytes = ((uint32_t)w * sampleBytes + 3) & ~3u;
@@ -415,6 +405,11 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         if (gpu.run_now(cb) != VK_SUCCESS)
             return fail(-1, "clearing the GPU buffers failed");
     }
+    // VMAF v0.6.1's passes that read the frames where the slots' staging holds them (direct): a set each slot.
+    for (size_t i = 0; direct && !v1 && i < slots.size(); ++i)
+        builder.slotPictures.emplace_back(Bound(&slots[i].staging),
+                                          shared ? Bound(&dis_buffer(slots[i]), disOffset, VK_WHOLE_SIZE)
+                                                 : Bound(&slots[i].stagingDis));
     if (int error = build_passes())
         return error;
     return compile_pipelines();

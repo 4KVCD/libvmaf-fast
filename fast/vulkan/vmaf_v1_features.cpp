@@ -49,21 +49,21 @@ int vv_context::build_passes_v1()
         int32_t constants[kPushBytes / 4] = { w, h, strideWords, bpc, 1 << (bpc - 1), kSlotSad };
         Buffer *previous = &picPrev[options.fiveFrameWindow ? parity : 1 - parity];
         if (pictures) {  // the two pictures' textures, each frame
-            error = add_pass(motion[parity], deep ? kShader_motion_v1_16_img : kShader_motion_v1_8_img,
-                             { kPictureBinding, kPictureBinding, &acc }, constants, kPushBytes, groups(w, 64),
-                             groups(h, 16));
+            error = builder.add(motion[parity], deep ? kShader_motion_v1_16_img : kShader_motion_v1_8_img,
+                                { kPictureBinding, kPictureBinding, &acc }, constants, kPushBytes, groups(w, 64),
+                                groups(h, 16));
             if (!error)
-                error = per_slot(motion[parity], [&](Slot &) {
+                error = builder.per_slot(motion[parity], slots, [&](Slot &) {
                     return std::vector<Bound>{ kPictureBinding, kPictureBinding, Bound(&acc) };
                 });
             if (!error)
                 motion[parity].back().pictureRole = kPictureMotion;
             continue;
         }
-        error = add_pass(motion[parity], deep ? kShader_motion_v1_16 : kShader_motion_v1_8,
-                         { &picRef, previous, &acc }, constants, 6 * 4, groups(w, 64), groups(h, 16));
+        error = builder.add(motion[parity], deep ? kShader_motion_v1_16 : kShader_motion_v1_8,
+                            { &picRef, previous, &acc }, constants, 6 * 4, groups(w, 64), groups(h, 16));
         if (!error && direct)  // the frame before's (or the one before it) reference where it is: its slot
-            error = per_slot(motion[parity], [&](Slot &slot) {
+            error = builder.per_slot(motion[parity], slots, [&](Slot &slot) {
                 const size_t count = slots.size(), lag = options.fiveFrameWindow ? 2 : 1;
                 Slot &before = slots[((size_t)(&slot - slots.data()) + count - lag) % count];
                 return std::vector<Bound>{ slot_ref(slot), slot_ref(before), Bound(&acc) };
@@ -235,12 +235,12 @@ int vv_context::build_passes_v1()
                 uint32_t pushed[kPushBytes / 4] = { constants[0], constants[1] };
                 const int shader = skip ? (deep ? kShader_adm_fused_0_16_img_skip : kShader_adm_fused_0_8_img_skip)
                                         : (deep ? kShader_adm_fused_0_16_img : kShader_adm_fused_0_8_img);
-                error = add_pass(scored, shader,
-                                 { kPictureBinding, kPictureBinding, &divTable, &admParams, &acc, &bandsRef[1],
-                                   &bandsDis[1], &admPartial },
-                                 pushed, kPushBytes, chunks, groups(rows, kAdmBandRows));
+                error = builder.add(scored, shader,
+                                    { kPictureBinding, kPictureBinding, &divTable, &admParams, &acc, &bandsRef[1],
+                                      &bandsDis[1], &admPartial },
+                                    pushed, kPushBytes, chunks, groups(rows, kAdmBandRows));
                 if (!error)
-                    error = per_slot(scored, [&](Slot &) {
+                    error = builder.per_slot(scored, slots, [&](Slot &) {
                         return std::vector<Bound>{ kPictureBinding, kPictureBinding, Bound(&divTable),
                                                    Bound(&admParams), Bound(&acc), Bound(&bandsRef[1]),
                                                    Bound(&bandsDis[1]), Bound(&admPartial) };
@@ -250,26 +250,27 @@ int vv_context::build_passes_v1()
             } else if (scale == 0) {
                 const int shader = skip ? (deep ? kShader_adm_fused_0_16_skip : kShader_adm_fused_0_8_skip)
                                         : (deep ? kShader_adm_fused_0_16 : kShader_adm_fused_0_8);
-                error = add_pass(scored, shader,
-                                 { inRef, inDis, &divTable, &admParams, &acc, &bandsRef[1], &bandsDis[1], &admPartial },
-                                 constants, sizeof constants, chunks, groups(rows, kAdmBandRows));
+                error = builder.add(scored, shader,
+                                    { inRef, inDis, &divTable, &admParams, &acc, &bandsRef[1], &bandsDis[1],
+                                      &admPartial },
+                                    constants, sizeof constants, chunks, groups(rows, kAdmBandRows));
                 if (!error && direct)
-                    error = per_slot(scored, [&](Slot &slot) {
+                    error = builder.per_slot(scored, slots, [&](Slot &slot) {
                         return std::vector<Bound>{ slot_ref(slot), slot_dis(slot), Bound(&divTable), Bound(&admParams),
                                                    Bound(&acc), Bound(&bandsRef[1]), Bound(&bandsDis[1]),
                                                    Bound(&admPartial) };
                     });
             } else {
-                error = next ? add_pass(scored, kShader_adm_fused_next, { &bandsRef[set], &bandsDis[set], &divTable,
-                                        &admParams, &acc, &admPartial, &bandsRef[1 - set], &bandsDis[1 - set] },
-                                        constants, sizeof constants, chunks, groups(rows, kAdmBandRowsSmall))
-                             : add_pass(scored, kShader_adm_fused, { &bandsRef[set], &bandsDis[set], &divTable, &admParams,
-                                        &acc, &admPartial }, constants, sizeof constants, chunks,
-                                        groups(rows, kAdmBandRowsSmall));
+                error = next ? builder.add(scored, kShader_adm_fused_next, { &bandsRef[set], &bandsDis[set], &divTable,
+                                           &admParams, &acc, &admPartial, &bandsRef[1 - set], &bandsDis[1 - set] },
+                                           constants, sizeof constants, chunks, groups(rows, kAdmBandRowsSmall))
+                             : builder.add(scored, kShader_adm_fused, { &bandsRef[set], &bandsDis[set], &divTable, &admParams,
+                                           &acc, &admPartial }, constants, sizeof constants, chunks,
+                                           groups(rows, kAdmBandRowsSmall));
             }
             if (!error && !skip)
-                error = add_pass(scored, kShader_adm_rowsum, { &bandsRef[set], &bandsDis[set], &divTable, &admParams, &acc,
-                                 &admPartial }, constants, sizeof constants, groups(rows * 9, 256), 1);
+                error = builder.add(scored, kShader_adm_rowsum, { &bandsRef[set], &bandsDis[set], &divTable, &admParams, &acc,
+                                    &admPartial }, constants, sizeof constants, groups(rows * 9, 256), 1);
         }
         inW = bw;
         inH = bh;
