@@ -44,6 +44,7 @@ python fast\tests\compare_vmaf_v1.py --matrix [--device N]
 python fast\tests\diagnose_vmaf_vulkan.py [--device N]
 python fast\tests\bench_vmaf_vulkan.py REFERENCE DISTORTED --size 3840x2160 --bits 10
 python fast\tests\bench_readme.py REFERENCE DISTORTED [--size 1920x1080 --pairs 960] [--vmaf-only]
+python fast\tests\ab_vmaf_vulkan.py --base DIST --new DIST [--device NAME]
 ```
 
 - `compare_vmaf_vulkan.py --matrix`: Vulkan's features and VMAF and NEG scores
@@ -59,6 +60,11 @@ python fast\tests\bench_readme.py REFERENCE DISTORTED [--size 1920x1080 --pairs 
 - `bench_readme.py`: the landing page's speed tables, every route on every
   GPU it finds (its docstring lists the runs). The GPU-decoded routes need an
   NVIDIA GPU.
+- `ab_vmaf_vulkan.py`: two builds of `vmaf_vulkan.dll` (each a folder laid
+  out as `VMAF_FAST_DIST` takes it) on every route and knob of the engine, 74
+  cases, everything they give compared bit for bit: for a change that must
+  not change any output (a refactor, a speed-up). Run it on a discrete and an
+  integrated GPU (`--device`, a part of the GPU's name).
 
 `VMAF_FAST_DIST` points the bindings at DLLs elsewhere, `VMAF_FAST_MODELS` at
 the model files (by default `model/` of this repository).
