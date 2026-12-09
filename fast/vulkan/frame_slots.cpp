@@ -9,6 +9,7 @@
 
 int vv_context::collect(Slot &slot)
 {
+    const DeviceApi &vk = gpu.vk;
     if (!slot.busy)
         return 0;
     const double waitStart = profile ? now_ns() : 0.0;
@@ -26,7 +27,7 @@ int vv_context::collect(Slot &slot)
             return fail(-5, "the decoder did not copy a frame in 60 seconds");
         }
     }
-    VkResult result = vk.vkWaitForFences(device, 1, &slot.fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+    VkResult result = vk.vkWaitForFences(gpu.device, 1, &slot.fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
     if (profile) {
         cpuNs[kCpuWait] += now_ns() - waitStart;
         ++cpuCount[kCpuWait];
@@ -37,13 +38,13 @@ int vv_context::collect(Slot &slot)
         return fail(-5, result == VK_TIMEOUT ? "the GPU did not finish a frame in 60 seconds"
                                              : "the GPU failed (" + std::to_string(result) + ")");
     }
-    vk.vkResetFences(device, 1, &slot.fence);
+    vk.vkResetFences(gpu.device, 1, &slot.fence);
     if (profile) {
         const size_t s = (size_t)(&slot - slots.data());
         const std::vector<int> &labels = slotLabels[s];
         std::vector<uint64_t> stamps(labels.size() + 1);
         if (!labels.empty() &&
-            vk.vkGetQueryPoolResults(device, queryPool, (uint32_t)(s * kQueriesPerSlot), (uint32_t)stamps.size(),
+            vk.vkGetQueryPoolResults(gpu.device, queryPool, (uint32_t)(s * kQueriesPerSlot), (uint32_t)stamps.size(),
                                      stamps.size() * 8, stamps.data(), 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             profilePairNs += (double)(stamps[labels.size()] - stamps[0]) * timestampNs;
             ++profilePairs;
@@ -321,4 +322,26 @@ int vv_context::flush()
         cambiPool.merge(records);
     }
     return error;
+}
+
+// Copies `data` into a device buffer through slot 0's command buffer (and
+// a staging buffer of its own): slot 0's frame, if one is in flight, first.
+int vv_context::upload(Buffer &target, const void *data, size_t bytes)
+{
+    if (int error = collect(slots[0]))
+        return error;
+    ScopedBuffer staging(gpu);
+    if (int error = staging.create(bytes, Memory::readback))
+        return error;
+    memcpy(staging.buffer.mapped, data, bytes);
+    const DeviceApi &vk = gpu.vk;
+    VkCommandBuffer commands = slots[0].commands;
+    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk.vkBeginCommandBuffer(commands, &begin);
+    VkBufferCopy region = { 0, 0, bytes };
+    vk.vkCmdCopyBuffer(commands, staging.buffer.buffer, target.buffer, 1, &region);
+    vk.vkEndCommandBuffer(commands);
+    const VkResult result = gpu.run_now(commands);
+    return result == VK_SUCCESS ? 0 : fail(-1, "uploading a table to the GPU failed");
 }

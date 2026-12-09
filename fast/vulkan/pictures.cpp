@@ -12,6 +12,7 @@
 // in pictureCache, or a negative error.
 int vv_context::import_picture(HANDLE handle, uint32_t width, uint32_t height)
 {
+    const DeviceApi &vk = gpu.vk;
     for (size_t i = 0; i < pictureCache.size(); ++i)
         if (pictureCache[i].handle == handle && pictureCache[i].width == width && pictureCache[i].height == height)
             return (int)i;
@@ -40,19 +41,19 @@ int vv_context::import_picture(HANDLE handle, uint32_t width, uint32_t height)
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     auto discard = [&](const char *text) {
         for (VkImageView view : picture.views)
-            if (view) vk.vkDestroyImageView(device, view, nullptr);
-        if (picture.image) vk.vkDestroyImage(device, picture.image, nullptr);
-        if (picture.memory) vk.vkFreeMemory(device, picture.memory, nullptr);
+            if (view) vk.vkDestroyImageView(gpu.device, view, nullptr);
+        if (picture.image) vk.vkDestroyImage(gpu.device, picture.image, nullptr);
+        if (picture.memory) vk.vkFreeMemory(gpu.device, picture.memory, nullptr);
         return fail(-1, text);
     };
-    if (vk.vkCreateImage(device, &info, nullptr, &picture.image) != VK_SUCCESS)
+    if (vk.vkCreateImage(gpu.device, &info, nullptr, &picture.image) != VK_SUCCESS)
         return discard("vv_pictures: Vulkan cannot take the decoder's pictures");
     VkMemoryWin32HandlePropertiesKHR properties = { VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR };
-    memoryHandleProperties(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT, handle, &properties);
+    gpu.memoryHandleProperties(gpu.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT, handle, &properties);
     VkMemoryRequirements requirements;
-    vk.vkGetImageMemoryRequirements(device, picture.image, &requirements);
+    vk.vkGetImageMemoryRequirements(gpu.device, picture.image, &requirements);
     int type = -1;
-    for (uint32_t i = 0; i < memoryProperties.memoryTypeCount && type < 0; ++i)
+    for (uint32_t i = 0; i < gpu.memoryProperties.memoryTypeCount && type < 0; ++i)
         if ((requirements.memoryTypeBits & properties.memoryTypeBits) & (1u << i))
             type = (int)i;
     VkMemoryDedicatedAllocateInfo exclusive = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
@@ -65,8 +66,8 @@ int vv_context::import_picture(HANDLE handle, uint32_t width, uint32_t height)
     allocate.pNext = &import;
     allocate.allocationSize = requirements.size;
     allocate.memoryTypeIndex = (uint32_t)type;
-    if (type < 0 || vk.vkAllocateMemory(device, &allocate, nullptr, &picture.memory) != VK_SUCCESS
-        || vk.vkBindImageMemory(device, picture.image, picture.memory, 0) != VK_SUCCESS)
+    if (type < 0 || vk.vkAllocateMemory(gpu.device, &allocate, nullptr, &picture.memory) != VK_SUCCESS
+        || vk.vkBindImageMemory(gpu.device, picture.image, picture.memory, 0) != VK_SUCCESS)
         return discard("vv_pictures: Vulkan cannot take the decoder's pictures");
     for (int plane = 0; plane < 2; ++plane) {
         VkImageViewCreateInfo view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
@@ -76,7 +77,7 @@ int vv_context::import_picture(HANDLE handle, uint32_t width, uint32_t height)
                                  : (wide ? VK_FORMAT_R16G16_UINT : VK_FORMAT_R8G8_UINT);
         view.subresourceRange = { (VkImageAspectFlags)(plane == 0 ? VK_IMAGE_ASPECT_PLANE_0_BIT
                                                                   : VK_IMAGE_ASPECT_PLANE_1_BIT), 0, 1, 0, 1 };
-        if (vk.vkCreateImageView(device, &view, nullptr, &picture.views[plane]) != VK_SUCCESS)
+        if (vk.vkCreateImageView(gpu.device, &view, nullptr, &picture.views[plane]) != VK_SUCCESS)
             return discard("vv_pictures: Vulkan cannot view the decoder's pictures' planes");
     }
     pictureCache.push_back(picture);
@@ -120,6 +121,7 @@ int vv_context::set_pictures(HANDLE reference, uint32_t referenceW, uint32_t ref
 // before is done).
 void vv_context::picture_descriptors(VkDescriptorSet set, const Pass &pass, const Slot &slot)
 {
+    const DeviceApi &vk = gpu.vk;
     VkDescriptorImageInfo infos[2];
     VkWriteDescriptorSet writes[2];
     uint32_t count = 0;
@@ -140,13 +142,14 @@ void vv_context::picture_descriptors(VkDescriptorSet set, const Pass &pass, cons
     case kPictureSpeed: add(0, slot.pictureRef, 1); add(4, slot.pictureDis, 1); break;
     default: break;
     }
-    vk.vkUpdateDescriptorSets(device, count, writes, 0, nullptr);
+    vk.vkUpdateDescriptorSets(gpu.device, count, writes, 0, nullptr);
 }
 
 // The frame's pictures taken from Direct3D 11 (the external queue family)
 // before its passes, or given back after them.
 void vv_context::picture_barriers(VkCommandBuffer cb, const Slot &slot, bool acquire)
 {
+    const DeviceApi &vk = gpu.vk;
     VkImageMemoryBarrier barriers[3];
     uint32_t count = 0;
     for (int picture : { slot.pictureRef, slot.pictureDis, slot.picturePrev }) {
@@ -161,8 +164,8 @@ void vv_context::picture_barriers(VkCommandBuffer cb, const Slot &slot, bool acq
         b.dstAccessMask = acquire ? VK_ACCESS_SHADER_READ_BIT : 0;
         b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_EXTERNAL : queueFamily;
-        b.dstQueueFamilyIndex = acquire ? queueFamily : VK_QUEUE_FAMILY_EXTERNAL;
+        b.srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_EXTERNAL : gpu.queueFamily;
+        b.dstQueueFamilyIndex = acquire ? gpu.queueFamily : VK_QUEUE_FAMILY_EXTERNAL;
         b.image = pictureCache[(size_t)picture].image;
         b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     }

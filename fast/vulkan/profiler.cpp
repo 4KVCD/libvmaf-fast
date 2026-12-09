@@ -21,21 +21,22 @@ double vv_context::now_ns() const
 
 int vv_context::enable_profile()
 {
+    const DeviceApi &vk = gpu.vk;
     if (frames || profile)
         return fail(-3, "profiling is started before the first frame");
     VkPhysicalDeviceProperties properties;
-    api->vkGetPhysicalDeviceProperties(physical, &properties);
+    gpu.api->vkGetPhysicalDeviceProperties(gpu.physical, &properties);
     uint32_t familyCount = 0;
-    api->vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
+    gpu.api->vkGetPhysicalDeviceQueueFamilyProperties(gpu.physical, &familyCount, nullptr);
     std::vector<VkQueueFamilyProperties> families(familyCount);
-    api->vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
-    if (!families[queueFamily].timestampValidBits || properties.limits.timestampPeriod <= 0.0f)
-        return fail(-4, deviceName + " has no timestamps on its compute queue");
+    gpu.api->vkGetPhysicalDeviceQueueFamilyProperties(gpu.physical, &familyCount, families.data());
+    if (!families[gpu.queueFamily].timestampValidBits || properties.limits.timestampPeriod <= 0.0f)
+        return fail(-4, gpu.deviceName + " has no timestamps on its compute queue");
     timestampNs = properties.limits.timestampPeriod;
     VkQueryPoolCreateInfo info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
     info.queryType = VK_QUERY_TYPE_TIMESTAMP;
     info.queryCount = (uint32_t)(kQueriesPerSlot * slots.size());
-    if (vk.vkCreateQueryPool(device, &info, nullptr, &queryPool) != VK_SUCCESS)
+    if (vk.vkCreateQueryPool(gpu.device, &info, nullptr, &queryPool) != VK_SUCCESS)
         return fail(-1, "vkCreateQueryPool failed");
     slotLabels.assign(slots.size(), {});
     profile = true;

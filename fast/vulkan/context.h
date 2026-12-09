@@ -8,6 +8,7 @@
 #pragma once
 
 #include "vk_loader.h"
+#include "device.h"
 #include "frame_records.h"
 #include "passes.h"
 #include "frame_slots.h"
@@ -23,19 +24,11 @@
 using namespace vv;
 
 struct vv_context {
-    InstanceApi *api = nullptr;
-    DeviceApi vk;
-    VkPhysicalDevice physical = VK_NULL_HANDLE;
-    VkPhysicalDeviceMemoryProperties memoryProperties = {};
-    VkDevice device = VK_NULL_HANDLE;
-    VkQueue queue = VK_NULL_HANDLE;
-    uint32_t queueFamily = 0;
-    VkCommandPool commandPool = VK_NULL_HANDLE;
+    // The GPU: declared first, so destroyed last (its device and command pool), after everything made from it.
+    VulkanDevice gpu;
     VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
-    std::string deviceName;
 
     int w = 0, h = 0, bpc = 8;
-    bool nativeDouble = false;
     // VMAF v1: ADM3 and motion3 as libvmaf's CPU code calculates them.
     bool v1 = false;
     V1Options options;
@@ -50,15 +43,9 @@ struct vv_context {
     int skip = 0;  // timing tests: 1 = no motion, 2 = no VIF, 4 = no ADM
     int passLimit = 0;  // timing tests: only the first N scored passes
     int decoupleVariant = 0;  // adm_decouple_0's VARIANT (shaders/adm_decouple.slang)
-    // VIF's two passes as one (vif_fused); VV_VIF_FUSED=0 for the two, to compare.
+    // VIF's two passes as one (vif_fused, where the GPU has subgroup arithmetic); VV_VIF_FUSED=0 for the two, to
+    // compare.
     bool vifFused = true;
-    // The GPU has subgroup arithmetic (Vulkan 1.1's, optional): motion adds
-    // up its groups' distances with it (motion_8w, _16w), as vif_fused its sums.
-    bool subgroupSums = true;
-    // Subgroups of 32 lanes for the shaders that are faster in them (on an AMD
-    // GPU, whose driver gives compute shaders 64 lanes unless asked): 32 if the
-    // GPU takes a required size (VK_EXT_subgroup_size_control), else 0.
-    uint32_t narrowSubgroup = 0;
     uint32_t strideBytes = 0, planeBytes = 0;
     // The first passes read each pair's frames where they were written (the
     // frame slot's staging buffers: the reference's in staging, the
@@ -93,18 +80,11 @@ struct vv_context {
     // allocation only once a process: NVIDIA's on Windows refused a second
     // import of one, by CUDA or by another Vulkan device alike.
     bool split = false;
-    PFN_vkGetMemoryWin32HandleKHR getMemoryHandle = nullptr;
-    // A decoder's timeline semaphore (vv_import_timeline): its GPU copies into
-    // the slots signal it, and a frame is submitted once the value of its own
-    // (vv_commit_after) is reached, so that neither the decoder nor the
-    // caller waits for the copies.
-    bool timelines = false;  // the device takes timeline semaphores from other APIs
+    // A decoder's timeline semaphore (vv_import_timeline, where the device takes them: gpu.timelines): its GPU
+    // copies into the slots signal it, and a frame is submitted once the value of its own (vv_commit_after) is
+    // reached, so that neither the decoder nor the caller waits for the copies.
     VkSemaphore copied = VK_NULL_HANDLE;
     uint64_t copiedValue = 0;  // the next commit's, 0: none
-    PFN_vkImportSemaphoreWin32HandleKHR importSemaphore = nullptr;
-    PFN_vkCreateSemaphore createSemaphore = nullptr;
-    PFN_vkDestroySemaphore destroySemaphore = nullptr;
-    PFN_vkWaitSemaphores waitSemaphores = nullptr;
     // The submit thread, started by vv_import_timeline: it takes every
     // committed frame in order, waits on the CPU (asleep) until the decoder's
     // copies of it are done, then submits it. Not a submission that waits on
@@ -123,20 +103,13 @@ struct vv_context {
     std::deque<Submission> submissions;
     bool submitStop = false;
     std::string submitError;  // the thread's failure, reported on the caller's thread
-    // The queue is used from two threads once the submit thread runs:
-    // vkQueueSubmit and vkDeviceWaitIdle hold this.
-    std::mutex queueMutex;
     void submit_thread();
     VkResult submit_frame(Slot &slot, uint64_t after);
-    VkResult run_now(VkCommandBuffer commands);
-    uint8_t deviceUuid[VK_UUID_SIZE] = {}, driverUuid[VK_UUID_SIZE] = {};
     // The SIMD width each shader is compiled for (VK_EXT_subgroup_size_control:
     // 8, 16 or 32 lanes on Intel's GPUs), 0 for the driver's choice.
     uint32_t subgroupSizes[kShaderCount] = {};
-    bool subgroupSizeControl = false;
 
     Pipeline pipelines[kShaderCount];
-    std::vector<Buffer *> buffers;
     Buffer picRef, picDis, blur[2], vifTmp, rdRef[2], rdDis[2], logTable, divTable;
     // ADM's band images by scale parity: h, v, d (bandsRef, bandsDis) and a
     // (bandsARef, bandsADis), as common.slang's adm_hvd describes.
@@ -153,15 +126,6 @@ struct vv_context {
     // before's rounding.
     Buffer admRows[kScales];
     bool admFused = true;
-    // The GPU reads 16-bit integers from storage buffers (storageBuffer16BitAccess
-    // and shaderInt16, both enabled): VIF scale 0 reads 16-bit samples so
-    // (vif_fused_0_16s; Core Ultra 9 285K's iGPU, 4K: 7.63 -> 7.46 ms), and
-    // ADM scale 0's transform stores a so (adm_dwt_0_8a, _16a).
-    bool samples16 = false;
-    // And 8-bit integers (VK_KHR_8bit_storage's storageBuffer8BitAccess,
-    // VK_KHR_shader_float16_int8's shaderInt8): VIF scale 0 reads 8-bit
-    // samples so (vif_fused_0_8s).
-    bool samples8 = false;
 
     std::vector<Pass> motion[2];  // by frame parity
     std::vector<Pass> scored;     // VIF and ADM (and VMAF v1's CAMBI)
@@ -225,7 +189,7 @@ struct vv_context {
     // where that is the GPU's own memory (an integrated GPU, barFrames) and
     // nothing else reads the pictures (flag bits 16 and 18): no copy into
     // picRef and picDis for passes that read each sample a few times.
-    bool luma_from_staging() const { return !direct && (skip & 5) == 5 && (integratedGpu || barFrames); }
+    bool luma_from_staging() const { return !direct && (skip & 5) == 5 && (gpu.integratedGpu || barFrames); }
 
     // MS-SSIM (vv_v1_ms_ssim, shaders/ms_ssim.slang) of the luma (msSsimPlanes
     // 1) or of Y, Cb and Cr (3: the chroma from ciedeChroma), five scales a
@@ -329,18 +293,9 @@ struct vv_context {
     double profilePairNs = 0;
     unsigned profilePairs = 0;
     uint64_t profileFirst = 0, profileLast = 0;
-    std::string statsFile;  // VV_PIPELINE_STATS
-    // An integrated GPU (create_buffer: frames' staging in its own mappable memory).
-    bool integratedGpu = false;
 
     ~vv_context();
     int init(int deviceIndex, int width, int height, int bitDepth, int flags);
-    // `upload`: host memory the CPU only writes and the GPU reads (frames' planes).
-    int create_buffer(Buffer &buffer, VkDeviceSize size, bool hostVisible, bool exported = false, bool upload = false);
-    void destroy_last_buffer(Buffer &buffer);
-    void free_buffer(Buffer &buffer);
-    // A buffer made again at another size, before any pass binds it.
-    int remake_buffer(Buffer &buffer, VkDeviceSize size, bool hostVisible, bool upload);
     VkPipeline find_pipeline(int shader, const std::vector<uint32_t> &words) const;
     VkResult compile_pipeline(int shader, const std::vector<uint32_t> &words, VkPipeline *out) const;
     int compile_pipelines();
@@ -367,7 +322,6 @@ struct vv_context {
     std::vector<Picture> pictureCache;
     int lastPicture = -1;
     uint32_t lastPlace[2] = {};
-    PFN_vkGetMemoryWin32HandlePropertiesKHR memoryHandleProperties = nullptr;
     int import_picture(HANDLE handle, uint32_t width, uint32_t height);
     int set_pictures(HANDLE reference, uint32_t referenceW, uint32_t referenceH, int referenceX, int referenceY,
                      HANDLE distorted, uint32_t distortedW, uint32_t distortedH, int distortedX, int distortedY);

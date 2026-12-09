@@ -4,24 +4,14 @@
 // (https://opensource.org/licenses/BSDplusPatent); see
 // LICENSE at the root of this repository.
 //
-// Buffers, pipelines and passes: what the recorded GPU work is made of.
+// Pipelines and passes: what the recorded GPU work is made of (with device.h's buffers).
 #pragma once
 
-#include "vk_loader.h"
+#include "device.h"
 #include "shaders_enum.h"
+#include "vk_loader.h"
 
 namespace vv {
-
-struct Buffer {
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkDeviceSize size = 0;
-    VkDeviceSize allocation = 0;  // of its memory, which another API imports by that size
-    uint32_t memoryType = 0;      // which another API on Vulkan imports it as
-    void *mapped = nullptr;
-    // A buffer meant for the GPU's own memory that went in other memory, the GPU's being full (vv_memory).
-    bool spilled = false;
-};
 
 struct Pipeline {
     VkShaderModule module = VK_NULL_HANDLE;

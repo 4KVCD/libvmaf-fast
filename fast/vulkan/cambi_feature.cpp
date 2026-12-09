@@ -48,18 +48,18 @@ int vv_context::enable_cambi(const double *values)
         { &cambiState, 36 * 4 },  // shaders/cambi.slang's state (STATE_*)
     };
     for (auto &entry : sized) {
-        if (int error = create_buffer(*entry.buffer, entry.bytes, false))
+        if (int error = gpu.create_buffer(*entry.buffer, entry.bytes, Memory::device))
             return error;
     }
     for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
         const VkDeviceSize n = (VkDeviceSize)c.scale_w[scale] * c.scale_h[scale];
         const bool decimated = scale > 0 || c.speedup;
-        if (int error = create_buffer(cambiFiltered[scale], n * 4, false))
+        if (int error = gpu.create_buffer(cambiFiltered[scale], n * 4, Memory::device))
             return error;
-        if (int error = create_buffer(cambiC[scale], n * 4, false))
+        if (int error = gpu.create_buffer(cambiC[scale], n * 4, Memory::device))
             return error;
         if (decimated) {
-            if (int error = create_buffer(cambiMask[scale], n * 4, false))
+            if (int error = gpu.create_buffer(cambiMask[scale], n * 4, Memory::device))
                 return error;
         }
     }
@@ -70,7 +70,7 @@ int vv_context::enable_cambi(const double *values)
         if (int error = upload(cambiState, zeros, sizeof zeros))
             return error;
     }
-    if (int error = create_buffer(cambiArgs, V1_CAMBI_SCALES * 3 * 4, false))
+    if (int error = gpu.create_buffer(cambiArgs, V1_CAMBI_SCALES * 3 * 4, Memory::device))
         return error;
     VkDeviceSize keepWords = 0;
     for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
@@ -78,7 +78,7 @@ int vv_context::enable_cambi(const double *values)
         keepWords += (VkDeviceSize)c.scale_w[scale] * c.scale_h[scale];
     }
     for (Slot &slot : slots) {
-        if (int error = create_buffer(slot.cambiKeep, keepWords * 4, true))
+        if (int error = gpu.create_buffer(slot.cambiKeep, keepWords * 4, Memory::readback))
             return error;
     }
 

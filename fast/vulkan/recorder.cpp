@@ -9,6 +9,7 @@
 
 int vv_context::commit(bool score)
 {
+    const DeviceApi &vk = gpu.vk;
     if (!pending)
         return fail(-3, "no frame was started");
     if (pictures && pending->pictureRef < 0)  // (its staging buffer has no planes: a few bytes)

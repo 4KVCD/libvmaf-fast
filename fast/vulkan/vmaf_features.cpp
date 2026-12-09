@@ -216,7 +216,7 @@ int vv_context::build_passes()
     // Motion (integer_motion_cuda.c: calculate_motion_score).
     for (int parity = 0; parity < 2 && !error && !(skip & 1); ++parity) {
         const int32_t constants[] = { w, h, strideWords, bpc, 1 << (bpc - 1), kSlotSad };
-        const int shader = subgroupSums ? (deep ? kShader_motion_16w : kShader_motion_8w)
+        const int shader = gpu.subgroupSums ? (deep ? kShader_motion_16w : kShader_motion_8w)
                                         : (deep ? kShader_motion_16 : kShader_motion_8);
         error = add_pass(motion[parity], shader,
                          { &picRef, &blur[parity], &blur[1 - parity], &acc }, constants, sizeof constants,
@@ -243,7 +243,7 @@ int vv_context::build_passes()
             Buffer *inRef = scale == 0 ? &picRef : &rdRef[(scale - 1) % 2];
             Buffer *inDis = scale == 0 ? &picDis : &rdDis[(scale - 1) % 2];
             const int nextStride = (sw + 1) / 2;
-            if (vifFused && !nativeDouble) {
+            if (vifFused && !gpu.nativeDouble) {
                 // Both passes in one, the vertical pass's results in group
                 // memory (shaders/vif_fused.slang).
                 const uint32_t fused[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)sourceStride,
@@ -251,8 +251,8 @@ int vv_context::build_passes()
                                            (uint32_t)(kSlotVif + scale * kVifSums),
                                            (uint32_t)epsilon, (uint32_t)(epsilon >> 32) };
                 // 16-bit samples read as such where the GPU can (samples16).
-                const int shader = scale == 0 ? (!deep ? (samples8 ? kShader_vif_fused_0_8s : kShader_vif_fused_0_8)
-                                                 : samples16 ? kShader_vif_fused_0_16s : kShader_vif_fused_0_16)
+                const int shader = scale == 0 ? (!deep ? (gpu.samples8 ? kShader_vif_fused_0_8s : kShader_vif_fused_0_8)
+                                                 : gpu.samples16 ? kShader_vif_fused_0_16s : kShader_vif_fused_0_16)
                                               : kShader_vif_fused_1 + (scale - 1);
                 error = add_pass(scored, shader, { inRef, inDis, &rdRef[scale % 2], &rdDis[scale % 2], &acc, &logTable },
                                  fused, sizeof fused, groups(sw, 160), groups(sh, kVifTileRows[scale]));  // its TW x TH tiles
@@ -270,7 +270,7 @@ int vv_context::build_passes()
             const uint32_t horizontal[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)nextStride,
                                             (uint32_t)(kSlotVif + scale * kVifSums),
                                             (uint32_t)epsilon, (uint32_t)(epsilon >> 32) };
-            const int horizontalShader = (nativeDouble ? kShader_vif_hori_native_0 : kShader_vif_hori_0) + scale;
+            const int horizontalShader = (gpu.nativeDouble ? kShader_vif_hori_native_0 : kShader_vif_hori_0) + scale;
             error = add_pass(scored, horizontalShader,
                              { &vifTmp, &rdRef[scale % 2], &rdDis[scale % 2], &acc, &logTable }, horizontal,
                              sizeof horizontal, groups(sw, 64), (uint32_t)sh);
@@ -300,7 +300,7 @@ int vv_context::build_passes()
             // Scales 1-3: a shader each, with these shifts (kV, kH) built in. Scale 0
             // stores a as 16-bit values where the GPU can (samples16).
             const int shader = scale != 0 ? kShader_adm_dwt_1 + (scale - 1)
-                               : samples16 ? (deep ? kShader_adm_dwt_0_16a : kShader_adm_dwt_0_8a)
+                               : gpu.samples16 ? (deep ? kShader_adm_dwt_0_16a : kShader_adm_dwt_0_8a)
                                            : (deep ? kShader_adm_dwt_0_16 : kShader_adm_dwt_0_8);
             error = add_pass(scored, shader, { inRef, inDis, &bandsRef[set], &bandsDis[set], &bandsARef[set],
                                                &bandsADis[set] }, constants,

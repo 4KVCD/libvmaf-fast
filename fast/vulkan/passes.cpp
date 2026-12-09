@@ -27,6 +27,7 @@ VkPipeline vv_context::find_pipeline(int shader, const std::vector<uint32_t> &wo
 // constant k: word k, where it has any).
 VkResult vv_context::compile_pipeline(int shader, const std::vector<uint32_t> &words, VkPipeline *out) const
 {
+    const DeviceApi &vk = gpu.vk;
     const Pipeline &pipeline = pipelines[shader];
     VkComputePipelineCreateInfo info = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -35,7 +36,7 @@ VkResult vv_context::compile_pipeline(int shader, const std::vector<uint32_t> &w
     info.stage.pName = "main";
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT required = {
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT };
-    if (subgroupSizeControl && subgroupSizes[shader]) {
+    if (gpu.subgroupSizeControl && subgroupSizes[shader]) {
         required.requiredSubgroupSize = subgroupSizes[shader];
         info.stage.pNext = &required;
     }
@@ -47,9 +48,9 @@ VkResult vv_context::compile_pipeline(int shader, const std::vector<uint32_t> &w
     if (pipeline.specialized)
         info.stage.pSpecializationInfo = &specialization;
     info.layout = pipeline.layout;
-    if (!statsFile.empty())
+    if (!gpu.statsFile.empty())
         info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
-    return vk.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, out);
+    return vk.vkCreateComputePipelines(gpu.device, VK_NULL_HANDLE, 1, &info, nullptr, out);
 }
 
 // Every pass's pipeline: those not made yet compiled (a specialized shader
@@ -105,7 +106,7 @@ int vv_context::compile_pipelines()
             pipeline.versions.emplace_back(job.words, job.made);
         else
             pipeline.pipeline = job.made;
-        if (!statsFile.empty())
+        if (!gpu.statsFile.empty())
             write_pipeline_stats(kShaders[job.shader].name, job.made);
     }
     for (Pass *pass : passes)
@@ -118,6 +119,7 @@ int vv_context::compile_pipelines()
 // decoration 1) anywhere in it.
 int vv_context::make_layouts(int shader, uint32_t bindings)
 {
+    const DeviceApi &vk = gpu.vk;
     Pipeline &pipeline = pipelines[shader];
     pipeline.bindings = bindings;
     // And the bindings it only reads: variables decorated NonWritable (24)
@@ -141,7 +143,7 @@ int vv_context::make_layouts(int shader, uint32_t bindings)
     VkShaderModuleCreateInfo module = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     module.codeSize = kShaders[shader].bytes;
     module.pCode = kShaders[shader].code;
-    if (vk.vkCreateShaderModule(device, &module, nullptr, &pipeline.module) != VK_SUCCESS)
+    if (vk.vkCreateShaderModule(gpu.device, &module, nullptr, &pipeline.module) != VK_SUCCESS)
         return fail(-1, std::string("vkCreateShaderModule failed for ") + kShaders[shader].name);
     VkDescriptorSetLayoutBinding layoutBindings[kMaxBindings] = {};
     // vv_pictures' shaders: the pictures' textures (the bindings in `images`).
@@ -165,7 +167,7 @@ int vv_context::make_layouts(int shader, uint32_t bindings)
     VkDescriptorSetLayoutCreateInfo setLayout = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     setLayout.bindingCount = bindings;
     setLayout.pBindings = layoutBindings;
-    if (vk.vkCreateDescriptorSetLayout(device, &setLayout, nullptr, &pipeline.setLayout) != VK_SUCCESS)
+    if (vk.vkCreateDescriptorSetLayout(gpu.device, &setLayout, nullptr, &pipeline.setLayout) != VK_SUCCESS)
         return fail(-1, "vkCreateDescriptorSetLayout failed");
     VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushBytes };
     VkPipelineLayoutCreateInfo layout = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -173,18 +175,18 @@ int vv_context::make_layouts(int shader, uint32_t bindings)
     layout.pSetLayouts = &pipeline.setLayout;
     layout.pushConstantRangeCount = 1;
     layout.pPushConstantRanges = &range;
-    if (vk.vkCreatePipelineLayout(device, &layout, nullptr, &pipeline.layout) != VK_SUCCESS)
+    if (vk.vkCreatePipelineLayout(gpu.device, &layout, nullptr, &pipeline.layout) != VK_SUCCESS)
         return fail(-1, "vkCreatePipelineLayout failed");
     return 0;
 }
 
 void vv_context::write_pipeline_stats(const char *name, VkPipeline pipeline)
 {
-    auto properties = (PFN_vkGetPipelineExecutablePropertiesKHR)api->vkGetDeviceProcAddr(
-        device, "vkGetPipelineExecutablePropertiesKHR");
-    auto statistics = (PFN_vkGetPipelineExecutableStatisticsKHR)api->vkGetDeviceProcAddr(
-        device, "vkGetPipelineExecutableStatisticsKHR");
-    FILE *file = fopen(statsFile.c_str(), "a");
+    auto properties = (PFN_vkGetPipelineExecutablePropertiesKHR)gpu.api->vkGetDeviceProcAddr(
+        gpu.device, "vkGetPipelineExecutablePropertiesKHR");
+    auto statistics = (PFN_vkGetPipelineExecutableStatisticsKHR)gpu.api->vkGetDeviceProcAddr(
+        gpu.device, "vkGetPipelineExecutableStatisticsKHR");
+    FILE *file = fopen(gpu.statsFile.c_str(), "a");
     if (!properties || !statistics || !file) {
         if (file) fclose(file);
         return;
@@ -192,18 +194,18 @@ void vv_context::write_pipeline_stats(const char *name, VkPipeline pipeline)
     VkPipelineInfoKHR info = { VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR };
     info.pipeline = pipeline;
     uint32_t count = 0;
-    properties(device, &info, &count, nullptr);
+    properties(gpu.device, &info, &count, nullptr);
     std::vector<VkPipelineExecutablePropertiesKHR> executables(count, { VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR });
-    properties(device, &info, &count, executables.data());
+    properties(gpu.device, &info, &count, executables.data());
     for (uint32_t i = 0; i < count; ++i) {
         fprintf(file, "%s [%s] subgroup %u:", name, executables[i].name, executables[i].subgroupSize);
         VkPipelineExecutableInfoKHR executable = { VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR };
         executable.pipeline = pipeline;
         executable.executableIndex = i;
         uint32_t n = 0;
-        statistics(device, &executable, &n, nullptr);
+        statistics(gpu.device, &executable, &n, nullptr);
         std::vector<VkPipelineExecutableStatisticKHR> values(n, { VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR });
-        statistics(device, &executable, &n, values.data());
+        statistics(gpu.device, &executable, &n, values.data());
         for (const VkPipelineExecutableStatisticKHR &value : values) {
             fprintf(file, " | %s=", value.name);
             switch (value.format) {
@@ -216,21 +218,21 @@ void vv_context::write_pipeline_stats(const char *name, VkPipeline pipeline)
         fprintf(file, "\n");
         // And what the driver shows of the compiled code (its internal
         // representations), each in a file of its own beside statsFile.
-        auto representations = (PFN_vkGetPipelineExecutableInternalRepresentationsKHR)api->vkGetDeviceProcAddr(
-            device, "vkGetPipelineExecutableInternalRepresentationsKHR");
+        auto representations = (PFN_vkGetPipelineExecutableInternalRepresentationsKHR)gpu.api->vkGetDeviceProcAddr(
+            gpu.device, "vkGetPipelineExecutableInternalRepresentationsKHR");
         uint32_t m = 0;
-        if (representations && representations(device, &executable, &m, nullptr) == VK_SUCCESS && m) {
+        if (representations && representations(gpu.device, &executable, &m, nullptr) == VK_SUCCESS && m) {
             std::vector<VkPipelineExecutableInternalRepresentationKHR> texts(
                 m, { VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR });
-            representations(device, &executable, &m, texts.data());
+            representations(gpu.device, &executable, &m, texts.data());
             std::vector<std::vector<char>> data(m);
             for (uint32_t k = 0; k < m; ++k) {
                 data[k].resize(texts[k].dataSize + 1);
                 texts[k].pData = data[k].data();
             }
-            representations(device, &executable, &m, texts.data());
+            representations(gpu.device, &executable, &m, texts.data());
             for (uint32_t k = 0; k < m; ++k) {
-                const std::string path = statsFile + "." + name + "." + std::to_string(k) + ".txt";
+                const std::string path = gpu.statsFile + "." + name + "." + std::to_string(k) + ".txt";
                 if (FILE *out = fopen(path.c_str(), "wb")) {
                     fprintf(out, "%s: %s\n", texts[k].name, texts[k].description);
                     fwrite(data[k].data(), 1, texts[k].dataSize, out);
@@ -244,12 +246,13 @@ void vv_context::write_pipeline_stats(const char *name, VkPipeline pipeline)
 
 VkDescriptorSet vv_context::descriptor_set(int shader, const std::vector<Bound> &bound)
 {
+    const DeviceApi &vk = gpu.vk;
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo allocate = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     allocate.descriptorPool = descriptorPool;
     allocate.descriptorSetCount = 1;
     allocate.pSetLayouts = &pipelines[shader].setLayout;
-    if (vk.vkAllocateDescriptorSets(device, &allocate, &set) != VK_SUCCESS)
+    if (vk.vkAllocateDescriptorSets(gpu.device, &allocate, &set) != VK_SUCCESS)
         return VK_NULL_HANDLE;
     VkDescriptorBufferInfo infos[kMaxBindings];
     VkWriteDescriptorSet writes[kMaxBindings];
@@ -268,7 +271,7 @@ VkDescriptorSet vv_context::descriptor_set(int shader, const std::vector<Bound> 
         writes[count].pBufferInfo = &infos[count];
         ++count;
     }
-    vk.vkUpdateDescriptorSets(device, count, writes, 0, nullptr);
+    vk.vkUpdateDescriptorSets(gpu.device, count, writes, 0, nullptr);
     return set;
 }
 

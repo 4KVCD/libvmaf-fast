@@ -54,7 +54,7 @@ int vv_context::enable_speed(const double *values)
             memcpy(&scaling[3 * sw + 2 * sh + i], &dy[i], 4);
         }
     }
-    if (int error = create_buffer(speedScaling, scaling.size() * 4, false))
+    if (int error = gpu.create_buffer(speedScaling, scaling.size() * 4, Memory::device))
         return error;
     if (int error = upload(speedScaling, scaling.data(), scaling.size() * 4))
         return error;
@@ -64,11 +64,11 @@ int vv_context::enable_speed(const double *values)
     const VkDeviceSize operating = (VkDeviceSize)f.operating_w * f.operating_h;
     std::vector<float> taps(f.antialias, f.antialias + f.antialias_taps);
     taps.insert(taps.end(), f.blur, f.blur + f.blur_taps);
-    if (int error = create_buffer(speedFilterTaps, taps.size() * sizeof(float), false))
+    if (int error = gpu.create_buffer(speedFilterTaps, taps.size() * sizeof(float), Memory::device))
         return error;
     if (int error = upload(speedFilterTaps, taps.data(), taps.size() * sizeof(float)))
         return error;
-    if (int error = create_buffer(speedOperating, operating * 4 * sizeof(float), false))
+    if (int error = gpu.create_buffer(speedOperating, operating * 4 * sizeof(float), Memory::device))
         return error;
     float inverse = bpc == 8 ? 1.0f : 1.0f / (float)(1u << (bpc == 10 ? 2 : bpc == 12 ? 4 : 8));
     uint32_t inverseBits;
@@ -79,10 +79,10 @@ int vv_context::enable_speed(const double *values)
         // context has no Resizable BAR uploads, and the planes would cross PCIe twice: an RTX 5090's 4K
         // HDR pair, convert_resize_float 0.4 -> 6.7 ms, speed_dec 0.02 -> 0.30.)
         const VkDeviceSize chromaBytes = pictures ? 4 : (VkDeviceSize)chromaPlaneBytes * 4;
-        if (int error = convertsShared ? create_buffer(slot.speedChroma, chromaBytes, false)
-                                       : create_buffer(slot.speedChroma, chromaBytes, true, false, true))
+        if (int error = convertsShared ? gpu.create_buffer(slot.speedChroma, chromaBytes, Memory::device)
+                                       : gpu.create_buffer(slot.speedChroma, chromaBytes, Memory::upload))
             return error;
-        if (int error = create_buffer(slot.speedKeep, operating * 4 * sizeof(float), true))
+        if (int error = gpu.create_buffer(slot.speedKeep, operating * 4 * sizeof(float), Memory::readback))
             return error;
         const uint32_t dec[] = { (uint32_t)f.scaled_w, (uint32_t)f.scaled_h, chromaStrideBytes / 4,
                                  chromaPlaneBytes / 4, (uint32_t)f.operating_w, (uint32_t)f.operating_h,

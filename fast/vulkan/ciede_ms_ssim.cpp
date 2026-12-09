@@ -56,7 +56,7 @@ int vv_context::make_chroma_copies()
     const uint32_t chromaWidth = (uint32_t)(w + 1) / 2, chromaHeight = (uint32_t)(h + 1) / 2;
     const uint32_t stride = (chromaWidth * (bpc > 8 ? 2 : 1) + 3) & ~3u;
     for (Slot &slot : slots) {
-        if (int error = create_buffer(slot.ciedeChroma, (VkDeviceSize)stride * chromaHeight * 4, true, false, true))
+        if (int error = gpu.create_buffer(slot.ciedeChroma, (VkDeviceSize)stride * chromaHeight * 4, Memory::upload))
             return error;
     }
     ciedeW = chromaWidth;
@@ -134,7 +134,7 @@ int vv_context::enable_ms_ssim(int planes)
     memcpy(constantBits, constants, sizeof constantBits);
     const bool wide = bpc > 8;
     for (Slot &slot : slots) {
-        if (int error = create_buffer(slot.msSsimScales, (VkDeviceSize)floats * sizeof(float), false))
+        if (int error = gpu.create_buffer(slot.msSsimScales, (VkDeviceSize)floats * sizeof(float), Memory::device))
             return error;
         const bool fromSlot = direct || luma_from_staging();  // as CIEDE2000's
         for (int scale = 0; scale < kMsSsimScales; ++scale) {

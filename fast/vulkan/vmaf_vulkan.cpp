@@ -35,7 +35,8 @@
 //
 // This file holds the C API (vv_*), the context's set-up (init) and its
 // teardown. The rest of the engine, by concern: vk_loader (Vulkan's
-// instance and function tables), device.cpp (buffers, one-off submissions),
+// instance and function tables), device (VulkanDevice: the GPU's device,
+// its buffers and queue),
 // passes (pipelines, descriptor sets, passes), frame_slots (the frames in
 // flight, their way in, collect), recorder.cpp (a frame's GPU work),
 // submitter.cpp, profiler.cpp, and a file per feature: vmaf_features
@@ -68,17 +69,19 @@ vv_context::~vv_context()
             slots[dropped.slot].busy = slots[dropped.slot].queued = false;
         submissions.clear();
     }
-    if (!device)
-        return;
-    vk.vkDeviceWaitIdle(device);
+    if (!gpu.device)
+        return;  // (no device: nothing was made)
+    gpu.wait_idle();
+    const DeviceApi &vk = gpu.vk;
+    const VkDevice device = gpu.device;
     if (profile && !timeFile.empty()) {  // VV_GPU_TIME's report (enable_profile)
         for (Slot &slot : slots)
             collect(slot);
         if (FILE *file = fopen(timeFile.c_str(), "a")) {
-            const double gpu = profilePairs ? profilePairNs / profilePairs / 1e6 : 0.0;
+            const double pairMs = profilePairs ? profilePairNs / profilePairs / 1e6 : 0.0;
             const double span = profileLast > profileFirst ? (double)(profileLast - profileFirst) * timestampNs : 0.0;
             fprintf(file, "%dx%d %u pairs: %.3f ms a pair on the GPU, %.3f ms a pair from first to last, busy %.1f%%\n",
-                    w, h, profilePairs, gpu, profilePairs ? span / profilePairs / 1e6 : 0.0,
+                    w, h, profilePairs, pairMs, profilePairs ? span / profilePairs / 1e6 : 0.0,
                     span > 0 ? 100.0 * profilePairNs / span : 0.0);
             std::vector<int> order;
             for (int i = 0; i < kProfileLabels; ++i)
@@ -92,7 +95,7 @@ vv_context::~vv_context()
         }
     }
     if (copied)
-        destroySemaphore(device, copied, nullptr);
+        gpu.destroySemaphore(device, copied, nullptr);
     if (queryPool)
         vk.vkDestroyQueryPool(device, queryPool, nullptr);
     for (Slot &slot : slots) {
@@ -105,8 +108,8 @@ vv_context::~vv_context()
         if (picture.image) vk.vkDestroyImage(device, picture.image, nullptr);
         if (picture.memory) vk.vkFreeMemory(device, picture.memory, nullptr);
     }
-    for (Buffer *buffer : buffers)
-        free_buffer(*buffer);
+    // The buffers live in the context's parts, which are still alive here (the registry holds pointers to them).
+    gpu.free_buffers();
     for (Pipeline &pipeline : pipelines) {
         if (pipeline.pipeline) vk.vkDestroyPipeline(device, pipeline.pipeline, nullptr);
         for (const auto &version : pipeline.versions)
@@ -116,13 +119,12 @@ vv_context::~vv_context()
         if (pipeline.module) vk.vkDestroyShaderModule(device, pipeline.module, nullptr);
     }
     if (descriptorPool) vk.vkDestroyDescriptorPool(device, descriptorPool, nullptr);
-    if (commandPool) vk.vkDestroyCommandPool(device, commandPool, nullptr);
-    vk.vkDestroyDevice(device, nullptr);
+    // (then gpu's destructor: the command pool and the device)
 }
 
 int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int flags)
 {
-    api = instance_api();
+    InstanceApi *api = instance_api();
     if (!api)
         return -1;
     if (width < 32 || height < 32 || width > 16384 || height > 16384)
@@ -133,19 +135,8 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     h = height;
     bpc = bitDepth;
 
-    std::vector<VkPhysicalDevice> devices = physical_devices(api);
-    if (deviceIndex < 0 || deviceIndex >= (int)devices.size())
-        return fail(-3, "no such GPU");
-    physical = devices[(size_t)deviceIndex];
-    VkPhysicalDeviceProperties properties;
-    api->vkGetPhysicalDeviceProperties(physical, &properties);
-    deviceName = properties.deviceName;
-    integratedGpu = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-    VkPhysicalDeviceFeatures features;
-    api->vkGetPhysicalDeviceFeatures(physical, &features);
-    if (!features.shaderInt64)
-        return fail(-4, deviceName + " has no 64-bit integers in shaders");
-    nativeDouble = (flags & 1) && features.shaderFloat64;
+    if (int error = gpu.select(api, deviceIndex))
+        return error;
     skip = (flags >> 16) & 7;
     passLimit = (flags >> 20) & 0xFF;
     shared = (flags >> 19) & 1;
@@ -153,75 +144,22 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     // slots for the conversion, never read where they are.
     convertsShared = shared && (flags >> 1) & 1;
     pictures = shared && !convertsShared && (flags >> 2) & 1;  // (VMAF v1 only: decided below, once the device is made)
-    uint32_t listedCount = 0;
-    api->vkEnumerateDeviceExtensionProperties(physical, nullptr, &listedCount, nullptr);
-    std::vector<VkExtensionProperties> listed(listedCount);
-    if (listedCount)
-        api->vkEnumerateDeviceExtensionProperties(physical, nullptr, &listedCount, listed.data());
-    auto has = [&](const char *name) {
-        for (const VkExtensionProperties &extension : listed)
-            if (!strcmp(extension.extensionName, name))
-                return true;
-        return false;
-    };
-    std::vector<const char *> extensions;
-    // Win32 external memory, where the driver has it: for frames from a
-    // decoder (shared, or its Direct3D textures: vv_pictures).
-    const bool externalMemory = has(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
-    if (shared && !externalMemory)
-        return fail(-4, deviceName + " cannot share its memory with a decoder");
-    if (externalMemory)
-        extensions.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
-    // The SIMD width per shader, where the GPU lets it be chosen.
-    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT sizeControl = {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT };
-    if (has(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) && api->vkGetPhysicalDeviceFeatures2) {
-        VkPhysicalDeviceFeatures2 query = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-        query.pNext = &sizeControl;
-        api->vkGetPhysicalDeviceFeatures2(physical, &query);
-        subgroupSizeControl = sizeControl.subgroupSizeControl == VK_TRUE;
-        if (subgroupSizeControl)
-            extensions.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
-        sizeControl.computeFullSubgroups = VK_FALSE;
-        sizeControl.pNext = nullptr;
-    }
-    // Subgroups of 32 lanes for VMAF v1's shaders faster in them, on a GPU
-    // whose compute shaders get more unless asked (an AMD GPU's 64): CAMBI's
-    // sliding c-values and the fused ADM (Radeon 780M; the others are as fast
-    // or faster in its default 64).
-    if (subgroupSizeControl && api->vkGetPhysicalDeviceProperties2) {
-        VkPhysicalDeviceSubgroupSizeControlPropertiesEXT sizes = {
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT };
-        VkPhysicalDeviceProperties2 properties2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
-        properties2.pNext = &sizes;
-        api->vkGetPhysicalDeviceProperties2(physical, &properties2);
-        if (sizes.minSubgroupSize <= 32 && sizes.maxSubgroupSize > 32
-            && (sizes.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT))
-            narrowSubgroup = 32;
-    }
-    if (narrowSubgroup) {
+    DeviceRequest request;
+    request.shared = shared;
+    request.nativeDouble = flags & 1;
+    if (int error = gpu.open(request))
+        return error;
+    const DeviceApi &vk = gpu.vk;
+    const VkDevice device = gpu.device;
+    const VkPhysicalDeviceProperties &properties = gpu.properties;
+    const VkPhysicalDeviceMemoryProperties &memoryProperties = gpu.memoryProperties;
+    if (gpu.narrowSubgroup) {
         for (int shader : { kShader_cambi_cvalues_slide_16, kShader_cambi_cvalues_slide_24,
                             kShader_cambi_cvalues_slide, kShader_adm_fused_0_8,
                             kShader_adm_fused_0_16, kShader_adm_fused, kShader_adm_fused_0_8_img,
                             kShader_adm_fused_0_16_img, kShader_adm_fused_0_8_skip, kShader_adm_fused_0_16_skip,
                             kShader_adm_fused_0_8_img_skip, kShader_adm_fused_0_16_img_skip })
-            subgroupSizes[shader] = narrowSubgroup;
-    }
-    // A decoder's copies waited for by the context (vv_import_timeline,
-    // vv_commit_after), where the driver has timeline semaphores it can share;
-    // else the decoder waits for its copies itself.
-    if (shared && has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) && has(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME)
-        && api->vkGetPhysicalDeviceFeatures2) {
-        VkPhysicalDeviceTimelineSemaphoreFeatures supported = {
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES };
-        VkPhysicalDeviceFeatures2 query = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-        query.pNext = &supported;
-        api->vkGetPhysicalDeviceFeatures2(physical, &query);
-        timelines = supported.timelineSemaphore == VK_TRUE;
-        if (timelines) {
-            extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
-            extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
-        }
+            subgroupSizes[shader] = gpu.narrowSubgroup;
     }
     // Intel's GPUs run ADM's shaders fastest at 8 lanes (Core Ultra 9 285K's
     // iGPU: ADM 2.97 -> 2.42 ms a 1080p pair), but the fused decouple and
@@ -231,7 +169,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     // 22.3 -> 33.0 pairs a second). The others at the driver's choice. Subgroup
     // operations are only integer sums here (the same in any order): the
     // width changes no sum.
-    if (subgroupSizeControl && properties.vendorID == 0x8086) {
+    if (gpu.subgroupSizeControl && properties.vendorID == 0x8086) {
         for (int i = 0; i < kShaderCount; ++i) {
             const char *name = shader_name(i);
             if (!strncmp(name, "adm_", 4))
@@ -253,7 +191,6 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     // barFrames): a discrete GPU's shaders would read system memory across
     // PCIe -- an RTX 5090's 4K pair took 13.6 ms of GPU time that way against
     // 1.5 with the copy.
-    api->vkGetPhysicalDeviceMemoryProperties(physical, &memoryProperties);
     if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !shared) {
         // The device-local heap's host-visible type (Resizable BAR), on a
         // heap of at least 1 GiB (without it, a 256 MB window) and with room
@@ -284,20 +221,12 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         direct = direct && (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || barFrames || shared);
         barFrames = barFrames && direct;
     }
+    gpu.uploadsInDeviceMemory = barFrames || gpu.integratedGpu;
     if (const char *text = getenv("VV_VIF_FUSED"))
         vifFused = strcmp(text, "0") != 0;
     // vif_fused adds up its group's sums with subgroup arithmetic (Vulkan
     // 1.1's, optional): without it, VIF's two passes.
-    {
-        VkPhysicalDeviceSubgroupProperties subgroup = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
-        VkPhysicalDeviceProperties2 query = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
-        query.pNext = &subgroup;
-        if (api->vkGetPhysicalDeviceProperties2)
-            api->vkGetPhysicalDeviceProperties2(physical, &query);
-        const VkSubgroupFeatureFlags needed = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-        if (!(subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) || (subgroup.supportedOperations & needed) != needed)
-            vifFused = subgroupSums = false;
-    }
+    vifFused = vifFused && gpu.subgroupSums;
     if (const char *text = getenv("VV_ADM_BOTH"))
         admBoth = strcmp(text, "0") != 0;
     // For experiments: VV_SUBGROUP="shader=16,shader=8" or "*=16".
@@ -320,152 +249,14 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
             at = end + 1;
         }
     }
-    if (shared) {
-        VkPhysicalDeviceIDProperties ids = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
-        VkPhysicalDeviceProperties2 properties2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
-        properties2.pNext = &ids;
-        api->vkGetPhysicalDeviceProperties2(physical, &properties2);
-        memcpy(deviceUuid, ids.deviceUUID, VK_UUID_SIZE);
-        memcpy(driverUuid, ids.driverUUID, VK_UUID_SIZE);
-    }
     decoupleVariant = (flags >> 28) & 7;
     admFused = admFused && admBoth && !v1 && !decoupleVariant && !passLimit;
 
-    uint32_t familyCount = 0;
-    api->vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
-    std::vector<VkQueueFamilyProperties> families(familyCount);
-    api->vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
-    // A compute queue without graphics if there is one (an AMD GPU's async
-    // compute): the work of others on the GPU's graphics queue (a decoder's
-    // copies by Direct3D 11, say) then need not wait behind this one's.
-    // VV_COMPUTE_QUEUE=0 for the first queue with compute, to compare.
-    const char *computeQueue = getenv("VV_COMPUTE_QUEUE");
-    const bool computeOnly = !computeQueue || strcmp(computeQueue, "0") != 0;
-    int family = -1;
-    for (uint32_t i = 0; i < familyCount && family < 0 && computeOnly; ++i) {
-        if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
-            family = (int)i;
-    }
-    for (uint32_t i = 0; i < familyCount && family < 0; ++i) {
-        if (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
-            family = (int)i;
-    }
-    if (family < 0)
-        return fail(-4, deviceName + " has no compute queue");
-    queueFamily = (uint32_t)family;
-
-    const float priority = 1.0f;
-    VkDeviceQueueCreateInfo queueInfo = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
-    queueInfo.queueFamilyIndex = queueFamily;
-    queueInfo.queueCount = 1;
-    queueInfo.pQueuePriorities = &priority;
-    VkPhysicalDeviceFeatures enabled = {};
-    enabled.shaderInt64 = VK_TRUE;
-    VkPhysicalDevice16BitStorageFeatures storage16 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
-    if (api->vkGetPhysicalDeviceFeatures2) {
-        VkPhysicalDeviceFeatures2 query = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-        query.pNext = &storage16;
-        api->vkGetPhysicalDeviceFeatures2(physical, &query);
-    }
-    samples16 = storage16.storageBuffer16BitAccess && features.shaderInt16;
-    if (const char *text = getenv("VV_SAMPLES16"))
-        samples16 = samples16 && strcmp(text, "0") != 0;
-    enabled.shaderInt16 = samples16 ? VK_TRUE : VK_FALSE;
-    storage16 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
-    storage16.storageBuffer16BitAccess = samples16 ? VK_TRUE : VK_FALSE;
-    enabled.shaderFloat64 = nativeDouble ? VK_TRUE : VK_FALSE;
-    VkPhysicalDevice8BitStorageFeaturesKHR storage8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR };
-    VkPhysicalDeviceShaderFloat16Int8FeaturesKHR int8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR };
-    if (has(VK_KHR_8BIT_STORAGE_EXTENSION_NAME) && has(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)
-        && api->vkGetPhysicalDeviceFeatures2) {
-        VkPhysicalDeviceFeatures2 query = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-        storage8.pNext = &int8;
-        query.pNext = &storage8;
-        api->vkGetPhysicalDeviceFeatures2(physical, &query);
-    }
-    samples8 = storage8.storageBuffer8BitAccess && int8.shaderInt8;
-    if (const char *text = getenv("VV_SAMPLES8"))
-        samples8 = samples8 && strcmp(text, "0") != 0;
-    storage8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR };
-    storage8.storageBuffer8BitAccess = VK_TRUE;
-    int8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR };
-    int8.shaderInt8 = VK_TRUE;
-    if (samples8) {
-        extensions.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
-        extensions.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
-    }
-    // Experiments (VV_PIPELINE_STATS=<file>): what the driver's compiler made
-    // of each shader, appended to the file as its pipeline is made.
-    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executables = {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR };
-    if (const char *file = getenv("VV_PIPELINE_STATS"); file && *file
-        && has(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
-        extensions.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
-        executables.pipelineExecutableInfo = VK_TRUE;
-        executables.pNext = subgroupSizeControl ? &sizeControl : nullptr;
-        statsFile = file;
-    }
-    VkDeviceCreateInfo deviceInfo = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
-    if (!statsFile.empty())
-        deviceInfo.pNext = &executables;
-    else if (subgroupSizeControl)
-        deviceInfo.pNext = &sizeControl;
-    if (samples16) {
-        storage16.pNext = (void *)deviceInfo.pNext;
-        deviceInfo.pNext = &storage16;
-    }
-    if (samples8) {
-        int8.pNext = (void *)deviceInfo.pNext;
-        storage8.pNext = &int8;
-        deviceInfo.pNext = &storage8;
-    }
-    VkPhysicalDeviceTimelineSemaphoreFeatures timelineFeature = {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES };
-    timelineFeature.timelineSemaphore = VK_TRUE;
-    if (timelines) {
-        timelineFeature.pNext = (void *)deviceInfo.pNext;
-        deviceInfo.pNext = &timelineFeature;
-    }
-    deviceInfo.queueCreateInfoCount = 1;
-    deviceInfo.pQueueCreateInfos = &queueInfo;
-    deviceInfo.pEnabledFeatures = &enabled;
-    deviceInfo.enabledExtensionCount = (uint32_t)extensions.size();
-    deviceInfo.ppEnabledExtensionNames = extensions.empty() ? nullptr : extensions.data();
-    VkResult result = api->vkCreateDevice(physical, &deviceInfo, nullptr, &device);
-    if (result != VK_SUCCESS) {
-        device = VK_NULL_HANDLE;
-        return fail(-1, "vkCreateDevice failed (" + std::to_string(result) + ")");
-    }
-#define X(name) vk.name = (PFN_##name)api->vkGetDeviceProcAddr(device, #name);
-    VK_DEVICE_FUNCTIONS(X)
-#undef X
-    if (timelines) {
-        importSemaphore = (PFN_vkImportSemaphoreWin32HandleKHR)api->vkGetDeviceProcAddr(device,
-                                                                                        "vkImportSemaphoreWin32HandleKHR");
-        createSemaphore = (PFN_vkCreateSemaphore)api->vkGetDeviceProcAddr(device, "vkCreateSemaphore");
-        destroySemaphore = (PFN_vkDestroySemaphore)api->vkGetDeviceProcAddr(device, "vkDestroySemaphore");
-        waitSemaphores = (PFN_vkWaitSemaphores)api->vkGetDeviceProcAddr(device, "vkWaitSemaphores");
-        timelines = importSemaphore && createSemaphore && destroySemaphore && waitSemaphores;
-    }
-    vk.vkGetDeviceQueue(device, queueFamily, 0, &queue);
-    if (shared) {
-        getMemoryHandle = (PFN_vkGetMemoryWin32HandleKHR)api->vkGetDeviceProcAddr(device, "vkGetMemoryWin32HandleKHR");
-        if (!getMemoryHandle)
-            return fail(-4, deviceName + " cannot share its memory with a decoder");
-    }
-    if (externalMemory)
-        memoryHandleProperties = (PFN_vkGetMemoryWin32HandlePropertiesKHR)api->vkGetDeviceProcAddr(
-            device, "vkGetMemoryWin32HandlePropertiesKHR");
     // The pictures from a decoder's textures: VMAF v1 at 8 or 10 bits (NV12,
     // P010), motion against the frame before (not the five-frame window).
-    pictures = pictures && v1 && (bpc == 8 || bpc == 10) && !options.fiveFrameWindow && memoryHandleProperties;
+    pictures = pictures && v1 && (bpc == 8 || bpc == 10) && !options.fiveFrameWindow && gpu.memoryHandleProperties;
     split = shared && !pictures && (flags >> 3) & 1;  // the pictures need no planes in the slots
 
-    VkCommandPoolCreateInfo poolInfo = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
-    poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    poolInfo.queueFamilyIndex = queueFamily;
-    if (vk.vkCreateCommandPool(device, &poolInfo, nullptr, &commandPool) != VK_SUCCESS)
-        return fail(-1, "vkCreateCommandPool failed");
     // A set a pass, and one a frame slot more for each pass that reads the
     // frames: VMAF v1 with CAMBI and SpEED about 150 passes and 7 a slot (up
     // to 16 slots); VMAF v0.6.1 fewer.
@@ -508,7 +299,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     const VkDeviceSize v0 = v1 ? 0 : 1, only1 = v1 ? 1 : 0;  // buffers one of the two uses hold 4 bytes in the other
     // VIF's vertical results: only the two-pass VIF writes them (vif_fused
     // keeps them in group memory) -- 166 MB at 4K.
-    const VkDeviceSize twoPass = vifFused && !nativeDouble ? 0 : 1;
+    const VkDeviceSize twoPass = vifFused && !gpu.nativeDouble ? 0 : 1;
     // ADM's decoupled images: only the separate decouple and masking passes
     // write them -- adm_dcm keeps them in group memory (190 MB at 4K).
     const VkDeviceSize decoupled = admFused ? 0 : 1;
@@ -552,7 +343,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         { &admRows[3], (VkDeviceSize)((h2 + 3) / 4) * 6 * 8 * (admFused ? 1 : 0) + 4 },
     };
     for (auto &entry : sized) {
-        if (int error = create_buffer(*entry.buffer, entry.bytes, false))
+        if (int error = gpu.create_buffer(*entry.buffer, entry.bytes, Memory::device))
             return error;
     }
 
@@ -565,7 +356,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         slots.resize(std::min<size_t>(16, slots.size() + (options.fiveFrameWindow ? 2 : 1)));
     std::vector<VkCommandBuffer> commands(slots.size());
     VkCommandBufferAllocateInfo allocate = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-    allocate.commandPool = commandPool;
+    allocate.commandPool = gpu.commandPool;
     allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     allocate.commandBufferCount = (uint32_t)slots.size();
     if (vk.vkAllocateCommandBuffers(device, &allocate, commands.data()) != VK_SUCCESS)
@@ -576,12 +367,12 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
         VkFenceCreateInfo fenceInfo = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
         if (vk.vkCreateFence(device, &fenceInfo, nullptr, &slot.fence) != VK_SUCCESS)
             return fail(-1, "vkCreateFence failed");
-        if (int error = create_buffer(slot.staging, stagingBytes, !shared, shared, !shared))
+        if (int error = gpu.create_buffer(slot.staging, stagingBytes, shared ? Memory::exported : Memory::upload))
             return error;
-        if (int error = split ? create_buffer(slot.stagingDis, stagingBytes, false, true, false)
-                              : create_buffer(slot.stagingDis, apart ? planeBytes : 4, true, false, true))
+        if (int error = split ? gpu.create_buffer(slot.stagingDis, stagingBytes, Memory::exported)
+                              : gpu.create_buffer(slot.stagingDis, apart ? planeBytes : 4, Memory::upload))
             return error;
-        if (int error = create_buffer(slot.result, kSlots * 8, true))
+        if (int error = gpu.create_buffer(slot.result, kSlots * 8, Memory::readback))
             return error;
     }
     // Timing tests (VV_GPU_TIME=<file>): the profiler's timestamps (vv_profile),
@@ -621,7 +412,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
                                 &admRB, &admAB, &admFB, &picPrev[0], &picPrev[1] })
             vk.vkCmdFillBuffer(cb, buffer->buffer, 0, VK_WHOLE_SIZE, 0);
         vk.vkEndCommandBuffer(cb);
-        if (run_now(cb) != VK_SUCCESS)
+        if (gpu.run_now(cb) != VK_SUCCESS)
             return fail(-1, "clearing the GPU buffers failed");
     }
     if (int error = build_passes())
@@ -763,7 +554,7 @@ VV_EXPORT int vv_import_timeline(vv_context *context, void *handle)
 {
     if (!context->shared)
         return fail(-3, "this context takes its frames from host memory");
-    if (!context->timelines)
+    if (!context->gpu.timelines)
         return fail(-4, "this GPU's Vulkan takes no timeline semaphores from other APIs");
     if (context->copied)
         return fail(-3, "a timeline semaphore is already imported");
@@ -772,14 +563,14 @@ VV_EXPORT int vv_import_timeline(vv_context *context, void *handle)
     VkSemaphoreCreateInfo info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     info.pNext = &type;
     VkSemaphore semaphore = VK_NULL_HANDLE;
-    if (context->createSemaphore(context->device, &info, nullptr, &semaphore) != VK_SUCCESS)
+    if (context->gpu.createSemaphore(context->gpu.device, &info, nullptr, &semaphore) != VK_SUCCESS)
         return fail(-1, "vkCreateSemaphore failed");
     VkImportSemaphoreWin32HandleInfoKHR import = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR };
     import.semaphore = semaphore;
     import.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
     import.handle = handle;
-    if (context->importSemaphore(context->device, &import) != VK_SUCCESS) {
-        context->destroySemaphore(context->device, semaphore, nullptr);
+    if (context->gpu.importSemaphore(context->gpu.device, &import) != VK_SUCCESS) {
+        context->gpu.destroySemaphore(context->gpu.device, semaphore, nullptr);
         return fail(-4, "Vulkan cannot take the decoder's timeline semaphore");
     }
     context->copied = semaphore;
@@ -787,7 +578,7 @@ VV_EXPORT int vv_import_timeline(vv_context *context, void *handle)
         context->submitter = std::thread(&vv_context::submit_thread, context);
     } catch (const std::system_error &) {
         context->copied = VK_NULL_HANDLE;
-        context->destroySemaphore(context->device, semaphore, nullptr);
+        context->gpu.destroySemaphore(context->gpu.device, semaphore, nullptr);
         return fail(-1, "the submit thread could not start");
     }
     return 0;
@@ -864,7 +655,7 @@ VV_EXPORT int vv_export_part(vv_context *context, int slot, int part, void **han
     info.memory = buffer.memory;
     info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
     HANDLE win32 = nullptr;
-    VkResult result = context->getMemoryHandle(context->device, &info, &win32);
+    VkResult result = context->gpu.getMemoryHandle(context->gpu.device, &info, &win32);
     if (result != VK_SUCCESS)
         return fail(-1, "vkGetMemoryWin32HandleKHR failed (" + std::to_string(result) + ")");
     *handle = win32;
@@ -888,8 +679,8 @@ VV_EXPORT int vv_shared_device(vv_context *context, uint8_t *deviceUuid, uint8_t
 {
     if (!context->shared)
         return fail(-3, "this context takes its frames from host memory");
-    memcpy(deviceUuid, context->deviceUuid, VK_UUID_SIZE);
-    memcpy(driverUuid, context->driverUuid, VK_UUID_SIZE);
+    memcpy(deviceUuid, context->gpu.deviceUuid, VK_UUID_SIZE);
+    memcpy(driverUuid, context->gpu.driverUuid, VK_UUID_SIZE);
     *memoryType = context->slots[0].staging.memoryType;
     return 0;
 }
@@ -1058,7 +849,7 @@ VV_EXPORT int vv_shared_host_plane(vv_context *context, int which, uint8_t **pla
         return fail(-3, "this context converts its pictures: a decoder writes them (vv_convert_source)");
     Slot &slot = *context->pending;
     if (!slot.hostPlane[which].mapped) {  // made at its first use: most pairs never need it
-        if (int error = context->create_buffer(slot.hostPlane[which], context->planeBytes, true, false, true))
+        if (int error = context->gpu.create_buffer(slot.hostPlane[which], context->planeBytes, Memory::upload))
             return error;
     }
     slot.planeFromHost[which] = true;
@@ -1241,7 +1032,7 @@ VV_EXPORT int vv_sums(vv_context *context, unsigned index, uint64_t *out, int co
     return kSlots;
 }
 
-VV_EXPORT const char *vv_device_name(vv_context *context) { return context->deviceName.c_str(); }
+VV_EXPORT const char *vv_device_name(vv_context *context) { return context->gpu.deviceName.c_str(); }
 
 // A device buffer's first `bytes` bytes, after vv_flush; for tests. `which`:
 // 0 admR, 1 admA, 2 admF, 3 bandsRef[0], 4 bandsDis[0], 5 bandsRef[1], 6 bandsDis[1], 7 vifTmp,
@@ -1259,12 +1050,10 @@ VV_EXPORT int vv_read_buffer(vv_context *context, int which, void *out, uint64_t
         return error;
     Buffer *source = all[which];
     bytes = std::min<uint64_t>(bytes, source->size);
-    Buffer staging;
-    if (int error = context->create_buffer(staging, bytes, true)) {
-        context->destroy_last_buffer(staging);
+    ScopedBuffer staging(context->gpu);
+    if (int error = staging.create(bytes, Memory::readback))
         return error;
-    }
-    const DeviceApi &vk = context->vk;
+    const DeviceApi &vk = context->gpu.vk;
     VkCommandBuffer cb = context->slots[0].commands;
     VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1272,12 +1061,11 @@ VV_EXPORT int vv_read_buffer(vv_context *context, int which, void *out, uint64_t
     vk.vkBeginCommandBuffer(cb, &begin);
     barrier(vk, cb, kCompute | kTransfer, kTransfer);
     VkBufferCopy region = { 0, 0, bytes };
-    vk.vkCmdCopyBuffer(cb, source->buffer, staging.buffer, 1, &region);
+    vk.vkCmdCopyBuffer(cb, source->buffer, staging.buffer.buffer, 1, &region);
     vk.vkEndCommandBuffer(cb);
-    const VkResult result = context->run_now(cb);
+    const VkResult result = context->gpu.run_now(cb);
     if (result == VK_SUCCESS)
-        memcpy(out, staging.mapped, (size_t)bytes);
-    context->destroy_last_buffer(staging);
+        memcpy(out, staging.buffer.mapped, (size_t)bytes);
     return result == VK_SUCCESS ? 0 : fail(-1, "reading a GPU buffer failed");
 }
 

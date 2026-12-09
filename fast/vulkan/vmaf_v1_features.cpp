@@ -80,11 +80,11 @@ int vv_context::build_passes_v1()
     const uint32_t cosMantissa = (cosBits & 0x7FFFFFu) | 0x800000u;  // cos_1deg_sq = mantissa * 2^-24
 
     admParamValues.assign((size_t)kScales * kAdmParams, 0);
-    if (int created = create_buffer(admParams, admParamValues.size() * sizeof(int32_t), false))
+    if (int created = gpu.create_buffer(admParams, admParamValues.size() * sizeof(int32_t), Memory::device))
         return created;
     {   // scale 0's rows and workgroups across, the most of any scale
         const VkDeviceSize rows = (VkDeviceSize)(h + 1) / 2, across = (VkDeviceSize)groups((w + 1) / 2, kAdmOwnColumns);
-        if (int created = create_buffer(admPartial, rows * across * 9 * 8, false))
+        if (int created = gpu.create_buffer(admPartial, rows * across * 9 * 8, Memory::device))
             return created;
     }
     int inW = w, inH = h, inStride = strideWords;
