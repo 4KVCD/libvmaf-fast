@@ -58,6 +58,10 @@ int VulkanDevice::open(const DeviceRequest &request)
         return false;
     };
     std::vector<const char *> extensions;
+    // A portability driver's (MoltenVK's) subset of Vulkan, enabled where
+    // offered, as the specification asks.
+    if (has("VK_KHR_portability_subset"))
+        extensions.push_back("VK_KHR_portability_subset");
     // Win32 external memory, where the driver has it: for frames from a
     // decoder (shared, or its Direct3D textures: vv_pictures).
     externalMemory = has(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);

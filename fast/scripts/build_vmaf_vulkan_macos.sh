@@ -72,7 +72,7 @@ for file in libvmaf/src/feature/x86/speed_avx2.c fast/vulkan/v1_speed_cov.c fast
 done
 clang "${flags[@]}" -std=c11 -w -c fast/vulkan/v1_host.c -o "$work/build/v1_host.o"
 clang++ "${flags[@]}" -std=c++17 -w -fvisibility=hidden -DVV_COMMIT="\"$commit\"" -I "$work/build" \
-    -I "$work/Vulkan-Headers/include" fast/vulkan/vmaf_vulkan.cpp "$work/build"/*.o -shared \
+    -I "$work/Vulkan-Headers/include" fast/vulkan/*.cpp "$work/build"/*.o -shared \
     -install_name @rpath/vmaf_vulkan.dylib -Wl,-rpath,@loader_path/../vulkan -o "$output/vmaf_vulkan.dylib"
 codesign --force --sign - "$output/vmaf_vulkan.dylib" 2>/dev/null
 if otool -L "$output/vmaf_vulkan.dylib" | tail -n +2 | awk '{print $1}' | grep -v -E '^(@rpath/|/usr/lib/|/System/Library/)'; then

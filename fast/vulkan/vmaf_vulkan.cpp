@@ -31,7 +31,9 @@
 //
 // Built by fast/scripts/build_vmaf_vulkan.ps1 with MSVC and the static C runtime,
 // as the bundled libvmaf is: powf(), pow() and log2() in the score functions
-// then are the same functions as in libvmaf's own conversion of the sums.
+// then are the same functions as in libvmaf's own conversion of the sums. On
+// macOS, by fast/scripts/build_vmaf_vulkan_macos.sh with clang, on MoltenVK
+// (Vulkan on Metal), libvmaf's functions those of the system's libm as this one's.
 //
 // This file holds the C API (vv_*), the context's set-up (init, from
 // settings.h's flags and knobs) and its teardown. The rest of the engine, by
@@ -46,7 +48,11 @@
 // feature classes build their passes from what build_env.h's BuildEnv gives.
 #include "context.h"
 
+#ifdef _WIN32
 #define VV_EXPORT extern "C" __declspec(dllexport)
+#else
+#define VV_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
 
 vv_context::~vv_context()
 {
