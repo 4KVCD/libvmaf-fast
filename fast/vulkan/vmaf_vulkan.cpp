@@ -56,6 +56,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <vulkan/vulkan.h>
@@ -645,8 +646,12 @@ public:
         return true;
     }
 
-    double busyNs = 0.0;  // the workers' time, summed (the profile)
-    uint64_t jobs = 0;
+    // The workers' time so far, summed, and their jobs (the profile): written by the workers, so read under the lock.
+    std::pair<double, uint64_t> busy()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return { busyNs, jobs };
+    }
 
 private:
     enum { kMaxQueued = 64 };
@@ -713,6 +718,8 @@ private:
     std::vector<V1Speed *> states;
     size_t floats = 0, pending = 0;
     bool stopping = false;
+    double busyNs = 0.0;  // the workers' time, summed (busy())
+    uint64_t jobs = 0;
 };
 
 // VMAF v1's CAMBI: spatial pooling of the scales whose top k the GPU cannot
@@ -790,8 +797,12 @@ public:
         }
     }
 
-    double busyNs = 0.0;  // the workers' time, summed (the profile)
-    uint64_t jobs = 0;
+    // The workers' time so far, summed, and their jobs (the profile): written by the workers, so read under the lock.
+    std::pair<double, uint64_t> busy()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return { busyNs, jobs };
+    }
 
 private:
     enum { kMaxQueued = 3 };  // a 4K job holds 33 MB
@@ -878,6 +889,8 @@ private:
     std::vector<std::thread> threads;
     size_t pending = 0;
     bool started = false, stopping = false;
+    double busyNs = 0.0;  // the workers' time, summed (busy())
+    uint64_t jobs = 0;
 };
 
 } // namespace
@@ -5391,10 +5404,10 @@ VV_EXPORT int vv_profile_text(vv_context *context, char *out, int bytes)
                  (unsigned long long)context->gpuCount[i]);
         text += line;
     }
-    context->cpuNs[vv_context::kCpuSpeed] = context->speedPool.busyNs;  // on its threads
-    context->cpuCount[vv_context::kCpuSpeed] = context->speedPool.jobs;
-    context->cpuNs[vv_context::kCpuCambiPool] = context->cambiPool.busyNs;  // on its threads
-    context->cpuCount[vv_context::kCpuCambiPool] = context->cambiPool.jobs;
+    // (the pools' time on their threads)
+    std::tie(context->cpuNs[vv_context::kCpuSpeed], context->cpuCount[vv_context::kCpuSpeed]) = context->speedPool.busy();
+    std::tie(context->cpuNs[vv_context::kCpuCambiPool], context->cpuCount[vv_context::kCpuCambiPool]) =
+        context->cambiPool.busy();
     static const char *const steps[vv_context::kCpuSteps] = { "copy", "record", "wait", "speed_threads", "cambi_copy",
                                                               "cambi_threads" };
     for (int i = 0; i < vv_context::kCpuSteps; ++i) {
