@@ -169,8 +169,9 @@ int vv_context::add_convert_side(int side)
         const uint32_t constants[4] = { at, placesAt, vertical, 0 };  // (the last: 0.0f)
         const uint32_t outW = plan[at + VMAF_GPU_PLAN_S_OUT_W], outH = plan[at + VMAF_GPU_PLAN_S_OUT_H];
         // A thread makes two samples of a row (convert.slang's 16 x 8 groups).
-        if (int error = builder.add(c.passes, shader, { &c.tables, &convertSource, &c.scratch, luma,
-                                    speed ? &slots[0].speedChroma : &convertChroma }, constants, sizeof constants,
+        Buffer *chroma = speed.on ? &speed.slotParts[0].speedChroma : &convertChroma;
+        if (int error = builder.add(c.passes, shader, { &c.tables, &convertSource, &c.scratch, luma, chroma },
+                                    constants, sizeof constants,
                                     groups((int)(outW + 1) / 2, 16), groups((int)outH, 8)))
             return error;
         // SpEED's chroma is the slot's own: a set a slot for a step that writes it.
@@ -180,9 +181,10 @@ int vv_context::add_convert_side(int side)
                                   + plan[at + VMAF_GPU_PLAN_S_OUT + p] * VMAF_GPU_PLAN_BUFFER_WORDS;
             writesChroma = writesChroma || (out[VMAF_GPU_PLAN_B_KIND] == VMAF_GPU_PLAN_TARGET && out[VMAF_GPU_PLAN_B_PLANE]);
         }
-        if (speed && writesChroma) {
+        if (speed.on && writesChroma) {
             if (int error = builder.per_slot(c.passes, slots, [&](Slot &slot) {
-                    return std::vector<Bound>{ &c.tables, &convertSource, &c.scratch, luma, &slot.speedChroma };
+                    Buffer &chroma = speed.slotParts[(size_t)(&slot - slots.data())].speedChroma;
+                    return std::vector<Bound>{ &c.tables, &convertSource, &c.scratch, luma, &chroma };
                 }))
                 return error;
         }
@@ -198,7 +200,7 @@ int vv_context::enable_convert(const uint32_t *const plans[2], const size_t word
                         "or, made with flag bit 1, a decoder's copies into its shared buffers");
     if (frames || converting)
         return fail(-3, "the conversion is set once, before the first frame");
-    if (ciede)  // whose pass reads the slots' planes, which the conversion leaves unused
+    if (ciede.on)  // whose pass reads the slots' planes, which the conversion leaves unused
         return fail(-3, "the conversion is set before CIEDE2000 (which then runs on the CPU)");
     for (int side = 0; side < 2; ++side) {
         if (int error = load_convert_plan(side, plans[side], words[side]))
@@ -236,7 +238,7 @@ int vv_context::enable_convert(const uint32_t *const plans[2], const size_t word
                 return error;
         }
     }
-    if (!speed) {  // the chroma's target, which only SpEED reads
+    if (!speed.on) {  // the chroma's target, which only SpEED reads
         const VkDeviceSize chromaPlane = (VkDeviceSize)chroma_stride_bytes(w) * (uint32_t)(h / 2);
         if (int error = gpu.create_buffer(convertChroma, 4 * chromaPlane, Memory::device))
             return error;
@@ -336,7 +338,8 @@ int vv_context::test_convert(int side, const uint16_t *const planes[3], const pt
     const VkBufferCopy luma = { 0, 0, planeBytes };
     vk.vkCmdCopyBuffer(cb, (side ? picDis : picRef).buffer, back.buffer.buffer, 1, &luma);
     const VkBufferCopy chroma = { (VkDeviceSize)side * 2 * chromaPlane, planeBytes, 2ull * chromaPlane };
-    vk.vkCmdCopyBuffer(cb, (speed ? slots[0].speedChroma : convertChroma).buffer, back.buffer.buffer, 1, &chroma);
+    const Buffer &chromaTarget = speed.on ? speed.slotParts[0].speedChroma : convertChroma;
+    vk.vkCmdCopyBuffer(cb, chromaTarget.buffer, back.buffer.buffer, 1, &chroma);
     VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
     toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;

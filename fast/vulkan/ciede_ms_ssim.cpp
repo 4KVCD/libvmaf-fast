@@ -5,58 +5,55 @@
 // LICENSE at the root of this repository.
 //
 // CIEDE2000 and MS-SSIM on the GPU.
-#include "context.h"
+#include "ciede_ms_ssim.h"
+
+namespace vv {
 
 // CIEDE2000's pass (shaders/ciede.slang): a thread per 2x2 luma block, the
 // pair's chroma copied into the slot's ciedeChroma by submit_v1, or by the
 // decoders into the slot's staging (chroma_in_staging).
-int vv_context::enable_ciede()
+int CiedeFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool fromSlot,
+                         const ChromaPlanes &chromaPlanes)
 {
-    if (!v1)
-        return fail(-3, "CIEDE2000 is calculated in a VMAF v1 context only");
-    if (frames || ciede)
-        return fail(-3, "CIEDE2000 is started before the first frame");
-    // Converted frames (the conversion writes SpEED's chroma only) and a
-    // decoder's frames whose chroma is not where the pass reads it: the
-    // caller scores those on the CPU.
-    if (converting || (shared && !chroma_in_staging()))
-        return fail(-4, "CIEDE2000 on the GPU takes these frames from host memory (vv_submit_v1)");
-    if (int error = make_chroma_copies())
-        return error;
-    const uint32_t constants[] = { (uint32_t)w, (uint32_t)h, strideBytes / 4, ciedeW, ciedeH, ciedeStrideBytes / 4,
-                                   (uint32_t)bpc, kSlotCiede, ciedePlaneBytes / 4 };
-    const int shader = bpc > 8 ? kShader_ciede_16 : kShader_ciede_8;
-    for (Slot &slot : slots) {
+    const uint32_t ciedeW = chroma.ciedeW, ciedeH = chroma.ciedeH;
+    const uint32_t constants[] = { (uint32_t)env.w, (uint32_t)env.h, env.strideBytes / 4, ciedeW, ciedeH,
+                                   chroma.ciedeStrideBytes / 4, (uint32_t)env.bpc, kSlotCiede,
+                                   chroma.ciedePlaneBytes / 4 };
+    const int shader = env.bpc > 8 ? kShader_ciede_16 : kShader_ciede_8;
+    slotPasses.resize(env.slots.size());
+    for (size_t i = 0; i < env.slots.size(); ++i) {
+        Slot &slot = env.slots[i];
         // The luma where the other features read it: the slot's own (direct)
         // or the copies -- or, read by these passes alone, the slot's staging.
-        const bool fromSlot = direct || luma_from_staging();
-        const Bound ref = fromSlot ? slot_ref(slot) : Bound(&picRef);
-        const Bound dis = fromSlot ? slot_dis(slot) : Bound(&picDis);
-        if (int error = builder.add(slot.ciedePasses, shader, { ref, dis, chroma_planes(slot), &acc }, constants,
-                                    sizeof constants, groups(ciedeW, 16), groups(ciedeH, 16)))
+        const Bound ref = fromSlot ? env.slot_ref(slot) : Bound(&env.picRef);
+        const Bound dis = fromSlot ? env.slot_dis(slot) : Bound(&env.picDis);
+        if (int error = env.builder.add(slotPasses[i], shader, { ref, dis, chromaPlanes(slot), &env.acc }, constants,
+                                        sizeof constants, groups(ciedeW, 16), groups(ciedeH, 16)))
             return error;
     }
-    if (int compiled = compile_pipelines())  // the passes added here
+    if (int compiled = env.compile())  // the passes added here
         return compiled;
-    ciede = true;
+    on = true;
     return 0;
 }
 
-int vv_context::make_chroma_copies()
+int ChromaCopies::make(const BuildEnv &env, bool inStaging)
 {
     if (ciedeW)  // made already
         return 0;
-    if (chroma_in_staging()) {  // the decoders' copies, w / 2 x h / 2 (even w and h)
+    const int w = env.w, h = env.h, bpc = env.bpc;
+    if (inStaging) {  // the decoders' copies, w / 2 x h / 2 (even w and h)
         ciedeW = (uint32_t)w / 2;
         ciedeH = (uint32_t)h / 2;
-        ciedeStrideBytes = sharedChromaStride;
-        ciedePlaneBytes = sharedChromaSpacing;
+        ciedeStrideBytes = env.sharedChromaStride;
+        ciedePlaneBytes = env.sharedChromaSpacing;
         return 0;
     }
     const uint32_t chromaWidth = (uint32_t)(w + 1) / 2, chromaHeight = (uint32_t)(h + 1) / 2;
     const uint32_t stride = (chromaWidth * (bpc > 8 ? 2 : 1) + 3) & ~3u;
-    for (Slot &slot : slots) {
-        if (int error = gpu.create_buffer(slot.ciedeChroma, (VkDeviceSize)stride * chromaHeight * 4, Memory::upload))
+    ciedeChroma.resize(env.slots.size());
+    for (Buffer &slotChroma : ciedeChroma) {
+        if (int error = env.gpu.create_buffer(slotChroma, (VkDeviceSize)stride * chromaHeight * 4, Memory::upload))
             return error;
     }
     ciedeW = chromaWidth;
@@ -66,9 +63,11 @@ int vv_context::make_chroma_copies()
     return 0;
 }
 
+namespace {
+
 // ms_ssim.c's ms_ssim_size_fits: the 11-sample window fits in every scale
 // (as there, the sides halved rounding down).
-static bool ms_ssim_size_fits(uint32_t width, uint32_t height)
+bool ms_ssim_size_fits(uint32_t width, uint32_t height)
 {
     for (int scale = 0; scale < kMsSsimScales; ++scale, width /= 2, height /= 2) {
         if (width < 11 || height < 11)
@@ -78,7 +77,7 @@ static bool ms_ssim_size_fits(uint32_t width, uint32_t height)
 }
 
 // ssim_tools.c's ssim_default_constants (K1 0.01, K2 0.03, L 255), in float
-static void ms_ssim_constants(float constants[3])
+void ms_ssim_constants(float constants[3])
 {
     const int L = 255;
     const float K1 = 0.01f, K2 = 0.03f;
@@ -87,34 +86,26 @@ static void ms_ssim_constants(float constants[3])
     constants[2] = constants[1] / 2.0f;
 }
 
-// Each plane's five scales: an SSIM pass per scale and a pass making the
-// next scale from it, both reading it, so they run side by side (overlapNext),
-// as do the planes' passes of the same scale (each plane has its own part of
-// msSsimScales): five turns of passes in MS-SSIM's chain.
-int vv_context::enable_ms_ssim(int planes)
+} // namespace
+
+bool MsSsimFeature::fits(int w, int h, int planes)
 {
-    if (!v1)
-        return fail(-3, "MS-SSIM is calculated in a VMAF v1 context only");
-    if (frames || msSsimPlanes)
-        return fail(-3, "MS-SSIM is started once, before the first frame");
-    if (planes != 1 && planes != 3)
-        return fail(-3, "MS-SSIM takes the luma (1) or Y, Cb and Cr (3)");
-    // The chroma as CIEDE2000's: from the planes vv_submit_v1 copies into the
-    // slots, or the decoders into their staging. The luma also where a
-    // decoder writes it into the shared slots: the passes then read it there
-    // (direct, fromSlot below), as VMAF's do.
-    if (converting || (shared && planes != 1 && !chroma_in_staging()))
-        return fail(-4, "MS-SSIM on the GPU takes converted pictures and Cb and Cr from host memory (vv_submit_v1)");
     // The chroma planes as float_ms_ssim takes them: libvmaf's pictures' w / 2
     // x h / 2 (rounding down: an odd width's last column of ciedeChroma, which
     // holds (w + 1) / 2, is not read).
     const uint32_t chromaWidth = (uint32_t)w / 2, chromaHeight = (uint32_t)h / 2;
-    if (!ms_ssim_size_fits((uint32_t)w, (uint32_t)h) || (planes == 3 && !ms_ssim_size_fits(chromaWidth, chromaHeight)))
-        return fail(-3, "the pictures are too small for MS-SSIM's five scales");
-    if (planes == 3) {
-        if (int error = make_chroma_copies())
-            return error;
-    }
+    return ms_ssim_size_fits((uint32_t)w, (uint32_t)h) && (planes != 3 || ms_ssim_size_fits(chromaWidth, chromaHeight));
+}
+
+// Each plane's five scales: an SSIM pass per scale and a pass making the
+// next scale from it, both reading it, so they run side by side (overlapNext),
+// as do the planes' passes of the same scale (each plane has its own part of
+// msSsimScales): five turns of passes in MS-SSIM's chain.
+int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &chroma, bool fromSlot,
+                          const ChromaPlanes &chromaPlanes)
+{
+    const int w = env.w, h = env.h, bpc = env.bpc;
+    const uint32_t chromaWidth = (uint32_t)w / 2, chromaHeight = (uint32_t)h / 2;  // (fits)
     // The scales' sizes (ms_ssim.c's next_scale: halved, rounding up) and places.
     uint32_t floats = 0;
     for (int plane = 0; plane < planes; ++plane) {
@@ -133,23 +124,25 @@ int vv_context::enable_ms_ssim(int planes)
     uint32_t constantBits[3];
     memcpy(constantBits, constants, sizeof constantBits);
     const bool wide = bpc > 8;
-    for (Slot &slot : slots) {
-        if (int error = gpu.create_buffer(slot.msSsimScales, (VkDeviceSize)floats * sizeof(float), Memory::device))
+    slotParts.resize(env.slots.size());
+    for (size_t i = 0; i < env.slots.size(); ++i) {
+        Slot &slot = env.slots[i];
+        SlotPart &part = slotParts[i];
+        if (int error = env.gpu.create_buffer(part.msSsimScales, (VkDeviceSize)floats * sizeof(float), Memory::device))
             return error;
-        const bool fromSlot = direct || luma_from_staging();  // as CIEDE2000's
         for (int scale = 0; scale < kMsSsimScales; ++scale) {
             for (int plane = 0; plane < planes; ++plane) {
                 // Scale 0: the luma where CIEDE2000 reads it, or the chroma
                 // plane where CIEDE2000 reads it (chroma_planes: ref U, ref V,
                 // dis U, dis V); then msSsimScales.
-                Bound ref = fromSlot ? slot_ref(slot) : Bound(&picRef);
-                Bound dis = fromSlot ? slot_dis(slot) : Bound(&picDis);
-                uint32_t stride = strideBytes / 4, refFirst = 0, disFirst = 0;
+                Bound ref = fromSlot ? env.slot_ref(slot) : Bound(&env.picRef);
+                Bound dis = fromSlot ? env.slot_dis(slot) : Bound(&env.picDis);
+                uint32_t stride = env.strideBytes / 4, refFirst = 0, disFirst = 0;
                 if (plane) {
-                    ref = dis = chroma_planes(slot);
-                    stride = ciedeStrideBytes / 4;
-                    refFirst = (uint32_t)(plane - 1) * ciedePlaneBytes / 4;
-                    disFirst = (uint32_t)(plane + 1) * ciedePlaneBytes / 4;
+                    ref = dis = chromaPlanes(slot);
+                    stride = chroma.ciedeStrideBytes / 4;
+                    refFirst = (uint32_t)(plane - 1) * chroma.ciedePlaneBytes / 4;
+                    disFirst = (uint32_t)(plane + 1) * chroma.ciedePlaneBytes / 4;
                 }
                 const uint32_t sw = msSsimSize[plane][scale][0], sh = msSsimSize[plane][scale][1];
                 const uint32_t refAt = scale ? msSsimScaleAt[plane][scale - 1][0] : 0;
@@ -157,32 +150,30 @@ int vv_context::enable_ms_ssim(int planes)
                 const uint32_t ssim[] = { sw, sh, scale ? 1u : 0u, stride, refFirst, disFirst, (uint32_t)bpc, refAt, disAt,
                                           (uint32_t)(kSlotMsSsim + (plane * kMsSsimScales + scale) * 3),
                                           constantBits[0], constantBits[1], constantBits[2] };
-                if (int error = builder.add(slot.msSsimPasses, wide ? kShader_ms_ssim_16 : kShader_ms_ssim_8,
-                                            { ref, dis, &slot.msSsimScales, &acc }, ssim, sizeof ssim,
+                if (int error = env.builder.add(part.passes, wide ? kShader_ms_ssim_16 : kShader_ms_ssim_8,
+                                            { ref, dis, &part.msSsimScales, &env.acc }, ssim, sizeof ssim,
                                             groups(sw - 10, 16), groups(sh - 10, 16)))
                     return error;
-                slot.msSsimPasses.back().overlapNext = true;
+                part.passes.back().overlapNext = true;
                 if (scale + 1 == kMsSsimScales)
                     continue;
                 const uint32_t nw = msSsimSize[plane][scale + 1][0], nh = msSsimSize[plane][scale + 1][1];
                 const uint32_t next[] = { sw, sh, scale ? 1u : 0u, stride, refFirst, disFirst, (uint32_t)bpc, refAt, disAt,
                                           msSsimScaleAt[plane][scale][0], msSsimScaleAt[plane][scale][1] };
-                if (int error = builder.add(slot.msSsimPasses, wide ? kShader_ms_ssim_next_16 : kShader_ms_ssim_next_8,
-                                            { ref, dis, &slot.msSsimScales, &acc }, next, sizeof next,
+                if (int error = env.builder.add(part.passes, wide ? kShader_ms_ssim_next_16 : kShader_ms_ssim_next_8,
+                                            { ref, dis, &part.msSsimScales, &env.acc }, next, sizeof next,
                                             groups(nw, 16), groups(nh, 16)))
                     return error;
-                slot.msSsimPasses.back().overlapNext = true;
+                part.passes.back().overlapNext = true;
             }
-            slot.msSsimPasses.back().overlapNext = false;  // the turn's end: the next scale waits for this one
+            part.passes.back().overlapNext = false;  // the turn's end: the next scale waits for this one
         }
     }
-    if (int compiled = compile_pipelines())  // the passes added here
+    if (int compiled = env.compile())  // the passes added here
         return compiled;
-    msSsimPlanes = planes;
+    this->planes = planes;
     return 0;
 }
-
-namespace vv {
 
 // A frame's MS-SSIM of a plane from its sums, as ms_ssim.c's ms_ssim_of: each
 // scale's l, c and s the float of the mean, the score the product of their

@@ -395,10 +395,18 @@ int vv_context::compile_pipelines()
     for (std::vector<Pass> *list : { &motion[0], &motion[1], &scored, &convertSides[0].passes, &convertSides[1].passes })
         for (Pass &pass : *list)
             passes.push_back(&pass);
-    for (Slot &slot : slots)  // VMAF v1's per slot (CAMBI's kept c-values, SpEED, CIEDE2000, MS-SSIM)
-        for (std::vector<Pass> *list : { &slot.cambiKeepPasses, &slot.speedPasses, &slot.speedPassesHost,
-                                         &slot.ciedePasses, &slot.msSsimPasses })
-            for (Pass &pass : *list)
-                passes.push_back(&pass);
+    // VMAF v1's per slot (CAMBI's kept c-values, SpEED, CIEDE2000, MS-SSIM),
+    // slot by slot; a feature's lists exist once it is started.
+    for (size_t i = 0; i < slots.size(); ++i) {
+        std::vector<Pass> *lists[] = { i < cambi.slotParts.size() ? &cambi.slotParts[i].keepPasses : nullptr,
+                                       i < speed.slotParts.size() ? &speed.slotParts[i].speedPasses : nullptr,
+                                       i < speed.slotParts.size() ? &speed.slotParts[i].speedPassesHost : nullptr,
+                                       i < ciede.slotPasses.size() ? &ciede.slotPasses[i] : nullptr,
+                                       i < msSsim.slotParts.size() ? &msSsim.slotParts[i].passes : nullptr };
+        for (std::vector<Pass> *list : lists)
+            if (list)
+                for (Pass &pass : *list)
+                    passes.push_back(&pass);
+    }
     return pipelines.compile(passes);
 }

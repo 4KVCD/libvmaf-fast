@@ -54,18 +54,19 @@ int vv_context::commit(bool score)
         record_convert(r.cb, slotIndex, score ? 3u : 1u,
                        [&](int label) { profiler.stamp(r.cb, slotIndex, label); });
     const bool moves = !v1 || index >= vmafV1.motion_lag();
+    SpeedFeature::SlotPart *speedSlot = speed.on ? &speed.slotParts[slotIndex] : nullptr;
     const std::vector<Pass> *lists[6] = { moves ? &motion[index % 2] : nullptr, score ? &scored : nullptr,
-                                          score && cambi ? &slot.cambiKeepPasses : nullptr,
+                                          score && cambi.on ? &cambi.slotParts[slotIndex].keepPasses : nullptr,
                                           // (shared and converting: from speedChroma, which the conversion
                                           // writes; without shared, speedPasses read it)
-                                          score && speed ? (slot.chromaFromHost || (shared && converting)
-                                                                ? &slot.speedPassesHost
-                                                                : &slot.speedPasses)
-                                                         : nullptr,
-                                          score && ciede ? &slot.ciedePasses : nullptr,
-                                          score && msSsimPlanes ? &slot.msSsimPasses : nullptr };
-    if (shared)
-        slot.chromaFromHost = false;  // the next frame's: from staging unless vv_chroma_staging says
+                                          score && speedSlot ? (speedSlot->chromaFromHost || (shared && converting)
+                                                                    ? &speedSlot->speedPassesHost
+                                                                    : &speedSlot->speedPasses)
+                                                             : nullptr,
+                                          score && ciede.on ? &ciede.slotPasses[slotIndex] : nullptr,
+                                          score && msSsim.planes ? &msSsim.slotParts[slotIndex].passes : nullptr };
+    if (shared && speedSlot)
+        speedSlot->chromaFromHost = false;  // the next frame's: from staging unless vv_chroma_staging says
     const bool inTurns = !profiler.on() && !passLimit;
     if (v1 && inTurns)
         record_turns(r, lists, moves);
@@ -178,8 +179,8 @@ void vv_context::record_turns(const Recording &r, const std::vector<Pass> *const
     if (r.score) {
         for (size_t i = 0; i < v1AdmEnd && i < scored.size(); ++i) chains[1].push_back(&scored[i]);
         for (size_t i = v1AdmEnd; i < scored.size(); ++i) chains[2].push_back(&scored[i]);
-        if (cambi)
-            for (const Pass &pass : r.slot.cambiKeepPasses) chains[2].push_back(&pass);
+        if (cambi.on)
+            for (const Pass &pass : cambi.slotParts[r.slotIndex].keepPasses) chains[2].push_back(&pass);
     }
     for (int c = 3; c < 6; ++c)
         if (lists[c])

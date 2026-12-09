@@ -32,6 +32,9 @@ struct BuildEnv {
     bool direct;           // the first passes read the frames in the slots (vv_context::direct)
     bool split;            // each slot's planes in two buffers (flag bit 3)
     bool pictures;         // VMAF v1's pictures read where a decoder left them (vv_pictures)
+    bool shared;           // the frames from GPU memory a decoder shares (flag bit 19)
+    // VMAF v1 from a decoder: the chroma planes in a slot's staging (vv_context::sharedChroma)
+    uint32_t sharedChroma, sharedChromaSpacing, sharedChromaStride;
     // The pictures the features read (unless direct), the sums they add to, the division table, and ADM's band
     // images h, v, d by scale parity (VMAF v0.6.1's and v1's alike)
     Buffer &picRef, &picDis, &acc, &divTable;
@@ -41,6 +44,8 @@ struct BuildEnv {
     std::vector<Pass> &scored;       // the scored frames' passes
     // A device buffer filled from host memory (vv_context::upload)
     std::function<int(Buffer &target, const void *data, size_t bytes)> upload;
+    // Every pass's pipeline compiled, the ones added since too (vv_context::compile_pipelines)
+    std::function<int()> compile;
 
     // A slot's reference and distorted luma planes where the slots' staging buffers hold them.
     Bound slot_ref(Slot &slot) const { return Bound(&slot.staging, 0, planeBytes); }

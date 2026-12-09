@@ -15,13 +15,14 @@ int vv_context::collect(Slot &slot)
         return 0;
     if (int error = wait_frame(slot))
         return error;
-    profiler.read((size_t)(&slot - slots.data()));
+    const size_t slotIndex = (size_t)(&slot - slots.data());
+    profiler.read(slotIndex);
     uint64_t sums[kSlots];
     read_sums(slot, sums);
     const unsigned cambiPooledScales = hand_off_cambi(slot, sums);
     score_frame(slot, sums, cambiPooledScales);
-    if (speed && slot.scored)  // est_params on the pool's threads, from a copy of the planes
-        speedPool.submit(slot.index, (const float *)slot.speedKeep.mapped);
+    if (speed.on && slot.scored)  // est_params on the pool's threads, from a copy of the planes
+        speed.speedPool.submit(slot.index, (const float *)speed.slotParts[slotIndex].speedKeep.mapped);
     return 0;
 }
 
@@ -64,24 +65,10 @@ void vv_context::read_sums(const Slot &slot, uint64_t sums[kSlots])
 // works out the frame's score, which flush() puts into its record.
 unsigned vv_context::hand_off_cambi(const Slot &slot, const uint64_t sums[kSlots])
 {
-    unsigned cambiPooledScales = 0;
-    if (cambi && slot.scored) {
-        for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
-            if (sums[kSlotCambi + scale * 4 + 3] & 2)
-                cambiPooledScales |= 1u << scale;
-        }
-    }
+    const unsigned cambiPooledScales = cambi.on && slot.scored ? cambi.pooled_scales(sums) : 0;
     if (cambiPooledScales) {
         const double copyStart = profiler.cpu_start();
-        std::vector<float> values = cambiPool.buffer();
-        const float *kept = (const float *)slot.cambiKeep.mapped;
-        for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
-            if (cambiPooledScales & (1u << scale)) {
-                const float *c = kept + cambiKeepOffset[scale];
-                values.insert(values.end(), c, c + (size_t)cambiConst.scale_w[scale] * cambiConst.scale_h[scale]);
-            }
-        }
-        cambiPool.submit(slot.index, sums, cambiPooledScales, std::move(values));
+        cambi.hand_off((size_t)(&slot - slots.data()), slot.index, sums, cambiPooledScales);
         profiler.cpu_add(Profiler::kCpuCambiCopy, copyStart);
     }
     return cambiPooledScales;
@@ -99,12 +86,12 @@ void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlots], unsi
     vmaf.score(sums, (unsigned)w, (unsigned)h, frame);  // (every context's: VMAF v1's are not read)
     if (!(v1 && (skip & 4)))  // (VMAF v1 without ADM: no ADM passes, v1AdmEnd 0)
         vmafV1.adm(sums, w, h, frame.v1Adm);
-    if (cambi && !cambiPooledScales)
-        frame.cambiError = (int8_t)cambi_score(sums, nullptr, 0, frame.cambi);
-    if (ciede)  // ciede.c's: 45 - 20 log10 of the mean dE00 (+inf for identical pictures, as there)
+    if (cambi.on && !cambiPooledScales)
+        frame.cambiError = (int8_t)cambi.score(sums, nullptr, 0, frame.cambi);
+    if (ciede.on)  // ciede.c's: 45 - 20 log10 of the mean dE00 (+inf for identical pictures, as there)
         frame.ciede = 45.0 - 20.0 * log10((double)sums[kSlotCiede] * (1.0 / 1048576.0) / ((double)w * h));
-    for (int plane = 0; plane < msSsimPlanes; ++plane)
-        frame.msSsim[plane] = ms_ssim_score(sums, plane, msSsimSize[plane]);
+    for (int plane = 0; plane < msSsim.planes; ++plane)
+        frame.msSsim[plane] = ms_ssim_score(sums, plane, msSsim.msSsimSize[plane]);
 }
 
 // The next frame pair's two luma planes in the memory the GPU reads them
@@ -246,11 +233,12 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
         return fail(-3, "this context takes its frames from GPU memory");
     if (!planes[0] || (score && !planes[3]))
         return fail(-3, "a frame needs its reference picture, a scored one its distorted one too");
-    if ((speed || chroma_copied()) && score) {
+    if ((speed.on || chroma_copied()) && score) {
         for (int plane : { 1, 2, 4, 5 }) {
             if (!planes[plane])
-                return fail(-3, speed ? "SpEED needs the chroma planes"
-                                      : ciede ? "CIEDE2000 needs the chroma planes" : "MS-SSIM YUV needs the chroma planes");
+                return fail(-3, speed.on   ? "SpEED needs the chroma planes"
+                                : ciede.on ? "CIEDE2000 needs the chroma planes"
+                                           : "MS-SSIM YUV needs the chroma planes");
         }
     }
     if (converting) {
@@ -262,6 +250,7 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
     uint8_t *targets[2];
     if (int error = staging(&targets[0], &targets[1]))
         return error;
+    const size_t pendingIndex = (size_t)(pending - slots.data());
     const double copyStart = profiler.cpu_start();
     // The planes copied as VMAF v0.6.1's are, on the copier's threads (one
     // thread held VMAF v1 from system memory to its copying speed: RTX 5090,
@@ -272,8 +261,7 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
     if (converting) {
         // The source pictures into the slot's part of convertSource, rows
         // packed: commit converts them into picRef, picDis and the chroma.
-        const size_t slotIndex = (size_t)(pending - slots.data());
-        uint8_t *base = (uint8_t *)convertSource.mapped + slotIndex * convertSourceBytes;
+        uint8_t *base = (uint8_t *)convertSource.mapped + pendingIndex * convertSourceBytes;
         for (int side = 0; side < (score ? 2 : 1); ++side) {
             const ConvertSide &c = convertSides[side];
             for (int p = 0; p < 3; ++p)
@@ -288,19 +276,21 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
             job.planes[job.count++] = { targets[1], strideBytes, planes[3], strides[3], (size_t)w * sampleBytes,
                                         (uint32_t)h };
     }
-    if (speed && score && !converting) {
-        uint8_t *chroma = (uint8_t *)pending->speedChroma.mapped;
+    if (speed.on && score && !converting) {
+        const SpeedFeature &s = speed;
+        uint8_t *chroma = (uint8_t *)s.slotParts[pendingIndex].speedChroma.mapped;
         const int order[4] = { 1, 2, 4, 5 };  // ref U, ref V, dis U, dis V
         for (int i = 0; i < 4; ++i)
-            job.planes[job.count++] = { chroma + (size_t)i * chromaPlaneBytes, chromaStrideBytes,
-                                        planes[order[i]], strides[order[i]], chromaW * sampleBytes, chromaH };
+            job.planes[job.count++] = { chroma + (size_t)i * s.chromaPlaneBytes, s.chromaStrideBytes,
+                                        planes[order[i]], strides[order[i]], s.chromaW * sampleBytes, s.chromaH };
     }
     if (chroma_copied() && score) {
-        uint8_t *chroma = (uint8_t *)pending->ciedeChroma.mapped;
+        const ChromaCopies &c = this->chroma;
+        uint8_t *chroma = (uint8_t *)c.ciedeChroma[pendingIndex].mapped;
         const int order[4] = { 1, 2, 4, 5 };  // ref U, ref V, dis U, dis V
         for (int i = 0; i < 4; ++i)
-            job.planes[job.count++] = { chroma + (size_t)i * ciedePlaneBytes, ciedeStrideBytes,
-                                        planes[order[i]], strides[order[i]], ciedeW * sampleBytes, ciedeH };
+            job.planes[job.count++] = { chroma + (size_t)i * c.ciedePlaneBytes, c.ciedeStrideBytes,
+                                        planes[order[i]], strides[order[i]], c.ciedeW * sampleBytes, c.ciedeH };
     }
     copier.run();
     profiler.cpu_add(Profiler::kCpuCopy, copyStart);
@@ -316,11 +306,11 @@ int vv_context::flush()
         if (int slotError = collect(slot))
             error = error ? error : slotError;
     }
-    if (speed)
-        speedPool.wait();
-    if (cambi) {
-        cambiPool.wait();
-        cambiPool.merge(records);
+    if (speed.on)
+        speed.speedPool.wait();
+    if (cambi.on) {
+        cambi.cambiPool.wait();
+        cambi.cambiPool.merge(records);
     }
     return error;
 }

@@ -5,19 +5,27 @@
 // LICENSE at the root of this repository.
 //
 // VMAF v1's CAMBI on the GPU.
-#include "context.h"
+#include "cambi_feature.h"
+
 #include "cambi_lut.h"
+
+namespace vv {
 
 // CAMBI's passes, after VMAF v1's (scored frames only), from the distorted
 // luma (picDis): the steps of cambi_score, one shader stage each
 // (shaders/cambi.slang), and spatial_pooling's top k found by a radix
 // select over the c-values' bits, three levels of 12, 12 and 8 bits.
-int vv_context::enable_cambi(const double *values)
+int CambiFeature::enable(const BuildEnv &env, const double *values)
 {
-    if (!v1)
-        return fail(-3, "CAMBI is calculated in a VMAF v1 context only");
-    if (frames || cambi)
-        return fail(-3, "CAMBI is started before the first frame");
+    // What the passes are built from, by the names it had as the context's.
+    VulkanDevice &gpu = env.gpu;
+    PassBuilder &builder = env.builder;
+    std::vector<Slot> &slots = env.slots;
+    const int w = env.w, h = env.h, bpc = env.bpc;
+    const uint32_t strideBytes = env.strideBytes;
+    const bool direct = env.direct, pictures = env.pictures;
+    Buffer &picDis = env.picDis, &acc = env.acc;
+    std::vector<Pass> &scored = env.scored;
     V1CambiOptions &o = cambiOptions;
     o.high_res_speedup = (int)values[0];
     o.vis_lum_threshold = values[1];
@@ -63,11 +71,11 @@ int vv_context::enable_cambi(const double *values)
                 return error;
         }
     }
-    if (int error = upload(cambiReciprocal, kCambiReciprocal, sizeof kCambiReciprocal))
+    if (int error = env.upload(cambiReciprocal, kCambiReciprocal, sizeof kCambiReciprocal))
         return error;
     {   // level 0's sums start at 0 (SELECT puts them back to 0 for the next frame)
         const uint32_t zeros[36] = {};
-        if (int error = upload(cambiState, zeros, sizeof zeros))
+        if (int error = env.upload(cambiState, zeros, sizeof zeros))
             return error;
     }
     if (int error = gpu.create_buffer(cambiArgs, V1_CAMBI_SCALES * 3 * 4, Memory::device))
@@ -77,8 +85,9 @@ int vv_context::enable_cambi(const double *values)
         cambiKeepOffset[scale] = keepWords;
         keepWords += (VkDeviceSize)c.scale_w[scale] * c.scale_h[scale];
     }
-    for (Slot &slot : slots) {
-        if (int error = gpu.create_buffer(slot.cambiKeep, keepWords * 4, Memory::readback))
+    slotParts.resize(slots.size());
+    for (SlotPart &part : slotParts) {
+        if (int error = gpu.create_buffer(part.cambiKeep, keepWords * 4, Memory::readback))
             return error;
     }
 
@@ -111,7 +120,7 @@ int vv_context::enable_cambi(const double *values)
                             groups((int)outH, 16));
         if (!error && direct)
             error = builder.per_slot(scored, slots, [&](Slot &slot) {
-                return std::vector<Bound>{ pictures ? kPictureBinding : slot_dis(slot), Bound(&cambiFiltered[0]),
+                return std::vector<Bound>{ pictures ? kPictureBinding : env.slot_dis(slot), Bound(&cambiFiltered[0]),
                                            Bound(c.speedup ? &cambiMask[0] : &cambiMaskFull), Bound(&acc) };
             });
         if (!error && pictures)
@@ -209,23 +218,23 @@ int vv_context::enable_cambi(const double *values)
             constants[2 + scale] = groups(c.scale_w[scale] * c.scale_h[scale], 256);
         error = builder.add(scored, kShader_cambi_args, { &acc, &cambiArgs }, constants, sizeof constants, 1, 1);
     }
-    for (Slot &slot : slots) {
+    for (SlotPart &part : slotParts) {
         for (int scale = 0; scale < V1_CAMBI_SCALES && !error; ++scale) {
             const uint32_t constants[] = { (uint32_t)(c.scale_w[scale] * c.scale_h[scale]),
                                            (uint32_t)cambiKeepOffset[scale] };
-            error = builder.add(slot.cambiKeepPasses, kShader_cambi_keep, { &cambiC[scale], &slot.cambiKeep },
+            error = builder.add(part.keepPasses, kShader_cambi_keep, { &cambiC[scale], &part.cambiKeep },
                                 constants, sizeof constants, 1, 1);
             if (!error) {
-                slot.cambiKeepPasses.back().indirect = cambiArgs.buffer;
-                slot.cambiKeepPasses.back().indirectOffset = (VkDeviceSize)scale * 3 * 4;
+                part.keepPasses.back().indirect = cambiArgs.buffer;
+                part.keepPasses.back().indirectOffset = (VkDeviceSize)scale * 3 * 4;
                 // (the scales' copies, of their own buffers: side by side)
-                slot.cambiKeepPasses.back().overlapNext = scale + 1 < V1_CAMBI_SCALES;
+                part.keepPasses.back().overlapNext = scale + 1 < V1_CAMBI_SCALES;
             }
         }
     }
     if (error)
         return error;
-    if (int compiled = compile_pipelines())  // the passes added here
+    if (int compiled = env.compile())  // the passes added here
         return compiled;
     // The pool's scorer reads only what is fixed from here on (cambiConst, cambiOptions).
     cambiPool.configure([this](const uint64_t *sums, unsigned scales, float *values, double &out) {
@@ -237,9 +246,9 @@ int vv_context::enable_cambi(const double *values)
             pooled[scale] = v1_cambi_pool(values, cambiOptions.topk, sw, sh);
             values += (size_t)sw * sh;
         }
-        return cambi_score(sums, pooled, scales, out);
+        return score(sums, pooled, scales, out);
     }, (int)std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u));  // as SpEED's
-    cambi = true;
+    on = true;
     return 0;
 }
 
@@ -258,11 +267,7 @@ bool cambi_units(uint32_t bits, uint64_t &units)
 
 }  // namespace
 
-// A scored frame's CAMBI score (cambi.c's, with cambi_max_val) from its
-// sums and the scales pooled on the CPU (`pooled`, bits `pooledScales`):
-// 0, or -5 when it has a sample above its bit depth's largest (as cambi.c
-// fails), -6 when its top k is not exact in a double.
-int vv_context::cambi_score(const uint64_t *sums, const double *pooled, unsigned pooledScales, double &out) const
+int CambiFeature::score(const uint64_t *sums, const double *pooled, unsigned pooledScales, double &out) const
 {
     const V1CambiConstants &c = cambiConst;
     if (sums[kSlotCambiInvalid] & 1)
@@ -284,3 +289,29 @@ int vv_context::cambi_score(const uint64_t *sums, const double *pooled, unsigned
     out = v1_cambi_score(scores, c.pixels_in_window, cambiOptions.max_val);
     return 0;
 }
+
+// (as collect did it: the scales whose top k the GPU's sums leave inexact)
+unsigned CambiFeature::pooled_scales(const uint64_t *sums) const
+{
+    unsigned scales = 0;
+    for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
+        if (sums[kSlotCambi + scale * 4 + 3] & 2)
+            scales |= 1u << scale;
+    }
+    return scales;
+}
+
+void CambiFeature::hand_off(size_t slot, unsigned index, const uint64_t *sums, unsigned scales)
+{
+    std::vector<float> values = cambiPool.buffer();
+    const float *kept = (const float *)slotParts[slot].cambiKeep.mapped;
+    for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
+        if (scales & (1u << scale)) {
+            const float *c = kept + cambiKeepOffset[scale];
+            values.insert(values.end(), c, c + (size_t)cambiConst.scale_w[scale] * cambiConst.scale_h[scale]);
+        }
+    }
+    cambiPool.submit(index, sums, scales, std::move(values));
+}
+
+} // namespace vv

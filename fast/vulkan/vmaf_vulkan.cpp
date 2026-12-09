@@ -462,8 +462,10 @@ int vv_context::clear_buffers()
 BuildEnv vv_context::build_env()
 {
     return BuildEnv{ gpu, builder, slots, w, h, bpc, strideBytes, planeBytes, disOffset, skip, direct, split,
-                     pictures, picRef, picDis, acc, divTable, bandsRef, bandsDis, motion, scored,
-                     [this](Buffer &target, const void *data, size_t bytes) { return upload(target, data, bytes); } };
+                     pictures, shared, sharedChroma, sharedChromaSpacing, sharedChromaStride,
+                     picRef, picDis, acc, divTable, bandsRef, bandsDis, motion, scored,
+                     [this](Buffer &target, const void *data, size_t bytes) { return upload(target, data, bytes); },
+                     [this] { return compile_pipelines(); } };
 }
 
 // VMAF v0.6.1's and NEG's passes, or VMAF v1's.
@@ -474,6 +476,72 @@ int vv_context::build_passes()
     const int error = vmafV1.build(build_env());
     v1AdmEnd = scored.size();  // (scored holds VMAF v1's ADM passes only, until CAMBI's: vv_v1_cambi)
     return error;
+}
+
+// The features VMAF v1's contexts start before their first frame: the
+// context's checks, then the feature's own set-up (cambi_feature.cpp,
+// speed_feature.cpp, ciede_ms_ssim.cpp).
+int vv_context::enable_cambi(const double *values)
+{
+    if (!v1)
+        return fail(-3, "CAMBI is calculated in a VMAF v1 context only");
+    if (frames || cambi.on)
+        return fail(-3, "CAMBI is started before the first frame");
+    return cambi.enable(build_env(), values);
+}
+
+int vv_context::enable_speed(const double *values)
+{
+    if (!v1)
+        return fail(-3, "SpEED is calculated in a VMAF v1 context only");
+    if (frames || speed.on)
+        return fail(-3, "SpEED is started before the first frame");
+    if (converting)  // whose passes write the chroma where SpEED would not read it
+        return fail(-3, "SpEED is started before the conversion (vv_v1_convert)");
+    return speed.enable(build_env(), values, convertsShared);
+}
+
+int vv_context::enable_ciede()
+{
+    if (!v1)
+        return fail(-3, "CIEDE2000 is calculated in a VMAF v1 context only");
+    if (frames || ciede.on)
+        return fail(-3, "CIEDE2000 is started before the first frame");
+    // Converted frames (the conversion writes SpEED's chroma only) and a
+    // decoder's frames whose chroma is not where the pass reads it: the
+    // caller scores those on the CPU.
+    if (converting || (shared && !chroma_in_staging()))
+        return fail(-4, "CIEDE2000 on the GPU takes these frames from host memory (vv_submit_v1)");
+    if (int error = make_chroma_copies())
+        return error;
+    return ciede.enable(build_env(), chroma, direct || luma_from_staging(),
+                        [this](Slot &slot) { return chroma_planes(slot); });
+}
+
+int vv_context::make_chroma_copies() { return chroma.make(build_env(), chroma_in_staging()); }
+
+int vv_context::enable_ms_ssim(int planes)
+{
+    if (!v1)
+        return fail(-3, "MS-SSIM is calculated in a VMAF v1 context only");
+    if (frames || msSsim.planes)
+        return fail(-3, "MS-SSIM is started once, before the first frame");
+    if (planes != 1 && planes != 3)
+        return fail(-3, "MS-SSIM takes the luma (1) or Y, Cb and Cr (3)");
+    // The chroma as CIEDE2000's: from the planes vv_submit_v1 copies into the
+    // slots, or the decoders into their staging. The luma also where a
+    // decoder writes it into the shared slots: the passes then read it there
+    // (direct), as VMAF's do.
+    if (converting || (shared && planes != 1 && !chroma_in_staging()))
+        return fail(-4, "MS-SSIM on the GPU takes converted pictures and Cb and Cr from host memory (vv_submit_v1)");
+    if (!MsSsimFeature::fits(w, h, planes))
+        return fail(-3, "the pictures are too small for MS-SSIM's five scales");
+    if (planes == 3) {
+        if (int error = make_chroma_copies())
+            return error;
+    }
+    return msSsim.enable(build_env(), planes, chroma, direct || luma_from_staging(),
+                         [this](Slot &slot) { return chroma_planes(slot); });
 }
 
 // --------------------------------------------------------------------- API
@@ -736,7 +804,7 @@ VV_EXPORT int vv_v1_cambi(vv_context *context, const double *options)
 // when a frame has a sample above its bit depth's largest (as cambi.c fails).
 VV_EXPORT int vv_v1_cambi_scores(vv_context *context, double *out, unsigned frames)
 {
-    if (!context->cambi)
+    if (!context->cambi.on)
         return fail(-3, "CAMBI is not calculated in this context");
     const Blocks<FrameRecord> &records = context->records;
     const unsigned n = (unsigned)std::min<size_t>(frames, records.size());
@@ -843,7 +911,7 @@ VV_EXPORT int vv_convert_source(vv_context *context, int side, int plane, uint64
 // (w/2 x h/2 samples: 4:2:0's chroma as libvmaf takes it).
 VV_EXPORT int vv_chroma_staging(vv_context *context, uint8_t **planes, uint32_t *stride)
 {
-    if (!context->speed)
+    if (!context->speed.on)
         return fail(-3, "SpEED is not calculated in this context");
     if (!context->pending)
         return fail(-3, "no frame was started");
@@ -851,12 +919,14 @@ VV_EXPORT int vv_chroma_staging(vv_context *context, uint8_t **planes, uint32_t 
         return fail(-3, "this context reads the pictures where a decoder left them (vv_pictures)");
     if (context->converting || context->convertsShared)
         return fail(-3, "this context converts its pictures: their chroma is the conversion's");
-    uint8_t *chroma = (uint8_t *)context->pending->speedChroma.mapped;
+    SpeedFeature &speed = context->speed;
+    SpeedFeature::SlotPart &part = speed.slotParts[(size_t)(context->pending - context->slots.data())];
+    uint8_t *chroma = (uint8_t *)part.speedChroma.mapped;
     for (int i = 0; i < 4; ++i)
-        planes[i] = chroma + (size_t)i * context->chromaPlaneBytes;
-    *stride = context->chromaStrideBytes;
+        planes[i] = chroma + (size_t)i * speed.chromaPlaneBytes;
+    *stride = speed.chromaStrideBytes;
     if (context->shared)
-        context->pending->chromaFromHost = true;  // SpEED reads this frame's from here
+        part.chromaFromHost = true;  // SpEED reads this frame's from here
     return 0;
 }
 
@@ -900,7 +970,7 @@ VV_EXPORT int vv_shared_host_plane(vv_context *context, int which, uint8_t **pla
 // vv_chroma_staging instead.
 VV_EXPORT int vv_shared_chroma(vv_context *context, uint64_t *offset, uint32_t *spacing, uint32_t *stride)
 {
-    const bool read = context->speed || (context->chroma_copied() && context->chroma_in_staging());
+    const bool read = context->speed.on || (context->chroma_copied() && context->chroma_in_staging());
     if (!context->shared || !read)
         return fail(-3, "no chroma in the shared buffers");
     *offset = context->sharedChroma;
@@ -915,13 +985,13 @@ VV_EXPORT int vv_shared_chroma(vv_context *context, uint64_t *offset, uint32_t *
 // number of frames.
 VV_EXPORT int vv_v1_speed_scores(vv_context *context, double *out, unsigned frames)
 {
-    if (!context->speed)
+    if (!context->speed.on)
         return fail(-3, "SpEED is not calculated in this context");
-    context->speedPool.wait();
+    context->speed.speedPool.wait();
     const size_t count = context->records.size();
     const unsigned n = (unsigned)std::min<size_t>(frames, count);
     for (unsigned i = 0; i < n; ++i) {
-        if (!context->speedPool.result(i, out + 3 * (size_t)i))
+        if (!context->speed.speedPool.result(i, out + 3 * (size_t)i))
             out[3 * (size_t)i] = out[3 * (size_t)i + 1] = out[3 * (size_t)i + 2] = NAN;
     }
     return (int)count;
@@ -941,7 +1011,7 @@ VV_EXPORT int vv_v1_ciede(vv_context *context) { return context->enable_ciede();
 // of frames.
 VV_EXPORT int vv_v1_ciede_scores(vv_context *context, double *out, unsigned frames)
 {
-    if (!context->ciede)
+    if (!context->ciede.on)
         return fail(-3, "CIEDE2000 is not calculated in this context");
     const Blocks<FrameRecord> &records = context->records;
     const unsigned n = (unsigned)std::min<size_t>(frames, records.size());
@@ -968,7 +1038,7 @@ VV_EXPORT int vv_v1_ms_ssim(vv_context *context, int planes) { return context->e
 // the number of frames.
 VV_EXPORT int vv_v1_ms_ssim_scores(vv_context *context, double *out, unsigned frames, int plane)
 {
-    if (plane < 0 || plane >= context->msSsimPlanes)
+    if (plane < 0 || plane >= context->msSsim.planes)
         return fail(-3, "MS-SSIM of this plane is not calculated in this context");
     const Blocks<FrameRecord> &records = context->records;
     const unsigned n = (unsigned)std::min<size_t>(frames, records.size());
@@ -1000,9 +1070,10 @@ VV_EXPORT int vv_profile_text(vv_context *context, char *out, int bytes)
         text += line;
     }
     // (the pools' time on their threads)
-    std::tie(profiler.cpuNs[Profiler::kCpuSpeed], profiler.cpuCount[Profiler::kCpuSpeed]) = context->speedPool.busy();
+    std::tie(profiler.cpuNs[Profiler::kCpuSpeed], profiler.cpuCount[Profiler::kCpuSpeed]) =
+        context->speed.speedPool.busy();
     std::tie(profiler.cpuNs[Profiler::kCpuCambiPool], profiler.cpuCount[Profiler::kCpuCambiPool]) =
-        context->cambiPool.busy();
+        context->cambi.cambiPool.busy();
     static const char *const steps[Profiler::kCpuSteps] = { "copy", "record", "wait", "speed_threads", "cambi_copy",
                                                             "cambi_threads" };
     for (int i = 0; i < Profiler::kCpuSteps; ++i) {

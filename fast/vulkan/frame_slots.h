@@ -20,27 +20,13 @@ namespace vv {
 struct Slot {
     Buffer staging, result;
     Buffer stagingDis;  // vv_context::direct: the distorted's plane (staging: the reference's)
-    Buffer cambiKeep;                 // VMAF v1's CAMBI: the c-values of scales the CPU pools (host-visible)
-    std::vector<Pass> cambiKeepPasses;
-    Buffer speedChroma;               // VMAF v1's SpEED: the pair's chroma planes (host-visible)
-    // With frames from a decoder (shared): SpEED reads the chroma planes from
-    // `staging` (sharedChroma), unless the frame's came through speedChroma
-    // (vv_chroma_staging): then speedPassesHost.
-    bool chromaFromHost = false;
-    std::vector<Pass> speedPassesHost;
     // With frames from a decoder (shared): a luma plane the CPU wrote instead
     // (vv_shared_host_plane: [0] the reference's, [1] the distorted's), made at
     // its first use, and whether this frame's came that way.
     Buffer hostPlane[2];
     bool planeFromHost[2] = { false, false };
-    Buffer speedKeep;                 // and the filtered planes est_params reads (host-visible)
-    std::vector<Pass> speedPasses;
-    // CIEDE2000 and MS-SSIM YUV: the pair's chroma planes (host-visible; not
-    // made where the decoders copy them into `staging`: chroma_planes)
-    Buffer ciedeChroma;
-    std::vector<Pass> ciedePasses;
-    Buffer msSsimScales;              // MS-SSIM: scales 1 to 4 of the pair's planes (msSsimScaleAt)
-    std::vector<Pass> msSsimPasses;
+    // (the features' own buffers and passes of each slot are the features':
+    // their slotParts, by the slot's place in vv_context::slots)
     // vv_pictures: the frame's pictures (indices of vv_context::pictureCache:
     // the reference, the distorted one, the reference before it for motion)
     // and their first samples' places (previous x, y, reference x, y,

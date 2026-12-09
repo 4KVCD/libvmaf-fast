@@ -19,7 +19,9 @@
 #include <utility>
 #include <vector>
 
+#include "build_env.h"
 #include "frame_records.h"
+#include "v1_host.h"
 
 namespace vv {
 
@@ -192,6 +194,42 @@ private:
     bool started = false, stopping = false;
     double busyNs = 0.0;  // the workers' time, summed (busy())
     uint64_t jobs = 0;
+};
+
+// VMAF v1's CAMBI on the GPU (vv_v1_cambi): what cambi.c's init works out,
+// the buffers its passes use, each slot's kept c-values, and the pool that
+// pools the scales the GPU's top k could not sum exactly.
+struct CambiFeature {
+    bool on = false;
+    bool cambiPoolOnCpu = false;  // every scale pooled by v1_host (the tests of that)
+    bool cambiBruteForce = false; // the c-values counted pixel by pixel (CVALUES), for the tests of CVALUES_SLIDE
+    Buffer cambiArgs;             // the KEEP passes' dispatch sizes
+    VkDeviceSize cambiKeepOffset[V1_CAMBI_SCALES] = {};  // each scale's place in a slot's cambiKeep (words)
+    V1CambiOptions cambiOptions = {};
+    V1CambiConstants cambiConst = {};
+    Buffer cambiMaskFull, cambiReciprocal, cambiHist, cambiState;
+    Buffer cambiFiltered[V1_CAMBI_SCALES], cambiMask[V1_CAMBI_SCALES], cambiC[V1_CAMBI_SCALES];
+    // Each slot's: the c-values of the scales the CPU pools (host-visible),
+    // and the passes copying them there.
+    struct SlotPart {
+        Buffer cambiKeep;
+        std::vector<Pass> keepPasses;
+    };
+    std::vector<SlotPart> slotParts;  // a slot each
+    CambiPool cambiPool;  // (after cambiConst, which its scorer reads: destroyed first)
+
+    // Its buffers and passes (after VMAF v1's in env.scored, and each slot's
+    // copies of the kept c-values); `values` as vv_v1_cambi's options.
+    int enable(const BuildEnv &env, const double *values);
+    // A scored frame's CAMBI score (cambi.c's, with cambi_max_val) from its
+    // sums and the scales pooled on the CPU (`pooled`, bits `pooledScales`):
+    // 0, or -5 when it has a sample above its bit depth's largest (as cambi.c
+    // fails), -6 when its top k is not exact in a double.
+    int score(const uint64_t *sums, const double *pooled, unsigned pooledScales, double &out) const;
+    // The scales of a scored frame whose top k the GPU could not sum exactly (bits), from its sums.
+    unsigned pooled_scales(const uint64_t *sums) const;
+    // Frame `index`'s c-values of `scales`, from its slot's cambiKeep, to the pool, which works out its score.
+    void hand_off(size_t slot, unsigned index, const uint64_t *sums, unsigned scales);
 };
 
 } // namespace vv

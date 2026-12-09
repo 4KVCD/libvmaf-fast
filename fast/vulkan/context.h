@@ -88,46 +88,25 @@ struct vv_context {
     std::vector<Pass> scored;     // VIF and ADM (and VMAF v1's CAMBI)
     size_t v1AdmEnd = 0;          // VMAF v1: scored's ADM passes, before CAMBI's
 
-    // VMAF v1's CAMBI on the GPU (vv_v1_cambi): what cambi.c's init works
-    // out, and the buffers its passes use.
-    bool cambi = false;
-    bool cambiPoolOnCpu = false;  // every scale pooled by v1_host (the tests of that)
-    bool cambiBruteForce = false; // the c-values counted pixel by pixel (CVALUES), for the tests of CVALUES_SLIDE
-    Buffer cambiArgs;             // the KEEP passes' dispatch sizes
-    VkDeviceSize cambiKeepOffset[V1_CAMBI_SCALES] = {};  // each scale's place in a slot's cambiKeep (words)
-    V1CambiOptions cambiOptions = {};
-    V1CambiConstants cambiConst = {};
-    Buffer cambiMaskFull, cambiReciprocal, cambiHist, cambiState;
-    Buffer cambiFiltered[V1_CAMBI_SCALES], cambiMask[V1_CAMBI_SCALES],
-        cambiC[V1_CAMBI_SCALES];
+    // VMAF v1's CAMBI (vv_v1_cambi), SpEED chroma (vv_v1_speed), CIEDE2000
+    // (vv_v1_ciede) and MS-SSIM (vv_v1_ms_ssim) on the GPU, each started
+    // before the first frame: the context's checks (enable_*), then the
+    // feature's own set-up. `chroma`: the pairs' chroma planes CIEDE2000 and
+    // MS-SSIM YUV read, made by the first of them to need it
+    // (make_chroma_copies); submit_v1 copies the chroma into them while
+    // chroma_copied. In a shared context the chroma planes in staging take
+    // their place.
+    CambiFeature cambi;
+    SpeedFeature speed;
+    ChromaCopies chroma;
+    CiedeFeature ciede;
+    MsSsimFeature msSsim;
     int enable_cambi(const double *values);
-    CambiPool cambiPool;  // the scales the GPU's top k could not sum exactly (after cambiConst: destroyed first)
-
-    // VMAF v1's SpEED chroma (vv_v1_speed): the GPU filters the four chroma
-    // planes (shaders/speed.slang), v1_speed.c scores them when a frame is
-    // collected.
-    bool speed = false;
-    V1SpeedOptions speedOptions = {};
-    V1SpeedFilters speedFilters = {};
-    SpeedPool speedPool;
-    uint32_t chromaW = 0, chromaH = 0, chromaStrideBytes = 0, chromaPlaneBytes = 0;
-    Buffer speedFilterTaps, speedOperating, speedScaling;
     int enable_speed(const double *values);
-
-    // CIEDE2000 (vv_v1_ciede, shaders/ciede.slang): from the luma the
-    // features read and the 4:2:0 chroma in each slot's ciedeChroma, whole
-    // planes ((w + 1) / 2 x (h + 1) / 2, as libvmaf's pictures hold them;
-    // SpEED's chroma drops an odd last row and column) -- or, where the
-    // decoders copy the chroma into the slots' staging (chroma_in_staging),
-    // from there. ciedePlaneBytes: from one plane's start to the next's.
-    bool ciede = false;
-    uint32_t ciedeW = 0, ciedeH = 0, ciedeStrideBytes = 0, ciedePlaneBytes = 0;
     int enable_ciede();
-    // The slots' ciedeChroma, made by the first of CIEDE2000 and MS-SSIM YUV
-    // to need it; submit_v1 copies the chroma into it while chroma_copied.
-    // In a shared context the chroma planes in staging take its place.
     int make_chroma_copies();
-    bool chroma_copied() const { return ciede || msSsimPlanes == 3; }
+    int enable_ms_ssim(int planes);
+    bool chroma_copied() const { return ciede.on || msSsim.planes == 3; }
     // A shared context whose staging holds all four chroma planes where
     // CIEDE2000 and MS-SSIM YUV read them (sharedChroma): not split (two
     // buffers), not pictures (no staging), not converting (the conversion
@@ -140,27 +119,18 @@ struct vv_context {
     Bound chroma_planes(Slot &slot)
     {
         return chroma_in_staging() ? Bound(&slot.staging, sharedChroma, 4ull * sharedChromaSpacing)
-                                   : Bound(&slot.ciedeChroma);
+                                   : Bound(&chroma.ciedeChroma[(size_t)(&slot - slots.data())]);
     }
     // CIEDE2000's and MS-SSIM's passes read the luma from the slots' staging
     // where that is the GPU's own memory (an integrated GPU, barFrames) and
     // nothing else reads the pictures (flag bits 16 and 18): no copy into
     // picRef and picDis for passes that read each sample a few times.
     bool luma_from_staging() const { return !direct && (skip & 5) == 5 && (gpu.integratedGpu || barFrames); }
-
-    // MS-SSIM (vv_v1_ms_ssim, shaders/ms_ssim.slang) of the luma (msSsimPlanes
-    // 1) or of Y, Cb and Cr (3: the chroma from ciedeChroma), five scales a
-    // plane. A slot's msSsimScales holds scales 1 to 4 of each plane's two
-    // pictures, the reference's at msSsimScaleAt[plane][scale - 1][0] (floats),
-    // the distorted's at [1].
-    int msSsimPlanes = 0;
-    uint32_t msSsimScaleAt[3][kMsSsimScales - 1][2] = {};
-    uint32_t msSsimSize[3][kMsSsimScales][2] = {};  // each plane's scales' w and h
-    int enable_ms_ssim(int planes);
     // VMAF v1's copy of the frames into picRef and picDis: whether a pass reads them
     bool pictures_copied() const
     {
-        return !(v1 && (skip & 5) == 5 && !cambi && !speed && (!(ciede || msSsimPlanes) || luma_from_staging()));
+        return !(v1 && (skip & 5) == 5 && !cambi.on && !speed.on
+                 && (!(ciede.on || msSsim.planes) || luma_from_staging()));
     }
     // Whether a pass reads the reference picture. VMAF v1 without motion and
     // ADM (flag bits 16 and 18), SpEED, CIEDE2000 and MS-SSIM -- a context for
@@ -169,7 +139,8 @@ struct vv_context {
     // the CPU copied for each pair, and one of the GPU's two copies.
     bool reference_read() const
     {
-        return !(v1 && !direct && !shared && !converting && (skip & 5) == 5 && !speed && !ciede && !msSsimPlanes);
+        return !(v1 && !direct && !shared && !converting && (skip & 5) == 5 && !speed.on && !ciede.on
+                 && !msSsim.planes);
     }
 
     // The HDR models' picture conversion on the GPU (vv_v1_convert, shaders/
@@ -224,7 +195,6 @@ struct vv_context {
     unsigned frames = 0;
     Blocks<FrameRecord> records;                        // every frame's, from its commit on
     std::vector<std::array<uint64_t, kSlots>> rawSums;  // the first kRawFrames frames' sums (vv_sums)
-    int cambi_score(const uint64_t *sums, const double *pooled, unsigned pooledScales, double &out) const;
     bool failed = false;
 
 

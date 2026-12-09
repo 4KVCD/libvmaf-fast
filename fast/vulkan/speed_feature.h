@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "build_env.h"
 #include "frame_records.h"
 #include "v1_speed.h"
 
@@ -156,6 +157,34 @@ private:
     bool stopping = false;
     double busyNs = 0.0;  // the workers' time, summed (busy())
     uint64_t jobs = 0;
+};
+
+// VMAF v1's SpEED chroma (vv_v1_speed): the GPU filters the four chroma
+// planes (shaders/speed.slang), v1_speed.c scores them when a frame is
+// collected (speedPool).
+struct SpeedFeature {
+    bool on = false;
+    V1SpeedOptions speedOptions = {};
+    V1SpeedFilters speedFilters = {};
+    uint32_t chromaW = 0, chromaH = 0, chromaStrideBytes = 0, chromaPlaneBytes = 0;
+    Buffer speedFilterTaps, speedOperating, speedScaling;
+    struct SlotPart {
+        Buffer speedChroma;  // the pair's chroma planes (host-visible)
+        Buffer speedKeep;    // and the filtered planes est_params reads (host-visible)
+        std::vector<Pass> speedPasses;
+        // With frames from a decoder (shared): SpEED reads the chroma planes
+        // from the slot's staging (sharedChroma), unless the frame's came
+        // through speedChroma (vv_chroma_staging): then speedPassesHost.
+        bool chromaFromHost = false;
+        std::vector<Pass> speedPassesHost;
+    };
+    std::vector<SlotPart> slotParts;  // a slot each
+    SpeedPool speedPool;
+
+    // Its buffers and each slot's passes; `values` as vv_v1_speed's options;
+    // `convertsShared`: the chroma is the conversion's, from a decoder's
+    // pictures (vv_context::convertsShared).
+    int enable(const BuildEnv &env, const double *values, bool convertsShared);
 };
 
 } // namespace vv
