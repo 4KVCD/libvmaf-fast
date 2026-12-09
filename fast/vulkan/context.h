@@ -19,6 +19,8 @@
 #include "speed_feature.h"
 #include "cambi_feature.h"
 #include "ciede_ms_ssim.h"
+#include "conversion.h"
+#include "pictures.h"
 #include "settings.h"
 #include "v1_host.h"
 #include "v1_speed.h"
@@ -113,7 +115,7 @@ struct vv_context {
     // reads them), and an even size (w / 2 x h / 2 is then the whole chroma).
     bool chroma_in_staging() const
     {
-        return v1 && shared && !split && !pictures && !converting && w % 2 == 0 && h % 2 == 0;
+        return v1 && shared && !split && !pictures && !conversion.on && w % 2 == 0 && h % 2 == 0;
     }
     // The buffer range CIEDE2000 and MS-SSIM YUV read the slot's chroma from
     Bound chroma_planes(Slot &slot)
@@ -139,53 +141,16 @@ struct vv_context {
     // the CPU copied for each pair, and one of the GPU's two copies.
     bool reference_read() const
     {
-        return !(v1 && !direct && !shared && !converting && (skip & 5) == 5 && !speed.on && !ciede.on
+        return !(v1 && !direct && !shared && !conversion.on && (skip & 5) == 5 && !speed.on && !ciede.on
                  && !msSsim.planes);
     }
 
-    // The HDR models' picture conversion on the GPU (vv_v1_convert, shaders/
-    // convert.slang): the source pictures go in, and the context's size at 16
-    // bits comes out where the features read it -- the luma in picRef and
-    // picDis, the chroma in the slot's speedChroma (or convertChroma, which
-    // nothing reads, without SpEED). Per side (0 the reference, 1 the
-    // distorted): its plan (libvmaf's vmaf_picture_convert_gpu_plan) followed
-    // by where each of the plan's buffers is for each slot (convert.slang's
-    // places), the plan on the GPU, its scratch planes, and a pass per step.
-    struct ConvertSide {
-        std::vector<uint32_t> words;
-        uint32_t planeW[3] = {}, planeH[3] = {};
-        uint32_t planeOffset[3] = {};  // the source planes' bytes into a slot's part of convertSource
-        uint32_t placesAt = 0, placesWords = 0;  // slot k's places: words placesAt + k * placesWords on
-        Buffer tables, scratch;
-        std::vector<Pass> passes;
-    };
-    ConvertSide convertSides[2];
-    bool converting = false;
-    // The source pictures, both sides' planes, for each slot at k *
-    // convertSourceBytes (host-visible, written by vv_submit_v1; in a shared
-    // context the GPU's own, copied from the shared buffers). One buffer,
-    // not one a slot: a slot is picked by its places, so that a pass needs no
-    // descriptor set a slot.
-    Buffer convertSource;
-    uint32_t convertSourceBytes = 0;
-    // A side's planes' bytes in a slot's part of convertSource (they follow
-    // one another: the reference's, then the distorted's).
-    uint32_t convert_side_bytes(int side) const
-    {
-        return side ? convertSourceBytes - convertSides[1].planeOffset[0] : convertSides[1].planeOffset[0];
-    }
-    // In a shared context, where a side's planes start in its shared buffer
-    // (dis_buffer's for the distorted), laid out as in convertSource: in
-    // split mode each side's own buffer from 0, else both in the one.
-    uint32_t shared_source_offset(int side) const { return split ? 0 : convertSides[side].planeOffset[0]; }
-    Buffer convertChroma;
+    // The HDR models' picture conversion on the GPU (vv_v1_convert): the
+    // context's checks, then the conversion's set-up; test_convert waits for
+    // the frames in flight and uses slot 0's command buffer.
+    Conversion conversion;
     int enable_convert(const uint32_t *const plans[2], const size_t words[2]);
-    int load_convert_plan(int side, const uint32_t *plan, size_t words);
-    int add_convert_side(int side);
-    // The steps of the sides in `sides` (bit 0 the reference, 1 the distorted),
-    // a barrier after each step of both; `stamp(shader)` after each when given.
-    void record_convert(VkCommandBuffer cb, size_t slotIndex, unsigned sides, const std::function<void(int)> &stamp);
-    void write_convert_source(uint8_t *base, int side, const uint16_t *const planes[3], const ptrdiff_t strides[3]);
+    uint32_t shared_source_offset(int side) const { return conversion.shared_source_offset(side, split); }
     int test_convert(int side, const uint16_t *const planes[3], const ptrdiff_t strides[3], uint16_t *const out[3],
                      const ptrdiff_t outStrides[3]);
 
@@ -199,10 +164,36 @@ struct vv_context {
 
 
     ~vv_context();
+    // The C API's work: each the method of the export named (api.cpp).
+    int next_staging(uint8_t **reference, uint8_t **distorted, uint32_t *stride);  // vv_staging
+    int import_timeline(void *handle);  // vv_import_timeline
+    int commit_after(uint64_t value);  // vv_commit_after
+    int shared_next(int *slot, uint32_t *stride, uint32_t *distortedOffset);  // vv_shared_next
+    int pictures_mode();  // vv_pictures_mode
+    int export_part(int slot, int part, void **handle, uint64_t *bytes);  // vv_export_part
+    int shared_device(uint8_t *deviceUuid, uint8_t *driverUuid, uint32_t *memoryType);  // vv_shared_device
+    int cambi_scores(double *out, unsigned frames);  // vv_v1_cambi_scores
+    int test_fill_slot(int slot, const uint8_t *reference, const uint8_t *distorted);  // vv_test_fill_slot
+    int convert_source(int side, int plane, uint64_t *offset, uint32_t *width, uint32_t *height);  // vv_convert_source
+    int chroma_staging(uint8_t **planes, uint32_t *stride);  // vv_chroma_staging
+    int shared_host_plane(int which, uint8_t **plane, uint32_t *stride);  // vv_shared_host_plane
+    int shared_chroma(uint64_t *offset, uint32_t *spacing, uint32_t *stride);  // vv_shared_chroma
+    int speed_scores(double *out, unsigned frames);  // vv_v1_speed_scores
+    int ciede_scores(double *out, unsigned frames);  // vv_v1_ciede_scores
+    int ms_ssim_scores(double *out, unsigned frames, int plane);  // vv_v1_ms_ssim_scores
+    int start_profile();  // vv_profile
+    int profile_text(char *out, int bytes);  // vv_profile_text
+    int features(unsigned index, double *out);  // vv_features
+    int frame_sums(unsigned index, uint64_t *out, int count);  // vv_sums
+    const char *device_name();  // vv_device_name
+    int read_buffer(int which, void *out, uint64_t bytes);  // vv_read_buffer
+    int features_v1(double *out, unsigned frames);  // vv_features_v1
     // The context made (vv_create), in steps: the GPU chosen and its device
     // made, the routes chosen, the buffers and slots made, the tables, the
     // passes built and compiled.
     int init(int deviceIndex, int width, int height, int bitDepth, int flags);
+    int init_v1(int deviceIndex, int width, int height, int bitDepth, int flags, const double *options,
+                int count);
     void choose_subgroup_sizes(const Tuning &tuning);
     void choose_routes(const CreateFlags &flags, const Tuning &tuning);
     VkDeviceSize lay_out_staging();
@@ -213,26 +204,13 @@ struct vv_context {
     // What the features' pass building reads (BuildEnv)
     BuildEnv build_env();
     int compile_pipelines();
-    // VMAF v1 from a decoder's textures (flag bit 2, vv_pictures): the pictures
-    // read where the decoder left them, not copied into the slots. Imported
-    // once each (pictureCache); `lastPicture`: the reference before, motion's.
+    // VMAF v1 from a decoder's textures (flag bit 2, vv_pictures): the
+    // pictures read where the decoder left them (pictureImport), not copied
+    // into the slots.
     bool pictures = false;
-    struct Picture {
-        HANDLE handle = nullptr;
-        uint32_t width = 0, height = 0;
-        VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        VkImageView views[2] = {};  // luma, chroma (UINT)
-    };
-    enum { kPictureCacheSize = 64 };
-    std::vector<Picture> pictureCache;
-    int lastPicture = -1;
-    uint32_t lastPlace[2] = {};
-    int import_picture(HANDLE handle, uint32_t width, uint32_t height);
+    PictureImport pictureImport{ gpu };
     int set_pictures(HANDLE reference, uint32_t referenceW, uint32_t referenceH, int referenceX, int referenceY,
                      HANDLE distorted, uint32_t distortedW, uint32_t distortedH, int distortedX, int distortedY);
-    void picture_descriptors(VkDescriptorSet set, const Pass &pass, const Slot &slot);
-    void picture_barriers(VkCommandBuffer cb, const Slot &slot, bool acquire);
     // The distorted plane's place in a slot's staging buffer (in split mode,
     // in stagingDis: 0).
     uint32_t disOffset = 0;

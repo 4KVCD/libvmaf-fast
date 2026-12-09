@@ -392,7 +392,8 @@ bool PassBuilder::shares(const Pass &a, const Pass &b) const
 int vv_context::compile_pipelines()
 {
     std::vector<Pass *> passes;
-    for (std::vector<Pass> *list : { &motion[0], &motion[1], &scored, &convertSides[0].passes, &convertSides[1].passes })
+    for (std::vector<Pass> *list : { &motion[0], &motion[1], &scored, &conversion.convertSides[0].passes,
+                                     &conversion.convertSides[1].passes })
         for (Pass &pass : *list)
             passes.push_back(&pass);
     // VMAF v1's per slot (CAMBI's kept c-values, SpEED, CIEDE2000, MS-SSIM),

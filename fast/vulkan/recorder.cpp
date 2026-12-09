@@ -20,9 +20,7 @@ int vv_context::commit(bool score)
     pending = nullptr;
     nextSlot = (nextSlot + 1) % (unsigned)slots.size();
     if (pictures) {  // the frame's reference: the next frame's previous one (its motion), now that it is committed
-        lastPicture = slot.pictureRef;
-        lastPlace[0] = slot.places[2];
-        lastPlace[1] = slot.places[3];
+        pictureImport.committed(slot);
     }
     const double recordStart = profiler.cpu_start();
     const size_t slotIndex = (size_t)(&slot - slots.data());
@@ -48,18 +46,18 @@ int vv_context::commit(bool score)
     clear_sums(r);
     barrier(vk, r.cb, kTransfer, kCompute | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
     if (pictures)
-        picture_barriers(r.cb, slot, true);
+        pictureImport.barriers(r.cb, slot, true);
     profiler.stamp(r.cb, slotIndex, Profiler::kUpload);
-    if (converting)  // the frame's pictures converted on the GPU, ending with a barrier
-        record_convert(r.cb, slotIndex, score ? 3u : 1u,
-                       [&](int label) { profiler.stamp(r.cb, slotIndex, label); });
+    if (conversion.on)  // the frame's pictures converted on the GPU, ending with a barrier
+        conversion.record(vk, pipelines, r.cb, slotIndex, score ? 3u : 1u,
+                          [&](int label) { profiler.stamp(r.cb, slotIndex, label); });
     const bool moves = !v1 || index >= vmafV1.motion_lag();
     SpeedFeature::SlotPart *speedSlot = speed.on ? &speed.slotParts[slotIndex] : nullptr;
     const std::vector<Pass> *lists[6] = { moves ? &motion[index % 2] : nullptr, score ? &scored : nullptr,
                                           score && cambi.on ? &cambi.slotParts[slotIndex].keepPasses : nullptr,
                                           // (shared and converting: from speedChroma, which the conversion
                                           // writes; without shared, speedPasses read it)
-                                          score && speedSlot ? (speedSlot->chromaFromHost || (shared && converting)
+                                          score && speedSlot ? (speedSlot->chromaFromHost || (shared && conversion.on)
                                                                     ? &speedSlot->speedPassesHost
                                                                     : &speedSlot->speedPasses)
                                                              : nullptr,
@@ -77,7 +75,7 @@ int vv_context::commit(bool score)
     if (v1 && !direct && !(skip & 1))  // read from its slot otherwise (staging()); only motion reads it
         keep_previous_reference(r);
     if (pictures)
-        picture_barriers(r.cb, slot, false);
+        pictureImport.barriers(r.cb, slot, false);
     read_back(r);
     vk.vkEndCommandBuffer(r.cb);
     if (int error = submitter.submit(slots, slotIndex)) {
@@ -96,7 +94,8 @@ void vv_context::record_inputs(const Recording &r)
 {
     const DeviceApi &vk = r.vk;
     Slot &slot = r.slot;
-    if (!direct && !converting && pictures_copied()) {  // (converting: the conversion writes them, after the barrier below)
+    // (converting: the conversion writes them, after the barrier below)
+    if (!direct && !conversion.on && pictures_copied()) {
         VkBufferCopy copy = { 0, 0, planeBytes };
         if (reference_read())
             vk.vkCmdCopyBuffer(r.cb, slot.staging.buffer, picRef.buffer, 1, &copy);
@@ -104,14 +103,16 @@ void vv_context::record_inputs(const Recording &r)
             copy.srcOffset = disOffset;
             vk.vkCmdCopyBuffer(r.cb, dis_buffer(slot).buffer, picDis.buffer, 1, &copy);
         }
-    } else if (shared && converting) {
+    } else if (shared && conversion.on) {
         // The source pictures the decoder wrote into the shared buffers
         // (vv_convert_source), into the slot's part of convertSource.
         for (int side = 0; side < (r.score ? 2 : 1); ++side) {
             const VkBufferCopy copy = { shared_source_offset(side),
-                                        r.slotIndex * convertSourceBytes + convertSides[side].planeOffset[0],
-                                        convert_side_bytes(side) };
-            vk.vkCmdCopyBuffer(r.cb, (side ? dis_buffer(slot) : slot.staging).buffer, convertSource.buffer, 1, &copy);
+                                        r.slotIndex * conversion.convertSourceBytes
+                                            + conversion.convertSides[side].planeOffset[0],
+                                        conversion.convert_side_bytes(side) };
+            vk.vkCmdCopyBuffer(r.cb, (side ? dis_buffer(slot) : slot.staging).buffer, conversion.convertSource.buffer,
+                               1, &copy);
         }
     } else if (shared) {
         // A plane the CPU wrote (vv_shared_host_plane) goes where the decoder
@@ -148,7 +149,7 @@ inline void vv_context::record_pass(const Recording &r, const Pass &pass)
     vk.vkCmdBindPipeline(r.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pass.pipeline);
     const VkDescriptorSet set = pass.slotSets.empty() ? pass.set : pass.slotSets[r.slotIndex];
     if (pass.pictureRole) {  // the frame's pictures (vv_pictures), and their places
-        picture_descriptors(set, pass, r.slot);
+        pictureImport.descriptors(set, pass, r.slot);
         uint32_t pushed[kPushBytes / 4];
         memcpy(pushed, pass.constants, kPushBytes);
         memcpy(pushed + kPushBytes / 4 - 6, r.slot.places, sizeof r.slot.places);

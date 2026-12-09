@@ -5,13 +5,17 @@
 // LICENSE at the root of this repository.
 //
 // The HDR models' picture conversion on the GPU (vv_v1_convert).
-#include "context.h"
+#include "conversion.h"
+
 #include "../../libvmaf/include/libvmaf/picture_gpu_plan.h"
+
+namespace vv {
+namespace {
 
 // Every plan buffer of `kind` this engine lays out: a source plane (Y, U or
 // V of the 4:2:0 source), a target plane (this context's size: the features'
 // luma, SpEED's chroma) or scratch.
-static bool plan_buffer_fits(uint32_t kind, uint32_t plane, uint64_t elements, const uint32_t sourceW[3],
+bool plan_buffer_fits(uint32_t kind, uint32_t plane, uint64_t elements, const uint32_t sourceW[3],
                              const uint32_t sourceH[3], int w, int h)
 {
     if (kind == VMAF_GPU_PLAN_SCRATCH)
@@ -27,7 +31,9 @@ static bool plan_buffer_fits(uint32_t kind, uint32_t plane, uint64_t elements, c
 // A side's plan checked, step by step, so that the shaders read and write
 // only inside their buffers whatever the words (a read past a buffer's end
 // can reset the GPU), and kept.
-int vv_context::load_convert_plan(int side, const uint32_t *plan, size_t words)
+} // namespace
+
+int Conversion::load_plan(int side, const uint32_t *plan, size_t words, int w, int h)
 {
     if (!plan || words < VMAF_GPU_PLAN_HEADER_WORDS || words > (1u << 26)
         || plan[VMAF_GPU_PLAN_H_MAGIC] != VMAF_GPU_PLAN_MAGIC || plan[VMAF_GPU_PLAN_H_VERSION] != VMAF_GPU_PLAN_VERSION
@@ -106,14 +112,17 @@ int vv_context::load_convert_plan(int side, const uint32_t *plan, size_t words)
     return 0;
 }
 
-// The chroma target's row and plane bytes: SpEED's chroma upload buffer's,
-// or convertChroma's in the same layout.
-static uint32_t chroma_stride_bytes(int w) { return ((uint32_t)(w / 2) * 2 + 3) & ~3u; }
-
 // A side's places (convert.slang: where each plan buffer is, for each slot),
 // its plan and places on the GPU, its scratch, and a pass per step.
-int vv_context::add_convert_side(int side)
+int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
 {
+    // What the passes are built from, by the names it had as the context's.
+    VulkanDevice &gpu = env.gpu;
+    PassBuilder &builder = env.builder;
+    std::vector<Slot> &slots = env.slots;
+    const int w = env.w, h = env.h;
+    const uint32_t strideBytes = env.strideBytes;
+    Buffer &picRef = env.picRef, &picDis = env.picDis;
     ConvertSide &c = convertSides[side];
     const uint32_t buffers = c.words[VMAF_GPU_PLAN_H_BUFFER_COUNT];
     const uint32_t chromaStride = chroma_stride_bytes(w), chromaPlane = chromaStride * (uint32_t)(h / 2);
@@ -152,7 +161,7 @@ int vv_context::add_convert_side(int side)
     const uint32_t placesAt = c.placesAt;
     if (int error = gpu.create_buffer(c.tables, c.words.size() * 4, Memory::device))
         return error;
-    if (int error = upload(c.tables, c.words.data(), c.words.size() * 4))
+    if (int error = env.upload(c.tables, c.words.data(), c.words.size() * 4))
         return error;
     if (int error = gpu.create_buffer(c.scratch, std::max<uint64_t>(scratchWords, 1) * 4, Memory::device))
         return error;
@@ -192,18 +201,14 @@ int vv_context::add_convert_side(int side)
     return 0;
 }
 
-// The HDR models' picture conversion on the GPU (vv_v1_convert).
-int vv_context::enable_convert(const uint32_t *const plans[2], const size_t words[2])
+int Conversion::enable(const BuildEnv &env, const uint32_t *const plans[2], const size_t words[2],
+                       SpeedFeature &speed)
 {
-    if (!v1 || pictures || direct || bpc != 16)
-        return fail(-3, "the conversion runs in a VMAF v1 context of 16 bits whose frames come through vv_submit_v1 "
-                        "or, made with flag bit 1, a decoder's copies into its shared buffers");
-    if (frames || converting)
-        return fail(-3, "the conversion is set once, before the first frame");
-    if (ciede.on)  // whose pass reads the slots' planes, which the conversion leaves unused
-        return fail(-3, "the conversion is set before CIEDE2000 (which then runs on the CPU)");
+    VulkanDevice &gpu = env.gpu;
+    std::vector<Slot> &slots = env.slots;
+    const int w = env.w, h = env.h;
     for (int side = 0; side < 2; ++side) {
-        if (int error = load_convert_plan(side, plans[side], words[side]))
+        if (int error = load_plan(side, plans[side], words[side], w, h))
             return error;
     }
     // Both sides' source planes in each slot's part of convertSource, rows
@@ -215,14 +220,14 @@ int vv_context::enable_convert(const uint32_t *const plans[2], const size_t word
             convertSourceBytes += (c.planeW[p] * c.planeH[p] * 2 + 3) & ~3u;
         }
     }
-    if (shared) {
+    if (env.shared) {
         // A decoder writes the source planes into the slots' shared buffers
         // (vv_convert_source), which it imported when the context was made:
         // they must hold them, and stay as they are. commit copies them into
         // convertSource on the GPU (4K, both sides: 37 MB, tens of
         // microseconds), which stays in the GPU's memory.
         for (int side = 0; side < 2; ++side) {
-            if (shared_source_offset(side) + convert_side_bytes(side) > slots[0].staging.size)
+            if (shared_source_offset(side, env.split) + convert_side_bytes(side) > slots[0].staging.size)
                 return fail(-3, "the conversion's source pictures do not fit the shared buffers");
         }
         if (int error = gpu.create_buffer(convertSource, (VkDeviceSize)slots.size() * convertSourceBytes, Memory::device))
@@ -244,51 +249,17 @@ int vv_context::enable_convert(const uint32_t *const plans[2], const size_t word
             return error;
     }
     for (int side = 0; side < 2; ++side) {
-        if (int error = add_convert_side(side))
+        if (int error = add_side(env, side, speed))
             return error;
     }
-    if (int error = compile_pipelines())
+    if (int error = env.compile())
         return error;
-    converting = true;
+    on = true;
     return 0;
 }
 
-void vv_context::record_convert(VkCommandBuffer cb, size_t slotIndex, unsigned sides,
-                                const std::function<void(int)> &stamp)
-{
-    const DeviceApi &vk = gpu.vk;
-    size_t steps = 0;
-    for (int side = 0; side < 2; ++side)
-        if ((sides >> side) & 1)
-            steps = std::max(steps, convertSides[side].passes.size());
-    for (size_t i = 0; i < steps; ++i) {
-        int shader = -1;
-        for (int side = 0; side < 2; ++side) {
-            const std::vector<Pass> &passes = convertSides[side].passes;
-            if (!((sides >> side) & 1) || i >= passes.size())
-                continue;
-            const Pass &pass = passes[i];
-            const VkPipelineLayout layout = pipelines[pass.shader].layout;
-            const VkDescriptorSet set = pass.slotSets.empty() ? pass.set : pass.slotSets[slotIndex];
-            uint32_t constants[4];
-            memcpy(constants, pass.constants, sizeof constants);
-            constants[1] += (uint32_t)slotIndex * convertSides[side].placesWords;  // the slot's places
-            vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pass.pipeline);
-            vk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
-            vk.vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof constants, constants);
-            vk.vkCmdDispatch(cb, pass.groups[0], pass.groups[1], 1);
-            shader = pass.shader;
-        }
-        barrier(vk, cb, kCompute, kCompute);
-        if (stamp)
-            stamp(shader);
-    }
-}
-
-// A side's source picture into a slot's part of convertSource (or memory laid
-// out as one) at `base`, rows packed.
-void vv_context::write_convert_source(uint8_t *base, int side, const uint16_t *const planes[3],
-                                      const ptrdiff_t strides[3])
+void Conversion::write_source(uint8_t *base, int side, const uint16_t *const planes[3],
+                              const ptrdiff_t strides[3]) const
 {
     const ConvertSide &c = convertSides[side];
     for (int p = 0; p < 3; ++p) {
@@ -298,63 +269,4 @@ void vv_context::write_convert_source(uint8_t *base, int side, const uint16_t *c
     }
 }
 
-// One picture through a side's conversion, read back (vv_test_convert).
-int vv_context::test_convert(int side, const uint16_t *const planes[3], const ptrdiff_t strides[3],
-                             uint16_t *const out[3], const ptrdiff_t outStrides[3])
-{
-    const DeviceApi &vk = gpu.vk;
-    if (!converting || side < 0 || side > 1)
-        return fail(-3, "no conversion on this side (vv_v1_convert)");
-    if (pending)
-        return fail(-3, "a frame was started and not committed");
-    for (Slot &slot : slots) {  // the frames in flight read picRef and picDis, which the conversion writes
-        if (int error = collect(slot))
-            return error;
-    }
-    // In a shared context convertSource is the GPU's own: the picture goes
-    // through host memory of its own, copied into slot 0's part.
-    ScopedBuffer upload(gpu);
-    if (!convertSource.mapped) {
-        if (int error = upload.create(convertSourceBytes, Memory::upload))
-            return error;
-    }
-    write_convert_source(upload.buffer.mapped ? (uint8_t *)upload.buffer.mapped : (uint8_t *)convertSource.mapped,
-                         side, planes, strides);
-    const uint32_t chromaStride = chroma_stride_bytes(w), chromaPlane = chromaStride * (uint32_t)(h / 2);
-    ScopedBuffer back(gpu);
-    if (int error = back.create((VkDeviceSize)planeBytes + 2ull * chromaPlane, Memory::readback))
-        return error;
-    VkCommandBuffer cb = slots[0].commands;
-    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk.vkBeginCommandBuffer(cb, &begin);
-    if (upload.buffer.mapped) {
-        const VkBufferCopy whole = { 0, 0, convertSourceBytes };
-        vk.vkCmdCopyBuffer(cb, upload.buffer.buffer, convertSource.buffer, 1, &whole);
-        barrier(vk, cb, kTransfer, kCompute);
-    }
-    record_convert(cb, 0, 1u << side, nullptr);
-    barrier(vk, cb, kCompute, kTransfer);
-    const VkBufferCopy luma = { 0, 0, planeBytes };
-    vk.vkCmdCopyBuffer(cb, (side ? picDis : picRef).buffer, back.buffer.buffer, 1, &luma);
-    const VkBufferCopy chroma = { (VkDeviceSize)side * 2 * chromaPlane, planeBytes, 2ull * chromaPlane };
-    const Buffer &chromaTarget = speed.on ? speed.slotParts[0].speedChroma : convertChroma;
-    vk.vkCmdCopyBuffer(cb, chromaTarget.buffer, back.buffer.buffer, 1, &chroma);
-    VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vk.vkCmdPipelineBarrier(cb, kTransfer, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
-    vk.vkEndCommandBuffer(cb);
-    const VkResult result = gpu.run_now(cb);
-    if (result == VK_SUCCESS) {
-        const uint8_t *from = (const uint8_t *)back.buffer.mapped;
-        for (int p = 0; p < 3; ++p) {
-            const uint32_t rowBytes = (p ? (uint32_t)w / 2 : (uint32_t)w) * 2, rows = p ? (uint32_t)h / 2 : (uint32_t)h;
-            const uint8_t *plane = p ? from + planeBytes + (size_t)(p - 1) * chromaPlane : from;
-            const uint32_t stride = p ? chromaStride : strideBytes;
-            for (uint32_t y = 0; y < rows; ++y)
-                memcpy((uint8_t *)out[p] + y * outStrides[p], plane + (size_t)y * stride, rowBytes);
-        }
-    }
-    return result == VK_SUCCESS ? 0 : fail(-5, "the conversion on the GPU failed (" + std::to_string(result) + ")");
-}
+} // namespace vv

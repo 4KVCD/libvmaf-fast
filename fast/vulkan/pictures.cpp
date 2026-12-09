@@ -5,12 +5,25 @@
 // LICENSE at the root of this repository.
 //
 // VMAF v1 from a decoder's textures (vv_pictures).
-#include "context.h"
+#include "pictures.h"
+
+namespace vv {
+
+PictureImport::~PictureImport()
+{
+    const DeviceApi &vk = gpu.vk;
+    for (Picture &picture : pictureCache) {
+        for (VkImageView view : picture.views)
+            if (view) vk.vkDestroyImageView(gpu.device, view, nullptr);
+        if (picture.image) vk.vkDestroyImage(gpu.device, picture.image, nullptr);
+        if (picture.memory) vk.vkFreeMemory(gpu.device, picture.memory, nullptr);
+    }
+}
 
 // A decoder's texture (its KMT handle, `width` x `height`, NV12 or P010 as
 // the context's bit depth says), imported the first time it comes: its index
 // in pictureCache, or a negative error.
-int vv_context::import_picture(HANDLE handle, uint32_t width, uint32_t height)
+int PictureImport::import_picture(HANDLE handle, uint32_t width, uint32_t height, int bpc)
 {
     const DeviceApi &vk = gpu.vk;
     for (size_t i = 0; i < pictureCache.size(); ++i)
@@ -84,29 +97,24 @@ int vv_context::import_picture(HANDLE handle, uint32_t width, uint32_t height)
     return (int)pictureCache.size() - 1;
 }
 
-// The frame begun's pictures (vv_pictures).
-int vv_context::set_pictures(HANDLE reference, uint32_t referenceW, uint32_t referenceH, int referenceX, int referenceY,
-                             HANDLE distorted, uint32_t distortedW, uint32_t distortedH, int distortedX, int distortedY)
+int PictureImport::set(Slot &slot, int w, int h, int bpc, HANDLE reference, uint32_t referenceW, uint32_t referenceH,
+                       int referenceX, int referenceY, HANDLE distorted, uint32_t distortedW, uint32_t distortedH,
+                       int distortedX, int distortedY)
 {
-    if (!pictures)
-        return fail(-3, "this context does not take a decoder's textures");
-    if (!pending)
-        return fail(-3, "no frame was started");
     auto inside = [&](uint32_t textureW, uint32_t textureH, int x, int y) {
         return x >= 0 && y >= 0 && (uint64_t)x + w <= textureW && (uint64_t)y + h <= textureH;
     };
     if (!inside(referenceW, referenceH, referenceX, referenceY) || !inside(distortedW, distortedH, distortedX, distortedY))
         return fail(-3, "vv_pictures: a picture is not inside its texture");
-    const int ref = import_picture(reference, referenceW, referenceH);
+    const int ref = import_picture(reference, referenceW, referenceH, bpc);
     if (ref < 0)
         return ref;
-    const int dis = import_picture(distorted, distortedW, distortedH);
+    const int dis = import_picture(distorted, distortedW, distortedH, bpc);
     if (dis < 0)
         return dis;
     // The previous picture is the last committed frame's reference (commit
     // records it): given twice for one frame, or for a frame never
     // committed, this leaves the motion's previous as it was.
-    Slot &slot = *pending;
     slot.pictureRef = ref;
     slot.pictureDis = dis;
     slot.picturePrev = lastPicture >= 0 ? lastPicture : ref;  // (the first frame's motion is not run)
@@ -117,9 +125,7 @@ int vv_context::set_pictures(HANDLE reference, uint32_t referenceW, uint32_t ref
     return 0;
 }
 
-// A pass's pictures bound in `set` (its slot's, not in use: the slot's frame
-// before is done).
-void vv_context::picture_descriptors(VkDescriptorSet set, const Pass &pass, const Slot &slot)
+void PictureImport::descriptors(VkDescriptorSet set, const Pass &pass, const Slot &slot) const
 {
     const DeviceApi &vk = gpu.vk;
     VkDescriptorImageInfo infos[2];
@@ -145,9 +151,7 @@ void vv_context::picture_descriptors(VkDescriptorSet set, const Pass &pass, cons
     vk.vkUpdateDescriptorSets(gpu.device, count, writes, 0, nullptr);
 }
 
-// The frame's pictures taken from Direct3D 11 (the external queue family)
-// before its passes, or given back after them.
-void vv_context::picture_barriers(VkCommandBuffer cb, const Slot &slot, bool acquire)
+void PictureImport::barriers(VkCommandBuffer cb, const Slot &slot, bool acquire) const
 {
     const DeviceApi &vk = gpu.vk;
     VkImageMemoryBarrier barriers[3];
@@ -174,3 +178,5 @@ void vv_context::picture_barriers(VkCommandBuffer cb, const Slot &slot, bool acq
                                 acquire ? kCompute : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr,
                                 count, barriers);
 }
+
+} // namespace vv

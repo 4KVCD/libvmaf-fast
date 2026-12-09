@@ -208,7 +208,7 @@ int vv_context::submit(const uint8_t *ref, ptrdiff_t refStride, const uint8_t *d
     uint8_t *targets[2];
     if (shared)
         return fail(-3, "this context takes its frames from GPU memory");
-    if (converting)
+    if (conversion.on)
         return fail(-3, "this context converts its pictures: they go in with vv_submit_v1");
     if (int error = staging(&targets[0], &targets[1]))
         return error;
@@ -241,7 +241,7 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
                                            : "MS-SSIM YUV needs the chroma planes");
         }
     }
-    if (converting) {
+    if (conversion.on) {
         for (int plane : { 1, 2, 4, 5 }) {
             if (!planes[plane] && (plane < 3 || score))
                 return fail(-3, "the conversion needs the chroma planes");
@@ -258,12 +258,12 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
     const size_t sampleBytes = bpc > 8 ? 2 : 1;
     PlaneCopier::Job &job = copier.job;
     job.count = 0;
-    if (converting) {
+    if (conversion.on) {
         // The source pictures into the slot's part of convertSource, rows
         // packed: commit converts them into picRef, picDis and the chroma.
-        uint8_t *base = (uint8_t *)convertSource.mapped + pendingIndex * convertSourceBytes;
+        uint8_t *base = (uint8_t *)conversion.convertSource.mapped + pendingIndex * conversion.convertSourceBytes;
         for (int side = 0; side < (score ? 2 : 1); ++side) {
-            const ConvertSide &c = convertSides[side];
+            const Conversion::ConvertSide &c = conversion.convertSides[side];
             for (int p = 0; p < 3; ++p)
                 job.planes[job.count++] = { base + c.planeOffset[p], (uint32_t)c.planeW[p] * 2,
                                             planes[3 * side + p], strides[3 * side + p], (size_t)c.planeW[p] * 2,
@@ -276,7 +276,7 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
             job.planes[job.count++] = { targets[1], strideBytes, planes[3], strides[3], (size_t)w * sampleBytes,
                                         (uint32_t)h };
     }
-    if (speed.on && score && !converting) {
+    if (speed.on && score && !conversion.on) {
         const SpeedFeature &s = speed;
         uint8_t *chroma = (uint8_t *)s.slotParts[pendingIndex].speedChroma.mapped;
         const int order[4] = { 1, 2, 4, 5 };  // ref U, ref V, dis U, dis V
