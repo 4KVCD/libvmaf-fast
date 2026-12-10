@@ -344,18 +344,18 @@ static char *test_decouple_s123_matches_c()
             const int start = (run + 5 * w) % (MARGIN + 1);
             AdmBuffer part[2] = { from_column(&buf[0], start), from_column(&buf[1], start) };
             const int pitch = (int) (buf[0].ind_size_x >> 2);
-            // Distorted as the reference times one factor, near which the angle
-            // is small, and a little noise.
-            for (int k = 0; k < 2; ++k) {
-                int16_t *bands[SHORT_BANDS];
-                int32_t *i4_bands[INT_BANDS];
-                all_bands(&buf[k], bands, i4_bands);
-                for (int band = 0; band < 3; ++band)
-                    for (int j = 0; j < pitch * ((h + 1) / 2); ++j) {
-                        const int32_t ref = i4_bands[band][j] >> (j % 8);
-                        i4_bands[band][j] = ref;
-                        i4_bands[3 + band][j] = ref / 4 * (j / 4 % 5) + i4_bands[3 + band][j] / 128;
-                    }
+            int16_t *bands[SHORT_BANDS];
+            int32_t *i4_bands[2][INT_BANDS];
+            all_bands(&buf[0], bands, i4_bands[0]);
+            all_bands(&buf[1], bands, i4_bands[1]);
+            for (int j = 0; j < pitch * ((h + 1) / 2); ++j) {
+                int32_t pair[6];
+                for (int band = 0; band < 6; ++band)
+                    pair[band] = i4_bands[0][band][j];
+                // (The C code takes abs() of a coefficient: undefined for INT32_MIN.)
+                relate(pair, pair + 3, j, -INT32_MAX, INT32_MAX);
+                for (int band = 0; band < 6; ++band)
+                    i4_bands[0][band][j] = i4_bands[1][band][j] = pair[band];
             }
             adm_decouple_s123(&part[0], w, (h + 1) / 2, pitch, gains[run % 5], div_lookup);
             adm_decouple_s123_neon(&part[1], w, (h + 1) / 2, pitch, gains[run % 5], div_lookup);
