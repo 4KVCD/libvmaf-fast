@@ -156,15 +156,6 @@ static void matrix_transpose(Matrix *m)
     }
 }
 
-static void matrix_zero(Matrix *m)
-{
-    for (int i = 0; i < m->rows; i++) {
-        for (int j = 0; j < m->cols; j++) {
-            m->data[i * m->cols + j] = 0;
-        }
-    }
-}
-
 static void matrix_identity(Matrix *m)
 {
     for (int i = 0; i < m->rows; i++) {
@@ -185,18 +176,42 @@ static void matrix_copy(Matrix *dst, const Matrix *src)
     }
 }
 
-static void matrix_mul(Matrix *dst, const Matrix *x, const Matrix *y)
+// How many columns a product or the solver takes at once. Their sums then stay
+// in registers instead of going through memory at every step.
+enum { COLUMNS_AT_ONCE = 8 };
+
+// dst = x * y, or of it only the rows from row and the columns from col, each
+// sum without its terms before first. dst must not overlap x or y.
+static void matrix_mul_from(Matrix *dst, const Matrix *x, const Matrix *y,
+                            int row, int col, int first)
 {
     assert(x->cols == y->rows);
-    matrix_zero(dst);
-    for (int i = 0; i < x->rows; i++) {
-        for (int k = 0; k < x->cols; k++) {
-            for (int j = 0; j < y->cols; j++) {
-                ADD_MUL(dst->data[i * dst->cols + j],
-                        x->data[i * x->cols + k], y->data[k * y->cols + j]);
+    const int cols = y->cols;
+    for (int i = row; i < x->rows; i++) {
+        const float *x_row = x->data + i * x->cols;
+        float *dst_row = dst->data + i * dst->cols;
+        int j = col;
+        for (; j + COLUMNS_AT_ONCE <= cols; j += COLUMNS_AT_ONCE) {
+            float sum[COLUMNS_AT_ONCE] = { 0 };
+            for (int k = first; k < x->cols; k++) {
+                const float *y_row = y->data + k * cols + j;
+                for (int n = 0; n < COLUMNS_AT_ONCE; n++)
+                    ADD_MUL(sum[n], x_row[k], y_row[n]);
             }
+            memcpy(dst_row + j, sum, sizeof(sum));
+        }
+        for (; j < cols; j++) {
+            float sum = 0;
+            for (int k = first; k < x->cols; k++)
+                ADD_MUL(sum, x_row[k], y->data[k * cols + j]);
+            dst_row[j] = sum;
         }
     }
+}
+
+static void matrix_mul(Matrix *dst, const Matrix *x, const Matrix *y)
+{
+    matrix_mul_from(dst, x, y, 0, 0, 0);
 }
 
 static void matrix_minor(Matrix *mat, int d)
@@ -238,6 +253,14 @@ static float vector_norm(const float *x, int n)
     for (int i = 0; i < n; i++)
         SUM_MUL(sum, x[i], x[i], i, n);
     return sqrt(sum);
+}
+
+static bool all_finite(const float *x, int n)
+{
+    bool finite = true;
+    for (int i = 0; i < n; i++)
+        finite &= isfinite(x[i]) != 0;
+    return finite;
 }
 
 static void vector_div(const float *x, float d, float *y, int n)
@@ -607,12 +630,27 @@ static void matrix_qr_decomposition(Matrix *A, Matrix *Q, Matrix *R,
         vec[k] += sign * norm;
 
         vector_div(vec, vector_norm(vec, size), vec, size);
+
+        // vec is 0 before element k, so tmp_q is the identity outside its block
+        // from (k, k): the sums can start at term k, and Q's rows before k stay
+        // as they are. Of tmp_z the next step reads only the block from
+        // (k + 1, k + 1). An infinity or a NaN times 0 is not 0: then the whole
+        // products are computed.
+        const bool finite = all_finite(vec, size) &&
+                            all_finite(tmp_z->data, size * size);
+        const int from = finite ? k : 0;
+        const int next = finite ? k + 1 : 0;
         matrix_identity_minus_v_vt(tmp_q, vec);
 
-        matrix_mul(tmp_mul, tmp_q, tmp_z);
-        matrix_copy(tmp_z, tmp_mul);
-        matrix_mul(tmp_mul, tmp_q, Q);
-        matrix_copy(Q, tmp_mul);
+        matrix_mul_from(tmp_mul, tmp_q, tmp_z, next, next, from);
+        for (int i = next; i < size; i++) {
+            memcpy(tmp_z->data + i * size + next,
+                   tmp_mul->data + i * size + next,
+                   (size - next) * sizeof(float));
+        }
+        matrix_mul_from(tmp_mul, tmp_q, Q, from, 0, from);
+        memcpy(Q->data + from * size, tmp_mul->data + from * size,
+               (size - from) * size * sizeof(float));
     }
 
     matrix_mul(R, Q, A);
@@ -633,13 +671,26 @@ static int solve_triangular_system(const Matrix *R, Matrix *X, const Matrix *B)
         if (fabsf(denominator) < EIGENVALUE_EPS) {
             return -EINVAL;
         }
-        for (int j = 0; j < X->cols; j++) {
-            float independent_term = B->data[i * B->cols + j];
+        const int cols = X->cols;
+        int j = 0;
+        for (; j + COLUMNS_AT_ONCE <= cols; j += COLUMNS_AT_ONCE) {
+            float term[COLUMNS_AT_ONCE];
+            memcpy(term, B->data + i * cols + j, sizeof(term));
             for (int k = i + 1; k < R->rows; k++) {
-                SUB_MUL(independent_term, X->data[k * X->cols + j],
+                const float *solved = X->data + k * cols + j;
+                for (int n = 0; n < COLUMNS_AT_ONCE; n++)
+                    SUB_MUL(term[n], solved[n], R->data[i * R->cols + k]);
+            }
+            for (int n = 0; n < COLUMNS_AT_ONCE; n++)
+                X->data[i * cols + j + n] = term[n] / denominator;
+        }
+        for (; j < cols; j++) {
+            float term = B->data[i * cols + j];
+            for (int k = i + 1; k < R->rows; k++) {
+                SUB_MUL(term, X->data[k * cols + j],
                         R->data[i * R->cols + k]);
             }
-            X->data[i * X->cols + j] = independent_term / denominator;
+            X->data[i * cols + j] = term / denominator;
         }
     }
     return 0;
@@ -846,6 +897,7 @@ static int est_params(SpeedState *s, const float *data, float sigma_nn,
 
     // Step 4: Solve the linear equation KX = Y, where K is the covariance
     // matrix and Y is the independent term matrix above
+    // (never for a picture of a single block: its covariances are all 0)
     int err = 0;
     bool regular = is_matrix_regular(dim, s->buffers.eigenvalues);
     if (regular) {
