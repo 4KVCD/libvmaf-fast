@@ -399,18 +399,24 @@ void count_pixel(int compact, uint lc, int first, bool remove)
 
 // The pixels of value first + local in the window of the tile's column t: a
 // fixed number of words read (those past the window's last, inside gCounts,
-// left out), so that their reads are made together.
+// left out), so that their reads are made together. A byte is at most 65
+// (2 * pad + 1 rows), so three words add up bytewise without a carry (at
+// most 195) before they are split into 16-bit halves.
 uint window_count(int local, uint t, int pad)
 {
     const uint base = (uint(local) & 63u) * WORDS + (t >> 2), last = t + uint(2 * pad);  // (local 0 .. 63: in 24 bits)
     const uint words = (last >> 2) - (t >> 2);  // the last's, from the first
-    uint sum = 0;
+    uint sum = 0, bytewise = 0;
     [unroll] for (uint k = 0; k < MAX_WORDS; ++k) {
         uint bytes = gCounts[base + k];  // (inside gCounts also past the window: no branch)
         if (k > words) bytes = 0;
         if (k == 0) bytes &= 0xFFFFFFFFu << ((t & 3u) * 8u);
         if (k == words) bytes &= 0xFFFFFFFFu >> ((3u - (last & 3u)) * 8u);
-        sum += (bytes & 0x00FF00FFu) + ((bytes >> 8) & 0x00FF00FFu);
+        bytewise += bytes;
+        if (k % 3u == 2u || k == MAX_WORDS - 1) {
+            sum += (bytewise & 0x00FF00FFu) + ((bytewise >> 8) & 0x00FF00FFu);
+            bytewise = 0;
+        }
     }
     return (sum & 0xFFFFu) + (sum >> 16);
 }
