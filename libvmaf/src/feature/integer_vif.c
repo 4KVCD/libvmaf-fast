@@ -36,6 +36,9 @@
 
 #if ARCH_X86
 #include "x86/vif_avx2.h"
+#if HAVE_AVX512
+#include "x86/vif_avx512icl.h"
+#endif
 #elif ARCH_AARCH64
 #include "arm64/vif_neon.h"
 #endif
@@ -566,6 +569,16 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         s->vif_statistic_8_two_limits = vif_statistic_8_two_limits_avx2;
         s->vif_statistic_16_two_limits = vif_statistic_16_two_limits_avx2;
     }
+#if HAVE_AVX512
+    if (flags & VMAF_X86_CPU_FLAG_AVX512ICL) {
+        s->subsample_rd_8 = vif_subsample_rd_8_avx512icl;
+        s->subsample_rd_16 = vif_subsample_rd_16_avx512icl;
+        s->vif_statistic_8 = vif_statistic_8_avx512icl;
+        s->vif_statistic_16 = vif_statistic_16_avx512icl;
+        s->vif_statistic_8_two_limits = vif_statistic_8_two_limits_avx512icl;
+        s->vif_statistic_16_two_limits = vif_statistic_16_two_limits_avx512icl;
+    }
+#endif
 #elif ARCH_AARCH64
     if (flags & VMAF_ARM_CPU_FLAG_NEON) {
         s->subsample_rd_8 = vif_subsample_rd_8_neon;

@@ -42,6 +42,7 @@ static const CheckasmCpuInfo cpu_flags[] = {
     { "AVX2",   "avx2",   VMAF_X86_CPU_FLAG_AVX2,   0 },
 #if HAVE_AVX512
     { "AVX512", "avx512", VMAF_X86_CPU_FLAG_AVX512, 0 },
+    { "AVX512ICL", "avx512icl", VMAF_X86_CPU_FLAG_AVX512ICL, 0 },
 #endif
 #elif ARCH_AARCH64
     { "NEON",   "neon",   VMAF_ARM_CPU_FLAG_NEON,   0 },

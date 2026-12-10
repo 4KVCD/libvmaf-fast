@@ -32,6 +32,9 @@
 
 #if ARCH_X86
 #include "feature/x86/vif_avx2.h"
+#if HAVE_AVX512
+#include "feature/x86/vif_avx512icl.h"
+#endif
 #elif ARCH_AARCH64
 #include "feature/arm64/vif_neon.h"
 #endif
@@ -53,6 +56,10 @@ static vif_statistic_8_fn get_vif_statistic_8(unsigned cpu_flags)
 #if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
         fn = vif_statistic_8_avx2;
+#if HAVE_AVX512
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512ICL)
+        fn = vif_statistic_8_avx512icl;
+#endif
 #elif ARCH_AARCH64
     if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
         fn = vif_statistic_8_neon;
@@ -66,6 +73,10 @@ static vif_statistic_16_fn get_vif_statistic_16(unsigned cpu_flags)
 #if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
         fn = vif_statistic_16_avx2;
+#if HAVE_AVX512
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512ICL)
+        fn = vif_statistic_16_avx512icl;
+#endif
 #elif ARCH_AARCH64
     if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
         fn = vif_statistic_16_neon;
@@ -105,6 +116,20 @@ static void vif_two_limits_avx2(struct VifPublicState *s,
         vif_statistic_16_two_limits_avx2(s, gain_limits, num, den, w, h, bpc,
                                          scale);
 }
+
+#if HAVE_AVX512
+static void vif_two_limits_avx512icl(struct VifPublicState *s,
+                                     const double gain_limits[2], float num[2],
+                                     float *den, unsigned w, unsigned h, int bpc,
+                                     int scale)
+{
+    if (bpc == 8 && !scale)
+        vif_statistic_8_two_limits_avx512icl(s, gain_limits, num, den, w, h);
+    else
+        vif_statistic_16_two_limits_avx512icl(s, gain_limits, num, den, w, h,
+                                              bpc, scale);
+}
+#endif
 #elif ARCH_AARCH64
 static void vif_two_limits_neon(struct VifPublicState *s,
                                 const double gain_limits[2], float num[2],
@@ -123,6 +148,10 @@ static vif_two_limits_fn get_vif_two_limits(unsigned cpu_flags)
 {
     (void) cpu_flags;
 #if ARCH_X86
+#if HAVE_AVX512
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512ICL)
+        return vif_two_limits_avx512icl;
+#endif
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2) return vif_two_limits_avx2;
 #elif ARCH_AARCH64
     if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) return vif_two_limits_neon;
@@ -136,6 +165,10 @@ static subsample_rd_8_fn get_subsample_rd_8(unsigned cpu_flags)
 #if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
         fn = vif_subsample_rd_8_avx2;
+#if HAVE_AVX512
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512ICL)
+        fn = vif_subsample_rd_8_avx512icl;
+#endif
 #elif ARCH_AARCH64
     if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
         fn = vif_subsample_rd_8_neon;
@@ -149,6 +182,10 @@ static subsample_rd_16_fn get_subsample_rd_16(unsigned cpu_flags)
 #if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
         fn = vif_subsample_rd_16_avx2;
+#if HAVE_AVX512
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512ICL)
+        fn = vif_subsample_rd_16_avx512icl;
+#endif
 #elif ARCH_AARCH64
     if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
         fn = vif_subsample_rd_16_neon;
@@ -455,6 +492,9 @@ static vif_log2_fn get_vif_log2(unsigned cpu_flags)
     (void) cpu_flags;
 #if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2) fn = vif_log2_avx2;
+#if HAVE_AVX512
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512ICL) fn = vif_log2_avx512icl;
+#endif
 #endif
     return fn;
 }

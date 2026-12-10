@@ -419,6 +419,28 @@ if is_asm_enabled
         )
 
         platform_specific_cpu_objects += x86_avx512_static_lib.extract_all_objects(recursive: true)
+
+        # The instructions of VMAF_X86_CPU_FLAG_AVX512ICL: Ice Lake's
+        x86_avx512icl_sources = [
+            feature_src_dir + 'x86/vif_avx512icl.c',
+            feature_src_dir + 'x86/vif_statistic_avx512icl.c',
+        ]
+
+        if cc.get_id() == 'msvc'
+            avx512icl_cflags = avx512_cflags
+        else
+            # -ffp-contract=off: as for AVX2 above
+            avx512icl_cflags = avx512_cflags + ['-mavx512vnni', '-ffp-contract=off']
+        endif
+        x86_avx512icl_static_lib = static_library(
+            'x86_avx512icl',
+            x86_avx512icl_sources,
+            include_directories : vmaf_base_include,
+            c_args : avx512icl_cflags + vmaf_cflags_common,
+            dependencies: [builtin_clz_dependency],
+        )
+
+        platform_specific_cpu_objects += x86_avx512icl_static_lib.extract_all_objects(recursive: true)
       endif
 
     endif
