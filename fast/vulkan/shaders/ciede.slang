@@ -310,7 +310,7 @@ void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
             }
         }
     }
-    const uint64_t total = WaveActiveSum(sum);
+    const uint64_t total = wave_sum_u64(sum);  // (Metal has no 64-bit subgroup sums)
     if (WaveIsFirstLane()) {
         uint place;
         InterlockedAdd(gSubgroups, 1u, place);
