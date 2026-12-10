@@ -39,6 +39,14 @@
 #define MAX(x, y) (((x) > (y)) ? (x) : (y))
 
 /*
+ * libvmaf-fast: the smallest width and height. The contrast masking takes a coefficient's
+ * neighbours, mirrored at the first one, and adds up the first and the last row
+ * and column apart: a band with less than 2 of them has no score. The last
+ * scale's band has a sixteenth of the picture's, rounded up.
+ */
+#define ADM_MIN_SIZE 17
+
+/*
  * libvmaf-fast: the part of a scale's input that is transformed. The scores are made of the
  * middle of the bands: at each side, ADM_BORDER_FACTOR of them is left out.
  */
@@ -730,12 +738,13 @@ dwt_quant_step(const struct dwt_model_params *params, int lambda, int theta,
     accum_inner += val; \
 }
 
+/* For 3 samples at least, what ADM_MIN_SIZE leaves for the last scale */
 void dwt2_src_indices_filt(int **src_ind_y, int **src_ind_x, int w, int h)
 {
     int ind0, ind1, ind2, ind3;
-    const unsigned h_half = (h + 1) / 2;
-    const unsigned w_half = (w + 1) / 2;
-    unsigned i, j;
+    const int h_half = (h + 1) / 2;
+    const int w_half = (w + 1) / 2;
+    int i, j;
     /* Vertical pass */
     {   /* i : 0 */
         src_ind_y[0][0] = 1;
@@ -753,7 +762,7 @@ void dwt2_src_indices_filt(int **src_ind_y, int **src_ind_x, int w, int h)
         src_ind_y[2][i] = ind2;
         src_ind_y[3][i] = ind3;
     }
-    for (i = h_half - 2; i < h_half; ++i) { /* i : h_half - 3 to  h_half */
+    for (i = MAX(h_half - 2, 1); i < h_half; ++i) { /* i : h_half - 3 to  h_half */
         ind1 = 2 * i;
         ind0 = ind1 - 1;
         ind2 = ind1 + 1;
@@ -793,7 +802,7 @@ void dwt2_src_indices_filt(int **src_ind_y, int **src_ind_x, int w, int h)
         src_ind_x[2][j] = ind2;
         src_ind_x[3][j] = ind3;
     }
-    for (j = w_half - 2; j < w_half; ++j) { /* j : w_half - 3 to  w_half */
+    for (j = MAX(w_half - 2, 1); j < w_half; ++j) { /* j : w_half - 3 to  w_half */
         ind1 = 2 * j;
         ind0 = ind1 - 1;
         ind2 = ind1 + 1;
@@ -3294,6 +3303,13 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     AdmState *s = fex->priv;
     (void) pix_fmt;
     (void) bpc;
+
+    if (w < ADM_MIN_SIZE || h < ADM_MIN_SIZE) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "adm: a picture of %ux%u is too small, %dx%d is the least\n",
+                 w, h, ADM_MIN_SIZE, ADM_MIN_SIZE);
+        return -EINVAL;
+    }
 
     adm_regions_init(s->region, w, h);  // libvmaf-fast
 

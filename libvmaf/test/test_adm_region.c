@@ -139,11 +139,56 @@ static char *test_adm_region_both(void)
     return compare(1400, 1030, 10, false);
 }
 
+/*
+ * A transform reads the samples 2 * i - 1 to 2 * i + 2 for coefficient i, at the
+ * start mirrored at the first sample (-1 is 1), at the end behind the last one
+ * (size is size - 1). 3 samples are the least: the last scale's of 17 pixels.
+ */
+static char *test_indices_of_small_inputs(void)
+{
+    for (int size = 3; size <= 40; size++) {
+        int rows[4][20], columns[4][20];
+        int *ind_y[4] = { rows[0], rows[1], rows[2], rows[3] };
+        int *ind_x[4] = { columns[0], columns[1], columns[2], columns[3] };
+        dwt2_src_indices_filt(ind_y, ind_x, size, size);
+
+        for (int i = 0; i < (size + 1) / 2; i++) {
+            for (int tap = 0; tap < 4; tap++) {
+                int sample = 2 * i - 1 + tap;
+                if (sample < 0) sample = -sample;
+                if (sample >= size) sample = 2 * size - sample - 1;
+                mu_assert("wrong row", rows[tap][i] == sample);
+                mu_assert("wrong column", columns[tap][i] == sample);
+            }
+        }
+    }
+    return NULL;
+}
+
+/* With less than 17 rows or columns the last scale has one: no score */
+static char *test_too_small_pictures(void)
+{
+    static const struct { unsigned w, h; int err; } cases[] = {
+        { 17, 17, 0 }, { 16, 64, -EINVAL }, { 64, 16, -EINVAL }, { 1, 1, -EINVAL },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        VmafFeatureExtractor fex = vmaf_fex_integer_adm;
+        AdmState s = { 0 };
+        fex.priv = &s;
+        const int err = init(&fex, VMAF_PIX_FMT_YUV400P, 8, cases[i].w, cases[i].h);
+        mu_assert("a picture of this size is taken, or refused", err == cases[i].err);
+        if (!err) close(&fex);
+    }
+    return NULL;
+}
+
 char *run_tests(void)
 {
     vmaf_init_cpu();
     mu_run_test(test_adm_region_wide);
     mu_run_test(test_adm_region_tall);
     mu_run_test(test_adm_region_both);
+    mu_run_test(test_indices_of_small_inputs);
+    mu_run_test(test_too_small_pictures);
     return NULL;
 }
