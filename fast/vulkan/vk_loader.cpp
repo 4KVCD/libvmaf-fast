@@ -31,6 +31,7 @@ InstanceApi *instance_api()
     static std::string why;
     static std::once_flag once;
     std::call_once(once, [] {
+#ifdef _WIN32
         api.library = LoadLibraryW(L"vulkan-1.dll");
         if (!api.library) {
             why = "vulkan-1.dll was not found (no Vulkan driver)";
@@ -38,6 +39,21 @@ InstanceApi *instance_api()
         }
         api.vkGetInstanceProcAddr =
             (PFN_vkGetInstanceProcAddr)GetProcAddress(api.library, "vkGetInstanceProcAddr");
+#else
+        // The loader next to this library (its rpath), else the system's.
+#ifdef __APPLE__
+        for (const char *name : { "@rpath/libvulkan.1.dylib", "libvulkan.1.dylib" })
+#else
+        for (const char *name : { "libvulkan.so.1" })
+#endif
+            if (!api.library)
+                api.library = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+        if (!api.library) {
+            why = "the Vulkan loader was not found (no Vulkan driver)";
+            return;
+        }
+        api.vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(api.library, "vkGetInstanceProcAddr");
+#endif
         auto create = api.vkGetInstanceProcAddr
             ? (PFN_vkCreateInstance)api.vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance") : nullptr;
         if (!create) {
@@ -49,6 +65,13 @@ InstanceApi *instance_api()
         application.apiVersion = VK_API_VERSION_1_1;
         VkInstanceCreateInfo info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
         info.pApplicationInfo = &application;
+#ifdef __APPLE__
+        // MoltenVK is a portability driver, listed only when asked for.
+        const char *portability = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+        info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        info.enabledExtensionCount = 1;
+        info.ppEnabledExtensionNames = &portability;
+#endif
         VkInstance instance;
         VkResult result = create(&info, nullptr, &instance);
         if (result != VK_SUCCESS) {

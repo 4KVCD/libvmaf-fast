@@ -9,10 +9,14 @@
 
 #define _USE_MATH_DEFINES
 #define VK_NO_PROTOTYPES
+#ifdef _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include <math.h>
 #include <stdint.h>
@@ -36,6 +40,16 @@
 #include <vector>
 
 #include <vulkan/vulkan.h>
+#ifndef _WIN32
+// The Win32 types of vulkan_win32.h, so that the code sharing frames with a
+// Windows decoder compiles everywhere; no other driver has its extensions,
+// so it is never run.
+typedef void *HANDLE, *HINSTANCE, *HWND, *HMONITOR;
+typedef uint32_t DWORD;
+typedef const wchar_t *LPCWSTR;
+typedef struct _SECURITY_ATTRIBUTES SECURITY_ATTRIBUTES;
+#include <vulkan/vulkan_win32.h>
+#endif
 
 #define VK_INSTANCE_FUNCTIONS(X) \
     X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) \
@@ -62,7 +76,11 @@
 namespace vv {
 
 struct InstanceApi {
+#ifdef _WIN32
     HMODULE library = nullptr;
+#else
+    void *library = nullptr;
+#endif
     VkInstance instance = VK_NULL_HANDLE;
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
 #define X(name) PFN_##name name = nullptr;

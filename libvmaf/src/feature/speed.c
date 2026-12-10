@@ -897,6 +897,7 @@ static int est_params(SpeedState *s, const float *data, float sigma_nn,
 
     // Step 4: Solve the linear equation KX = Y, where K is the covariance
     // matrix and Y is the independent term matrix above
+    // (never for a picture of a single block: its covariances are all 0)
     int err = 0;
     bool regular = is_matrix_regular(dim, s->buffers.eigenvalues);
     if (regular) {

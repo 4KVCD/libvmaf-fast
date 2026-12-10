@@ -107,6 +107,13 @@ $shaders = [ordered]@{
     'cambi_front_16_img'   = 'cambi', 'STAGE=14', 'BPC16=1', 'STEP=2', 'FROM_IMAGE=1'
     'cambi_front_8_1_img'  = 'cambi', 'STAGE=14', 'BPC16=0', 'STEP=1', 'FROM_IMAGE=1'
     'cambi_front_16_1_img' = 'cambi', 'STAGE=14', 'BPC16=1', 'STEP=1', 'FROM_IMAGE=1'
+    # The same two steps for subgroups of 32 lanes without shared memory (Apple's GPUs).
+    'cambi_front_lanes_8'    = 'cambi', 'STAGE=15', 'BPC16=0', 'STEP=2'
+    'cambi_front_lanes_16'   = 'cambi', 'STAGE=15', 'BPC16=1', 'STEP=2'
+    'cambi_front_lanes_8_1'  = 'cambi', 'STAGE=15', 'BPC16=0', 'STEP=1'
+    'cambi_front_lanes_16_1' = 'cambi', 'STAGE=15', 'BPC16=1', 'STEP=1'
+    'cambi_cvalues_lanes_16' = 'cambi', 'STAGE=16', 'BPC16=0', 'MAX_PAD=16'
+    'cambi_cvalues_lanes'    = 'cambi', 'STAGE=16', 'BPC16=0'
     # VMAF v1's ADM after the wavelet transform, one pass per scale (shaders/adm_fused.slang).
     'adm_fused_0_8'     = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=0', 'SLIDE=1'
     'adm_fused_0_16'    = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=1', 'SLIDE=1'

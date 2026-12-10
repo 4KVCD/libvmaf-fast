@@ -11,6 +11,10 @@
 
 namespace vv {
 
+// FRONT_LANES' and CVALUES_LANES' tiles: a column a lane, and the picture's rows
+// a workgroup of FRONT_LANES goes down (a multiple of its STEP).
+constexpr int kLanes = 32, kLanesFrontRows = 64;
+
 // CAMBI's passes, after VMAF v1's (scored frames only), from the distorted
 // luma (picDis): the steps of cambi_score, one shader stage each
 // (shaders/cambi.slang), and spatial_pooling's top k found by a radix
@@ -96,19 +100,25 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
         const uint32_t outH = c.speedup ? (uint32_t)c.scale_h[0] : (uint32_t)h;
         const uint32_t constants[] = { (uint32_t)w, (uint32_t)h, strideBytes / 4, (uint32_t)bpc,
                                        bpc < 10 ? 1u : 0u, (uint32_t)kSlotCambiInvalid, (uint32_t)c.mask_index,
-                                       step, outW, outH };
-        const int front = pictures
-            ? (c.speedup ? (bpc > 8 ? kShader_cambi_front_16_img : kShader_cambi_front_8_img)
-                         : (bpc > 8 ? kShader_cambi_front_16_1_img : kShader_cambi_front_8_1_img))
-            : (c.speedup ? (bpc > 8 ? kShader_cambi_front_16 : kShader_cambi_front_8)
-                         : (bpc > 8 ? kShader_cambi_front_16_1 : kShader_cambi_front_8_1));
+                                       step, outW, outH, (uint32_t)kLanesFrontRows };
+        const bool lanes = gpu.appleLanes && !pictures;
+        // [from where][every pixel, or every other with the speedup][8 bits, or more]
+        static const int kFront[3][2][2] = {
+            { { kShader_cambi_front_8_1, kShader_cambi_front_16_1 }, { kShader_cambi_front_8, kShader_cambi_front_16 } },
+            { { kShader_cambi_front_8_1_img, kShader_cambi_front_16_1_img },
+              { kShader_cambi_front_8_img, kShader_cambi_front_16_img } },
+            { { kShader_cambi_front_lanes_8_1, kShader_cambi_front_lanes_16_1 },
+              { kShader_cambi_front_lanes_8, kShader_cambi_front_lanes_16 } },
+        };
+        const int front = kFront[pictures ? 1 : lanes ? 2 : 0][c.speedup ? 1 : 0][bpc > 8 ? 1 : 0];
         // (scale 0's MODE too: it writes scale 0's filtered image)
         uint32_t pushed[kPushBytes / 4] = {};
         memcpy(pushed, constants, sizeof constants);
         error = builder.add(scored, front,
                             { pictures ? kPictureBinding : Bound(&picDis), &cambiFiltered[0], &acc },
-                            pushed, pictures ? kPushBytes : (uint32_t)sizeof constants, groups((int)outW, 16),
-                            groups((int)outH, 16));
+                            pushed, pictures ? kPushBytes : (uint32_t)sizeof constants,
+                            lanes ? groups(w, kLanes) : groups((int)outW, 16),
+                            lanes ? groups(h, kLanesFrontRows) : groups((int)outH, 16));
         if (!error && direct)
             error = builder.per_slot(scored, slots, [&](Slot &slot) {
                 return std::vector<Bound>{ pictures ? kPictureBinding : env.slot_dis(slot), Bound(&cambiFiltered[0]),
@@ -140,8 +150,11 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
             // scale, 2.42 -> 2.30 ms a frame at 4K and 1.08 -> 0.89 at 1080p
             // (taller bands, with fewer rows of each band's first window
             // counted, were slower: 32 and 64 rows took 2.85 and 3.54 at 4K).
+            // CVALUES_LANES: the fastest at each scale on an M1 Pro.
             static const uint32_t kRows[V1_CAMBI_SCALES] = { 16, 8, 8, 4, 4 };
-            const uint32_t rows = kRows[scale];
+            static const uint32_t kLanesRows[V1_CAMBI_SCALES] = { 32, 16, 16, 8, 8 };
+            const bool lanes = gpu.appleLanes;
+            const uint32_t rows = (lanes ? kLanesRows : kRows)[scale];
             uint32_t constants[15] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)(c.window_size >> 1),
                                        (uint32_t)c.vlt_luma, (uint32_t)c.v_band_base, (uint32_t)c.v_band_size };
             for (int d = 0; d < 4; ++d) {
@@ -154,11 +167,12 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
             // VMAF's 5158x2160 pictures (a letterboxed 4K film scaled to the
             // model's 2160 rows) have pad 20.
             const int pad = c.window_size >> 1;
-            const int slideShader = pad <= 16   ? kShader_cambi_cvalues_slide_16
+            const int slideShader = lanes ? (pad <= 16 ? kShader_cambi_cvalues_lanes_16 : kShader_cambi_cvalues_lanes)
+                                    : pad <= 16 ? kShader_cambi_cvalues_slide_16
                                     : pad <= 24 ? kShader_cambi_cvalues_slide_24
                                                 : kShader_cambi_cvalues_slide;
             error = slide ? builder.add(cvalues, slideShader, { &cambiFiltered[scale], &cambiC[scale], &cambiReciprocal },
-                                        constants, sizeof constants, groups(sw, 64), groups(sh, (int)rows))
+                                        constants, sizeof constants, groups(sw, lanes ? kLanes : 64), groups(sh, (int)rows))
                           : builder.add(cvalues, kShader_cambi_cvalues,
                                         { &cambiFiltered[scale], &cambiC[scale], &cambiReciprocal }, constants,
                                         sizeof constants, groups(sw, 16), groups(sh, 16));

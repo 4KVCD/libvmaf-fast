@@ -14,6 +14,10 @@ namespace vv {
 
 double now_ns()
 {
+#ifndef _WIN32
+    return (double)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+#else
     static const double period = [] {
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);
@@ -22,6 +26,7 @@ double now_ns()
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
     return (double)counter.QuadPart * period;
+#endif
 }
 
 Profiler::~Profiler()

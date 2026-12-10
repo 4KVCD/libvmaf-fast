@@ -31,7 +31,9 @@
 //
 // Built by fast/scripts/build_vmaf_vulkan.ps1 with MSVC and the static C runtime,
 // as the bundled libvmaf is: powf(), pow() and log2() in the score functions
-// then are the same functions as in libvmaf's own conversion of the sums.
+// then are the same functions as in libvmaf's own conversion of the sums. On
+// macOS, by fast/scripts/build_vmaf_vulkan_macos.sh with clang, on MoltenVK
+// (Vulkan on Metal), libvmaf's functions those of the system's libm as this one's.
 //
 // This file holds the C API (vv_*), the context's set-up (init, from
 // settings.h's flags and knobs) and its teardown. The rest of the engine, by
@@ -46,7 +48,11 @@
 // feature classes build their passes from what build_env.h's BuildEnv gives.
 #include "context.h"
 
+#ifdef _WIN32
 #define VV_EXPORT extern "C" __declspec(dllexport)
+#else
+#define VV_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
 
 vv_context::~vv_context()
 {
@@ -211,7 +217,7 @@ void vv_context::choose_subgroup_sizes(const Tuning &tuning)
     // MS-SSIM's two passes at 16 lanes (the driver chose 32: 4K 10-bit luma
     // 22.3 -> 33.0 pairs a second). The others at the driver's choice. Subgroup
     // operations are only integer sums here (the same in any order): the
-    // width changes no sum.
+    // width changes no sum, but in CAMBI's lanes shaders (Apple's), made for 32.
     if (gpu.subgroupSizeControl && gpu.properties.vendorID == 0x8086) {
         for (int i = 0; i < kShaderCount; ++i) {
             const char *name = shader_name(i);

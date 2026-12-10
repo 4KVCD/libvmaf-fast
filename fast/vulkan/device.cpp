@@ -40,6 +40,8 @@ int VulkanDevice::select(InstanceApi *instance, int index)
         api->vkGetPhysicalDeviceProperties2(physical, &query);
     const VkSubgroupFeatureFlags needed = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     subgroupSums = (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (subgroup.supportedOperations & needed) == needed;
+    appleLanes = subgroupSums && (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0
+                 && subgroup.subgroupSize == 32 && properties.vendorID == 0x106B;
     return 0;
 }
 
@@ -58,6 +60,10 @@ int VulkanDevice::open(const DeviceRequest &request)
         return false;
     };
     std::vector<const char *> extensions;
+    // A portability driver's (MoltenVK's) subset of Vulkan, enabled where
+    // offered, as the specification asks.
+    if (has("VK_KHR_portability_subset"))
+        extensions.push_back("VK_KHR_portability_subset");
     // Win32 external memory, where the driver has it: for frames from a
     // decoder (shared, or its Direct3D textures: vv_pictures).
     externalMemory = has(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);

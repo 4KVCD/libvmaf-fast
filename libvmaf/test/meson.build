@@ -179,6 +179,12 @@ test_framesync = executable('test_framesync',
     dependencies : [thread_lib, stdatomic_dependency],
 )
 
+test_adm_width = executable('test_adm_width',
+    ['test.c', 'test_adm_width.c'],
+    include_directories : [libvmaf_inc, test_inc],
+    link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
+)
+
 test_adm_csf = executable('test_adm_csf',
     ['test.c', 'test_adm_csf.c'],
     include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
@@ -361,6 +367,7 @@ test('test_psnr_hvs', test_psnr_hvs)
 test('test_xpsnr', test_xpsnr, timeout : 120)
 test('test_framesync', test_framesync)
 test('test_propagate_metadata', test_propagate_metadata)
+test('test_adm_width', test_adm_width)
 test('test_adm_csf', test_adm_csf)
 test('test_barten_csf', test_barten_csf)
 test('test_motion_blend', test_motion_blend)

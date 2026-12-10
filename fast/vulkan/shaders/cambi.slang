@@ -18,6 +18,9 @@
 //             sliding histograms hold for it -- and c_value_pixel, with the
 //             CPU's reciprocal table (its entries as written, not 1.0f/i)
 //   CVALUES_SLIDE  the same, the counts kept as the CPU keeps them
+//   FRONT_LANES, CVALUES_LANES  FRONT and CVALUES_SLIDE for a GPU whose
+//             subgroups have 32 lanes (Apple's): a tile of 32 columns is one
+//             subgroup, which needs no shared memory, atomics or barriers
 //   HIST      a level of the radix select of spatial_pooling's top k: the
 //             c-values' bits are ordered as the floats are (all >= 0); the
 //             five scales in one dispatch (as SELECT and SUM); level 0 adds
@@ -525,6 +528,249 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
             GroupMemoryBarrierWithGroupSync();
         }
         GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+#elif STAGE == 15  // FRONT_LANES
+// FRONT's outputs, a subgroup going down a tile of 32 columns and pc[10] rows
+// of the picture: a row's zero derivatives are one ballot of the lanes, the
+// mask's 7 x 7 sum is kept in each lane as the window moves down. FRONT as it
+// is took 5.8 ms of a 3840x1608 picture on an M1 Pro, this 0.4.
+[[vk::binding(0, 0)]] StructuredBuffer<uint> picture;
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> imageOut;  // scale 0's filtered image and mask (MASKED)
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> acc;
+// pc: FRONT's (w, h, strideWords, bpc, antiDither, errorSlot, maskIndex, step, outW, outH), rows per workgroup
+#define TILE 32
+
+// The sample at (x, y), the picture's edges repeated; `seen` gathers the bits of those read.
+uint sample_at(int x, int y, inout uint seen)
+{
+    const int col = clamp(x, 0, int(pc[0]) - 1), row = clamp(y, 0, int(pc[1]) - 1);
+#if BPC16
+    const uint raw = (picture[row * int(pc[2]) + (col >> 1)] >> ((col & 1) * 16)) & 0xFFFFu;
+#else
+    const uint raw = (picture[row * int(pc[2]) + (col >> 2)] >> ((col & 3) * 8)) & 0xFFu;
+#endif
+    seen |= raw;
+    const uint bpc = pc[3];
+    return bpc <= 10 ? raw << (10 - bpc) : (raw + (1u << (bpc - 11))) >> (bpc - 10);
+}
+
+// PRE (anti_dithering_filter, if pc[4]) at (x, y), beyond the edges that of
+// the nearest pixel: the mean of the 2 x 2 samples, of which the last column
+// and row have two alike (the CPU's means of the two or one there are).
+uint pre_at(int x, int y, inout uint seen)
+{
+    x = clamp(x, 0, int(pc[0]) - 1);
+    y = clamp(y, 0, int(pc[1]) - 1);
+    const uint v = sample_at(x, y, seen);
+    if (pc[4] == 0) return v;
+    return (v + sample_at(x + 1, y, seen) + sample_at(x, y + 1, seen) + sample_at(x + 1, y + 1, seen)) >> 2;
+}
+
+// filter_mode across, at the outputs' column of picture column x.
+uint across(int x, int y, bool edge, inout uint seen)
+{
+    const uint v = pre_at(x, y, seen);
+    return edge ? v : mode3(pre_at(x - STEP, y, seen), v, pre_at(x + STEP, y, seen));
+}
+
+[shader("compute")]
+[numthreads(TILE, 1, 1)]
+void main(uint3 group : SV_GroupID)
+{
+    const uint lane = WaveGetLaneIndex();
+    const int w = int(pc[0]), h = int(pc[1]), outW = int(pc[8]), outH = int(pc[9]);
+    const int x = int(group.x) * TILE + int(lane), y0 = int(group.y * pc[10]), y1 = min(y0 + int(pc[10]), h);
+    const bool output = x < w && x % STEP == 0;
+    const bool edge = x == 0 || x / STEP == outW - 1;
+    // The lanes' columns of derivatives: the tile's and the 3 + 3 around it,
+    // from 3 to its left: 32, then 6 more by the first lanes.
+    const int left = x - 3, right = left + TILE;
+    const bool inLeft = left >= 0 && left < w, inRight = lane < 6 && right < w;
+    uint seen = 0;
+    uint ownLeft = pre_at(left, y0 - 3, seen), ownRight = inRight ? pre_at(right, y0 - 3, seen) : 0u;
+    uint counts = 0, sum = 0;  // the last 7 rows' flags in the lane's window, 3 bits each, and their sum
+    uint above = 0, middle = 0;
+    if (output) {
+        above = across(x, y0 - STEP, edge, seen);
+        middle = across(x, y0, edge, seen);
+    }
+    for (int row = y0 - 3; row < y1 + 3; ++row) {
+        // DERIV: equal to the right and lower neighbours (the last column and
+        // row to themselves, so always).
+        const uint belowLeft = pre_at(left, row + 1, seen);
+        bool zeroLeft = inLeft && ownLeft == belowLeft;
+        if (zeroLeft) zeroLeft = ownLeft == pre_at(left + 1, row, seen);
+        bool zeroRight = false;
+        if (inRight) {
+            const uint belowRight = pre_at(right, row + 1, seen);
+            zeroRight = ownRight == belowRight && ownRight == pre_at(right + 1, row, seen);
+            ownRight = belowRight;
+        }
+        ownLeft = belowLeft;
+        const bool inside = row >= 0 && row < h;
+        const uint low = WaveActiveBallot(inside && zeroLeft).x, high = WaveActiveBallot(inside && zeroRight).x;
+        const uint count = countbits(((low >> lane) | ((high << 1) << (31 - lane))) & 0x7Fu);
+        sum += count - ((counts >> 18) & 7u);
+        counts = (counts << 3) | count;
+        // MASK and MODE at the outputs of the row the window is around.
+        const int y = row - 3;
+        if (y >= y0 && output && y % STEP == 0) {  // (no `continue`: the lanes meet here for the next ballot)
+            const uint below = across(x, y + STEP, edge, seen);
+            const int outY = y / STEP;
+            const uint filtered = outY == 0 || outY == outH - 1 ? pre_at(x, y, seen) : mode3(above, middle, below);
+            imageOut[outY * outW + x / STEP] = filtered | (sum > pc[6] ? MASKED : 0u);
+            above = middle;
+            middle = below;
+        }
+    }
+    // A sample above the bit depth's: the frame fails.
+    const uint bpc = pc[3];
+    if (bpc > 8 && bpc < 16 && (WaveActiveBitOr(seen) >> bpc) != 0 && WaveIsFirstLane()) InterlockedOr(acc[2 * pc[5]], 1u);
+}
+
+#elif STAGE == 16  // CVALUES_LANES
+// CVALUES_SLIDE by one subgroup of 32 lanes, a tile of 32 columns and a band
+// of rows. Each lane keeps, in its own memory, the counts of the values in
+// its columns of those the tile's windows reach (a byte a value, at most
+// 2 * pad + 1 <= 65): the first of its own window, l, the last, l + 2 * pad,
+// and l + 32, which lane 0's window has too when pad > 16. A window's count
+// is then lane 0's, a sum of the lanes, plus a prefix sum of what each lane's
+// window gains and loses against the one before, two values at a time in
+// 16-bit halves (at most 65 * 65; a half below 0 on the way borrows from the
+// other and gives it back). On an M1 Pro the shared counts, atomics and
+// barriers of CVALUES_SLIDE took 4 to 6 times as long. For pads up to MAX_PAD.
+[[vk::binding(0, 0)]] StructuredBuffer<uint> image;  // filtered (MASKED)
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> cValues;
+[[vk::binding(2, 0)]] StructuredBuffer<float> reciprocal;
+// pc: w, h, pad, vltLuma, bandBase, bandSize, tvi[0..3] (+ num_diffs), weights[0..3], rows per workgroup
+#define NUM_DIFFS 4
+#define TILE 32
+#define VALUES 64         // the values counted at a time
+#define WORDS (VALUES / 4)
+#ifndef MAX_PAD
+#define MAX_PAD 32
+#endif
+#if 2 * MAX_PAD > TILE
+#define COLUMNS 3  // a lane's: l, l + 2 * pad and l + 32
+#else
+#define COLUMNS 2  // l and l + 2 * pad: no window reaches l + 32
+#endif
+
+// A pixel not counted (above every value: one compare tells).
+#define NONE 0x10000
+
+// The pixel's value less the band's base if it is masked and in the band (counted), else NONE.
+int compact_at(int x, int y)
+{
+    if (x < 0 || x >= int(pc[0]) || y < 0 || y >= int(pc[1])) return NONE;
+    const uint compact = image[y * int(pc[0]) + x] - MASKED - pc[4];
+    return compact < pc[5] ? int(compact) : NONE;
+}
+
+// `one` added to the count of a value, if it is among those from `first`, in a column's words.
+void count_value(inout uint counts[COLUMNS * WORDS], uint column, int compact, int first, uint one)
+{
+    const uint local = uint(compact - first);
+    if (local < VALUES) counts[column * WORDS + (local >> 2)] += one << ((local & 3u) * 8u);
+}
+
+// The lane's pixels of row y added to its columns' counts (one: 1), or taken away (-1).
+void count_row(inout uint counts[COLUMNS * WORDS], int x, int y, int pad, bool has1, int first, uint one)
+{
+    const int leaving = compact_at(x - pad, y), joining = compact_at(x + pad, y);
+    count_value(counts, 0, leaving, first, one);
+    count_value(counts, 1, joining, first, one);
+#if COLUMNS == 3
+    if (has1) count_value(counts, 2, compact_at(x - pad + TILE, y), first, one);
+#endif
+}
+
+// A word's four counts as 16-bit halves: the even values', the odd values'.
+uint2 halves(uint word)
+{
+    return uint2(word, word >> 8) & 0x00FF00FFu;
+}
+
+[shader("compute")]
+[numthreads(TILE, 1, 1)]
+void main(uint3 group : SV_GroupID)
+{
+    const int lane = int(WaveGetLaneIndex());
+    const int w = int(pc[0]), h = int(pc[1]), pad = int(pc[2]), bandBase = int(pc[4]);
+    const int x = int(group.x) * TILE + lane, y0 = int(group.y * pc[14]), y1 = min(y0 + int(pc[14]), h);
+    const bool has0 = lane < 2 * pad, has1 = lane + TILE < 2 * pad;  // lane 0's window has the lane's columns
+    int least = NONE;  // the tile's least value still to do
+    for (int y = y0; y < y1 && x < w; ++y) {
+        const int own = compact_at(x, y);
+        if (own == NONE) cValues[y * w + x] = 0;
+        least = min(least, own);
+    }
+    least = WaveActiveMin(least);
+    while (least != NONE) {
+        // The values least .. last, counted with those 4 below and above, from a
+        // whole word; the rows with pixels of them, which the window goes down.
+        const int first = ((least - NUM_DIFFS) >> 2) * 4, last = first + VALUES - 1 - NUM_DIFFS;
+        int next = NONE, ys = h, ye = -1;
+        for (int y = y0; y < y1 && x < w; ++y) {
+            const int own = compact_at(x, y);
+            if (own > last) {
+                next = min(next, own);
+            } else if (own >= least) {
+                ys = min(ys, y);
+                ye = y;
+            }
+        }
+        ys = WaveActiveMin(ys);
+        ye = WaveActiveMax(ye);
+        uint counts[COLUMNS * WORDS];
+        for (int i = 0; i < COLUMNS * WORDS; ++i) counts[i] = 0;
+        for (int y = ys - pad; y < ys + pad; ++y) count_row(counts, x, y, pad, has1, first, 1u);
+        for (int y = ys; y <= ye; ++y) {
+            count_row(counts, x, y + pad, pad, has1, first, 1u);
+            if (y > ys) count_row(counts, x, y - pad - 1, pad, has1, first, 0u - 1u);
+            const int own = x < w ? compact_at(x, y) : NONE;
+            const bool ours = own >= least && own <= last;
+            const int low = WaveActiveMin(ours ? own : NONE), high = WaveActiveMax(ours ? own : -1);
+            if (high < 0) continue;  // none of the row's (all lanes alike)
+            // The windows' counts, a word's four values at a time, of every
+            // value the row's pixels read; each lane keeps the three words
+            // with its own value's +- 4.
+            const int from = (own - NUM_DIFFS - first) >> 2;
+            uint2 kept[3] = { uint2(0, 0), uint2(0, 0), uint2(0, 0) };
+            for (int k = (low - NUM_DIFFS - first) >> 2; k <= (high + NUM_DIFFS - first) >> 2; ++k) {
+                const uint2 leaves = halves(counts[k]), joins = halves(counts[WORDS + k]);
+                uint2 window0 = has0 ? leaves : uint2(0, 0);
+#if COLUMNS == 3
+                window0 += halves(counts[2 * WORDS + k]);
+#endif
+                const uint2 window = WaveActiveSum(window0) + WavePrefixSum(joins - leaves) + joins;
+                const int at = k - from;
+                if (at >= 0 && at < 3) kept[at] = window;
+            }
+            if (ours) {
+                // The counts of its value + m, m from -4 to 4.
+                const uint shift = uint(own - first) & 3u;
+                uint near[2 * NUM_DIFFS + 1];
+                [unroll] for (uint m = 0; m < 2 * NUM_DIFFS + 1; ++m) {
+                    const uint at = m + shift;
+                    near[m] = (kept[at >> 2][at & 1u] >> ((at & 2u) * 8u)) & 0xFFFFu;
+                }
+                const int p0 = int(near[NUM_DIFFS]), value = own + bandBase + NUM_DIFFS;
+                float c = 0.0;
+                [unroll] for (int d = 0; d < NUM_DIFFS; ++d) {
+                    // (Values outside the band have no counts.)
+                    if (value <= int(pc[6 + d]) && value + d + 1 > int(pc[3])) {
+                        const int pm = int(max(near[NUM_DIFFS + d + 1], near[NUM_DIFFS - d - 1]));
+                        const float val = float(int(pc[10 + d]) * p0 * pm) * reciprocal[pm + p0];
+                        if (val > c) c = val;
+                    }
+                }
+                cValues[y * w + x] = asuint(c);
+            }
+        }
+        least = WaveActiveMin(next);
     }
 }
 

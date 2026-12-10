@@ -8,12 +8,14 @@ Each build runs in processes of its own (VMAF_FAST_DIST's layout: <dist>/vmaf_vu
 <dist>/libvmaf/libvmaf.dll for the conversion's plans), one for each set of VV_* environment knobs (the DLL reads
 them when a context is made, from the environment its C runtime copied when it was loaded). Needs a GPU with Vulkan;
 takes about five minutes (RTX 5090). Run it on a discrete and an integrated GPU: each picks routes of its own (the
-frames in its memory, Resizable BAR, subgroup sizes).
+frames in its memory, Resizable BAR, subgroup sizes). The conversion's cases are skipped, and said to be, where
+neither build's libvmaf makes plans (-ENOTSUP: the Mac's, for one; x86-64 builds with zimg's sources make them).
 
     python fast/tests/ab_vmaf_vulkan.py --base DIST --new DIST [--device NAME] [--only REGEX] [--list]
 """
 import argparse
 import ctypes
+import errno
 import os
 import pathlib
 import re
@@ -32,7 +34,8 @@ SHARED = 1 << 19
 
 def case(name, w=641, h=361, bits=8, frames=7, flags=0, env=None, v1=False, route="submit", step=1, options=None,
          cambi=None, speed=False, ciede=False, ms_ssim=0, convert=False, profile=False, read_buffers=False,
-         evidence=False, expect_fail=False, banded=False, on_off=False, k_edges=False, lanes=0, source=(960, 540, 10)):
+         evidence=False, expect_fail=False, banded=False, on_off=False, k_edges=False, lanes=0, speedup=0,
+         source=(960, 540, 10)):
     """One case: a context, how its frames go in (route) and what it calculates. `route`: submit (vv_submit, or
     vv_submit_v1 where chroma is needed), staging (vv_staging + vv_commit), shared (flag bit 19: vv_shared_next +
     vv_test_fill_slot), host_plane (shared, the distorted luma by vv_shared_host_plane), split (flag bits 19 and 3:
@@ -42,7 +45,8 @@ def case(name, w=641, h=361, bits=8, frames=7, flags=0, env=None, v1=False, rout
     its right part only. `on_off`: the CAMBI scores the same with every scale pooled on the CPU (cambi flag 1)
     toggled. `k_edges`: CAMBI's first frame with k (scale 0's) at the nonzero c-values' count less one, the
     count, and one more, as the threshold slot finds it (cambi_edges); scale 0 pooled from its lanes (FLAG_LANES) at
-    the count and one more, not one less. `lanes`: the scales (bits) every frame must pool from their lanes. Every
+    the count and one more, not one less. `lanes`: the scales (bits) every frame must pool from their lanes. `speedup`:
+    CAMBI's high_res_speedup, 1080 as the app sets it (w x h at least 1920x1080: scale 0 at half size). Every
     CAMBI case also checks the last frame's lane slots against its c-values (read_lanes)."""
     spec = dict(locals())  # (the arguments)
     spec["env"] = env or {}
@@ -89,6 +93,13 @@ CASES = [
     # more (pooled from the lanes, not on the CPU); k at the nonzero count's edges
     case("v1_cambi_lanes_odd_4k", v1=True, w=3839, h=2169, bits=10, frames=3, flags=(1 << 16) | (1 << 18), cambi=0,
          banded="right", on_off=True, lanes=0b11111),
+    # CAMBI as the app asks for it: windows of 31 (odd sizes) and 41 pixels
+    case("v1_cambi_speedup_1608", v1=True, w=3840, h=1608, bits=10, frames=3, flags=(1 << 16) | (1 << 18), cambi=0,
+         speedup=1080, banded=True, on_off=True),
+    case("v1_cambi_speedup_odd", v1=True, w=3839, h=1607, frames=3, flags=(1 << 16) | (1 << 18), cambi=0,
+         speedup=1080, banded=True),
+    case("v1_cambi_speedup_wide", v1=True, w=5158, h=2160, bits=10, frames=3, flags=(1 << 16) | (1 << 18), cambi=0,
+         speedup=1080, banded="right"),
     case("v1_cambi_k_edges", v1=True, bits=10, cambi=0, frames=1, banded="right", k_edges=True),
     case("v1_speed_8", v1=True, speed=True),
     case("v1_speed_10", v1=True, bits=10, speed=True, cambi=0),
@@ -227,6 +238,10 @@ def write_rows(address, stride, plane):
     view[:, :raw.shape[1]] = raw
 
 
+class NoPlan(Exception):
+    """This libvmaf makes no conversion plans: it is built without zimg's sources, or not for x86-64."""
+
+
 def conversion_plans(dist, c):
     """vv_v1_convert's two plans, from libvmaf: the case's source (960x540 10-bit unless set) PQ BT.2020 to the
     context's size at 16 bits, ICtCp."""
@@ -256,9 +271,12 @@ def conversion_plans(dist, c):
     plans, words = [], []
     for _side in range(2):
         plan, count = ctypes.POINTER(ctypes.c_uint32)(), ctypes.c_size_t()
-        if libvmaf.vmaf_picture_convert_gpu_plan(ctypes.byref(source), ctypes.byref(target), ctypes.byref(plan),
-                                                 ctypes.byref(count)):
-            raise SystemExit("libvmaf made no conversion plan")
+        code = libvmaf.vmaf_picture_convert_gpu_plan(ctypes.byref(source), ctypes.byref(target), ctypes.byref(plan),
+                                                     ctypes.byref(count))
+        if code == -errno.ENOTSUP:
+            raise NoPlan
+        if code:
+            raise SystemExit(f"libvmaf made no conversion plan ({code})")
         plans.append(plan)
         words.append(count.value)
     return plans, words
@@ -356,7 +374,7 @@ class Run:
         if c["profile"]:
             self.call("profile", lib.vv_profile(ctx))
         if c["cambi"] is not None:
-            options = CAMBI_OPTIONS[:3] + [self.topk] + CAMBI_OPTIONS[4:]
+            options = [float(c["speedup"])] + CAMBI_OPTIONS[1:3] + [self.topk] + CAMBI_OPTIONS[4:]
             self.call("cambi", lib.vv_v1_cambi(ctx, (ctypes.c_double * 9)(*options, float(c["cambi"]))))
         if c["speed"]:
             self.call("speed", lib.vv_v1_speed(ctx, (ctypes.c_double * 7)(*SPEED_OPTIONS)))
@@ -462,7 +480,9 @@ class Run:
         them, which spatial_pooling_sparse's order needs: in units of 2^-24, value i in lane i & 7 but the last n % 8
         in lane 0, values not a whole number of units left out. A build without those buffers leaves it out
         (check() then fails a build with the lanes)."""
-        w, h = self.c["w"], self.c["h"]  # (vv_v1_cambi's high_res_speedup 0: scale 0 at full size)
+        w, h = self.c["w"], self.c["h"]
+        if self.c["speedup"]:  # (scale 0 at half size)
+            w, h = (w + 1) >> 1, (h + 1) >> 1
         same = []
         for scale in range(CAMBI_SCALES):
             if scale:
@@ -526,9 +546,13 @@ def run_build(dist, names, out, device_name):
     for c in CASES:
         if c["name"] not in names:
             continue
-        run = Run(lib, device, dist, c)
-        run.run()
         prefix = c["name"] + "/"
+        try:
+            run = Run(lib, device, dist, c)
+        except NoPlan:
+            results[prefix + "skipped"] = np.array(True)
+            continue
+        run.run()
         for key, value in run.out.items():
             results[prefix + key] = np.asarray(value)
         results[prefix + "calls"] = np.array(run.calls)
@@ -671,7 +695,7 @@ def main():
     groups = {}
     for c in chosen:
         groups.setdefault(tuple(sorted(c["env"].items())), []).append(c)
-    failures = compared = 0
+    failures = compared = skipped = 0
     with tempfile.TemporaryDirectory() as scratch:
         for number, (env, members) in enumerate(groups.items()):
             results = []
@@ -691,6 +715,10 @@ def main():
                 print(f"  VV_GPU_TIME's report: {'the same' if same else 'DIFFERENT'} ({len(base['gpu_time'])} lines)")
             for c in members:
                 prefix = c["name"] + "/"
+                if prefix + "skipped" in base and prefix + "skipped" in new:  # (in one build only: DIFFERENT)
+                    skipped += 1
+                    print(f"{c['name']:32} skipped (libvmaf makes no conversion plan here: -ENOTSUP)")
+                    continue
                 keys = sorted(k for k in set(base) | set(new) if k.startswith(prefix))
                 different = [k[len(prefix):] for k in keys if not matches(c, base, new, k)]
                 empty = check(c, base) or check(c, new)
@@ -704,7 +732,8 @@ def main():
                     print("    " + line)
                 if c["evidence"]:
                     print("    shaders: " + " ".join(line.split()[1] for line in base[prefix + "evidence"]))
-    print(f"{len(chosen)} cases, {compared} values compared, {failures} failing")
+    print(f"{len(chosen)} cases, {compared} values compared, {failures} failing"
+          + (f", {skipped} skipped" if skipped else ""))
     return 1 if failures else 0
 
 

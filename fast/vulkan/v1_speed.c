@@ -11,6 +11,7 @@
 // covariance kernels are libvmaf's x86/speed_avx2.c and speed_avx512.c,
 // compiled with /arch:AVX2 and /arch:AVX512 as libvmaf's meson.build compiles
 // them, and chosen as speed_init chooses (libvmaf is built with HAVE_AVX512).
+// On arm64 all of it is libvmaf's own speed.c, so that its values are libvmaf's.
 
 #define _USE_MATH_DEFINES
 #include <assert.h>
@@ -21,13 +22,19 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_MSC_VER)
 #include <intrin.h>
-#include <immintrin.h>
-
+#endif
 #include "v1_speed.h"
 
+#if defined(__aarch64__)
+#include "../../libvmaf/src/feature/speed.c"
 // What speed.c logs (a singular covariance matrix) is not needed here.
-#define vmaf_log(...) ((void)0)
+void vmaf_log(enum VmafLogLevel level, const char *fmt, ...) { (void)level; (void)fmt; }
+#else
+#include <immintrin.h>
+
+#define vmaf_log(...) ((void)0)  // as above
 
 #define VIF_BILINEAR_MAX_WIDTH 7680  // vif_tools.h
 
@@ -1254,17 +1261,8 @@ static unsigned v1_cpu_flags(void)
 
 #undef X
 
-// ---- the engine's side
-
-struct V1Speed {
-    SpeedState state;
-    SpeedOptions options;
-    double speed_chroma_max_val;
-};
-
 // ---- libvmaf/src/feature/vif_tools.c, lines 574-576 and 691-700 (the
-// bilinear scaling's column table), as written, and of lines 706-711 the
-// rows' (vif_scale_frame_bilinear_apply_s) as v1_speed_bilinear_tables.
+// bilinear scaling's column table), as written.
 
 static float mirror(float i, float left, float right) {
     return (i < left ? -i : i > right ? 2 * right - i : i);
@@ -1280,22 +1278,23 @@ void vif_scale_frame_bilinear_precompute_columns_s(int src_w, int dst_w,
         dxa[x] = xx - x1a[x];
     }
 }
+#endif  // not arm64
 
+// ---- the engine's side
+
+struct V1Speed {
+    SpeedState state;
+    SpeedOptions options;
+    double speed_chroma_max_val;
+};
+
+// The rows' table is the columns' calculation on the heights
+// (vif_scale_frame_bilinear_apply_s).
 void v1_speed_bilinear_tables(unsigned w, unsigned h, const V1SpeedFilters *filters, int *x1, int *x2, float *dx,
-                              int *y1a, int *y2a, float *dya)
+                              int *y1, int *y2, float *dy)
 {
     vif_scale_frame_bilinear_precompute_columns_s((int)w, filters->scaled_w, x1, x2, dx);
-    const int src_h = (int)h, dst_h = filters->scaled_h;
-    float ratio_y = (float)src_h / dst_h;
-    for (int y = 0; y < dst_h; y++) {
-        float yy = (y + 0.5) * ratio_y - 0.5;
-        int y1 = mirror(floor(yy), 0, src_h - 1);
-        int y2 = mirror(ceil(yy), 0, src_h - 1);
-        float dy = yy - y1;
-        y1a[y] = y1;
-        y2a[y] = y2;
-        dya[y] = dy;
-    }
+    vif_scale_frame_bilinear_precompute_columns_s((int)h, filters->scaled_h, y1, y2, dy);
 }
 
 int v1_speed_filters(const V1SpeedOptions *options, unsigned w, unsigned h, V1SpeedFilters *out)
@@ -1364,6 +1363,9 @@ V1Speed *v1_speed_new(const V1SpeedOptions *options, unsigned w, unsigned h)
     s->ref_results.variances = calloc(dim->num_blocks, sizeof(float));
     s->dis_results.entropies = calloc(dim->num_blocks, sizeof(float));
     s->dis_results.variances = calloc(dim->num_blocks, sizeof(float));
+#if defined(__aarch64__)
+    s->compute_cov_kernel = compute_cov_kernel_neon;
+#else
     // speed_init's choice of kernel on x86, HAVE_AVX512 as libvmaf is built.
     s->compute_cov_kernel = compute_cov_kernel_scalar;
     const unsigned flags = v1_cpu_flags();
@@ -1376,9 +1378,14 @@ V1Speed *v1_speed_new(const V1SpeedOptions *options, unsigned w, unsigned h)
         s->cov4 = v1_cov4_avx512;
     }
     s->converted = malloc(dim->truncated_height * dim->operating_width * sizeof(double));
+    if (!s->converted) {
+        v1_speed_free(speed);
+        return NULL;
+    }
+#endif
     if (!s->buffers.independent_term || !s->buffers.linear_system_sol || !s->buffers.cov_mat ||
         !s->buffers.eigenvalues || !s->buffers.tmp_buffer || !s->ref_results.entropies ||
-        !s->ref_results.variances || !s->dis_results.entropies || !s->dis_results.variances || !s->converted) {
+        !s->ref_results.variances || !s->dis_results.entropies || !s->dis_results.variances) {
         v1_speed_free(speed);
         return NULL;
     }
@@ -1399,7 +1406,9 @@ void v1_speed_free(V1Speed *speed)
     free(s->ref_results.variances);
     free(s->dis_results.entropies);
     free(s->dis_results.variances);
+#if !defined(__aarch64__)
     free(s->converted);
+#endif
     free(speed);
 }
 
