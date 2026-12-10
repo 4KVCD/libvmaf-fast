@@ -33,6 +33,9 @@
 #include "common/convolution.h"
 #include "vif_options.h"
 #include "vif_tools.h"
+#if ARCH_AARCH64
+#include "arm64/speed_neon.h"
+#endif
 
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
 #define MAX(x, y) (((x) > (y)) ? (x) : (y))
@@ -417,6 +420,13 @@ void vif_filter1d_dec16_s(const float *f, const float *src, float *dst,
         convolution_f32_avx_dec16_s(f, fwidth, src, dst, tmp, w, h,
                                     src_stride / sizeof(float),
                                     dst_stride / sizeof(float));
+        return;
+    }
+#elif ARCH_AARCH64 && HAVE_FILTER1D_DEC16_NEON
+    if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) {
+        filter1d_dec16_neon(f, src, dst, tmp, w, h,
+                            src_stride / (ptrdiff_t) sizeof(float),
+                            dst_stride / (ptrdiff_t) sizeof(float), fwidth);
         return;
     }
 #endif
