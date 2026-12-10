@@ -1191,23 +1191,16 @@ void cambi_c_values_pass(const VmafPicture *pic, const VmafPicture *mask_pic,
 
     memset(histograms, 0, width * v_band_size * sizeof(uint16_t));
 
-    // First pass: first pad_size rows
-    for (int i = 0; i < pad_size; i++)
+    // The rows in row 0's window, but for the last, which row 0 adds itself
+    for (int i = 0; i < MIN(pad_size, height); i++)
         update_fn(histograms, image, mask, CAMBI_NO_ROW, i, width, stride, pad_size, v_band_base, v_band_size);
 
-    // Iterate over all rows, unrolled into 3 loops to avoid conditions
-    for (int i = 0; i < pad_size + 1; i++) {
-        if (i + pad_size < height)
-            update_fn(histograms, image, mask, CAMBI_NO_ROW, i + pad_size, width, stride, pad_size, v_band_base, v_band_size);
-        row_fn(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
-    }
-    for (int i = pad_size + 1; i < height - pad_size; i++) {
-        update_fn(histograms, image, mask, i - pad_size - 1, i + pad_size, width, stride, pad_size, v_band_base, v_band_size);
-        row_fn(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
-    }
-    for (int i = height - pad_size; i < height; i++) {
-        if (i - pad_size - 1 >= 0)
-            update_fn(histograms, image, mask, i - pad_size - 1, CAMBI_NO_ROW, width, stride, pad_size, v_band_base, v_band_size);
+    // A very wide picture has fewer rows than half the window (pad_size) at the small scales: only rows of the
+    // picture come and go, and each row is calculated once.
+    for (int i = 0; i < height; i++) {
+        const int leaving = i > pad_size ? i - pad_size - 1 : CAMBI_NO_ROW;
+        const int entering = i + pad_size < height ? i + pad_size : CAMBI_NO_ROW;
+        update_fn(histograms, image, mask, leaving, entering, width, stride, pad_size, v_band_base, v_band_size);
         row_fn(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
     }
 }
