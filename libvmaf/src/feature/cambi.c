@@ -1221,7 +1221,7 @@ static void calculate_c_values_neon(VmafPicture *pic, const VmafPicture *mask_pi
                                     uint16_t vlt_luma, const int *diff_weights, const int *all_diffs,
                                     int width, int height) {
     cambi_c_values_pass(pic, mask_pic, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
-                        diff_weights, all_diffs, width, height, calculate_c_values_row_neon, update_histograms);
+                        diff_weights, all_diffs, width, height, calculate_c_values_row_neon, cambi_update_histograms_neon);
 }
 #endif
 

@@ -24,11 +24,16 @@
 #include <stdint.h>
 
 /* cambi.c's kernels (see there and x86/cambi_avx2.h), for NEON. The pass
- * over the rows that calls the c-values row is cambi.c's own
- * (cambi_c_values_pass), and so are the histograms' updates: plain C. */
+ * over the rows that calls the c-values row and the histograms' updates is
+ * cambi.c's own (cambi_c_values_pass). */
 struct VmafPicture;
 void decimate_neon(struct VmafPicture *image, unsigned width, unsigned height);
 void filter_mode_neon(const struct VmafPicture *image, int width, int height, uint16_t *buffer);
+
+void cambi_update_run_neon(uint16_t *counts, int first, int last, int pad_size, int width, int sign);
+void cambi_update_histograms_neon(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
+                                  int leaving, int entering, int width, ptrdiff_t stride,
+                                  uint16_t pad_size, uint16_t v_band_base, uint16_t v_band_size);
 
 void calculate_c_values_row_neon(
     float *c_values, const uint16_t *histograms, const uint16_t *image, const uint16_t *mask,

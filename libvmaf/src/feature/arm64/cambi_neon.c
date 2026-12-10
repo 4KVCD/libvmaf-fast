@@ -32,6 +32,7 @@
 
 #include "libvmaf/picture.h"
 #include "cambi_neon.h"
+#include "cambi.h"
 
 /* dst[i, j] = src[2i, 2j] in place: reads stay ahead of writes, within a
  * row and from row to row. vld2 splits 16 samples into the even and odd
@@ -100,6 +101,115 @@ void filter_mode_neon(const VmafPicture *image, int width, int height, uint16_t 
         }
         curr_line = (curr_line + 1 == 3 ? 0 : curr_line + 1);
     }
+}
+
+static const uint16_t lane_numbers[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+
+static inline void add_8(uint16_t *counts, uint16x8_t added, uint16x8_t signs)
+{
+    vst1q_u16(counts, vmlaq_u16(vld1q_u16(counts), added, signs));
+}
+
+/* cambi.c's update_run, 16 windows at a time: a window has as many of the
+ * run's columns as it reaches from the run's left end and from its right one,
+ * but never more than the run or the window has. */
+void cambi_update_run_neon(uint16_t *counts, int first, int last, int pad_size, int width, int sign)
+{
+    const uint16x8_t lanes_lo = vld1q_u16(lane_numbers), lanes_hi = vld1q_u16(lane_numbers + 8);
+    const uint16x8_t step = vdupq_n_u16(16), signs = vdupq_n_u16((uint16_t)sign);
+    const uint16x8_t most = vdupq_n_u16((uint16_t)MIN(last - first + 1, 2 * pad_size + 1));
+    const int end = MIN(last + pad_size + 1, width);
+    int col = MAX(first - pad_size, 0);
+    const uint16x8_t left = vdupq_n_u16((uint16_t)(col - (first - pad_size) + 1));
+    const uint16x8_t right = vdupq_n_u16((uint16_t)(last + pad_size + 1 - col));
+    uint16x8_t left_lo = vaddq_u16(left, lanes_lo), left_hi = vaddq_u16(left, lanes_hi);
+    uint16x8_t right_lo = vsubq_u16(right, lanes_lo), right_hi = vsubq_u16(right, lanes_hi);
+    for (; end - col > 16; col += 16) {
+        add_8(&counts[col], vminq_u16(vminq_u16(left_lo, right_lo), most), signs);
+        add_8(&counts[col + 8], vminq_u16(vminq_u16(left_hi, right_hi), most), signs);
+        left_lo = vaddq_u16(left_lo, step);
+        left_hi = vaddq_u16(left_hi, step);
+        right_lo = vsubq_u16(right_lo, step);
+        right_hi = vsubq_u16(right_hi, step);
+    }
+    /* the last 1 to 16 windows, nothing from column `end` on */
+    const uint16x8_t n = vdupq_n_u16((uint16_t)(end - col));
+    const uint16x8_t lo = vminq_u16(vminq_u16(left_lo, right_lo), most);
+    const uint16x8_t hi = vminq_u16(vminq_u16(left_hi, right_hi), most);
+    add_8(&counts[col], vandq_u16(lo, vcltq_u16(lanes_lo, n)), signs);
+    add_8(&counts[col + 8], vandq_u16(hi, vcltq_u16(lanes_hi, n)), signs);
+}
+
+/* cambi.c's histogram_row of 8 pixels: all ones is CAMBI_NO_VALUE */
+static inline uint16x8_t histogram_rows(const uint16_t *image, const uint16_t *mask,
+                                        uint16x8_t v_band_base, uint16x8_t v_band_size)
+{
+    const uint16x8_t rows = vsubq_u16(vld1q_u16(image), v_band_base);
+    /* vornq_u16(a, b) = a | ~b */
+    return vornq_u16(rows, vtstq_u16(vld1q_u16(mask), vcltq_u16(rows, v_band_size)));
+}
+
+/* A bit (of four) for each of 16 columns whose row is not the one before's;
+ * `before` is the 8 columns before. */
+static inline uint64_t run_starts(uint16x8x2_t rows, uint16x8_t before)
+{
+    const uint16x8_t same_lo = vceqq_u16(rows.val[0], vextq_u16(before, rows.val[0], 7));
+    const uint16x8_t same_hi = vceqq_u16(rows.val[1], vextq_u16(rows.val[0], rows.val[1], 7));
+    const uint8x16_t same = vuzp1q_u8(vreinterpretq_u8_u16(same_lo), vreinterpretq_u8_u16(same_hi));
+    const uint8x8_t bits = vshrn_n_u16(vreinterpretq_u16_u8(same), 4);
+    return ~vget_lane_u64(vreinterpret_u64_u8(bits), 0) & 0x1111111111111111;
+}
+
+/* Goes on with the run over 16 columns from j on, and updates the histograms
+ * with those that end there. */
+static inline void continue_runs(CambiRun *run, uint16x8x2_t rows, uint64_t starts, int j,
+                                 uint16_t *histograms, int width, uint16_t pad_size, int sign)
+{
+    uint16_t row[16];
+    vst1q_u16(row, rows.val[0]);
+    vst1q_u16(row + 8, rows.val[1]);
+    for (; starts; starts &= starts - 1) {
+        const int k = __builtin_ctzll(starts) >> 2;
+        cambi_continue_run(run, row[k], j + k, histograms, width, pad_size, sign, cambi_update_run_neon);
+    }
+}
+
+/* cambi.c's update_histograms: it looks at 16 columns at once and stops only
+ * where a run starts. */
+void cambi_update_histograms_neon(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
+                                  int leaving, int entering, int width, ptrdiff_t stride,
+                                  uint16_t pad_size, uint16_t v_band_base, uint16_t v_band_size)
+{
+    const uint16x8_t base = vdupq_n_u16(v_band_base), size = vdupq_n_u16(v_band_size);
+    const uint16x8_t no_values = vdupq_n_u16(CAMBI_NO_VALUE);
+    CambiRun removed = { CAMBI_NO_VALUE, 0 }, added = { CAMBI_NO_VALUE, 0 };
+    uint16x8_t removed_before = no_values, added_before = no_values;
+    for (int j = 0; j < width; j += 16) {
+        uint16x8x2_t old_rows = { { no_values, no_values } }, new_rows = old_rows;
+        for (int i = 0; i < 2; i++) {
+            const int col = j + 8 * i;
+            if (leaving != CAMBI_NO_ROW)
+                old_rows.val[i] = histogram_rows(&image[leaving * stride + col], &mask[leaving * stride + col], base, size);
+            if (entering != CAMBI_NO_ROW)
+                new_rows.val[i] = histogram_rows(&image[entering * stride + col], &mask[entering * stride + col], base, size);
+            uint16x8_t unchanged = vceqq_u16(old_rows.val[i], new_rows.val[i]);
+            if (width - j < 16)  /* nothing from column `width` on */
+                unchanged = vorrq_u16(unchanged, vcgeq_u16(vld1q_u16(lane_numbers + 8 * i),
+                                                           vdupq_n_u16((uint16_t)(width - j))));
+            old_rows.val[i] = vorrq_u16(old_rows.val[i], unchanged);
+            new_rows.val[i] = vorrq_u16(new_rows.val[i], unchanged);
+        }
+        const uint64_t removed_starts = run_starts(old_rows, removed_before);
+        const uint64_t added_starts = run_starts(new_rows, added_before);
+        removed_before = old_rows.val[1];
+        added_before = new_rows.val[1];
+        if (removed_starts)
+            continue_runs(&removed, old_rows, removed_starts, j, histograms, width, pad_size, -1);
+        if (added_starts)
+            continue_runs(&added, new_rows, added_starts, j, histograms, width, pad_size, 1);
+    }
+    cambi_continue_run(&removed, CAMBI_NO_VALUE, width, histograms, width, pad_size, -1, cambi_update_run_neon);
+    cambi_continue_run(&added, CAMBI_NO_VALUE, width, histograms, width, pad_size, 1, cambi_update_run_neon);
 }
 
 /* base[idx] of the 4 lanes, one lane at a time */

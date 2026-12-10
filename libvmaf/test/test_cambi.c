@@ -439,22 +439,27 @@ static unsigned run_random(unsigned *state)
     return *state >> 8;
 }
 
-/* The AVX2 search for runs counts what plain C does, with every row of the
+/* The SIMD search for runs counts what plain C does, with every row of the
  * windows: rows of runs of 1 to 40 columns, a third of them as in the first
  * row, with masked columns and values on both sides of the band. */
 static char *test_update_histograms()
 {
-#if ARCH_X86
     static const int widths[] = { 5, 16, 31, 48, 100, 127 };
     enum { STRIDE = 128, BAND_BASE = 100, BAND_SIZE = 6, SIZE = 127 * BAND_SIZE + CAMBI_HISTOGRAM_SPARE };
     uint16_t image[2 * STRIDE], mask[2 * STRIDE], expected[SIZE], counts[SIZE];
     unsigned state = 1;
     vmaf_init_cpu();
-    if (!(vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2)) return NULL;
+    VmafHistogramUpdater simd = NULL;
+#if ARCH_X86
+    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2) simd = cambi_update_histograms_avx2;
+#elif ARCH_AARCH64
+    if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) simd = cambi_update_histograms_neon;
+#endif
+    if (!simd) return NULL;
     for (int n = 0; n < 3000; n++) {
         for (int row = 0; row < 2; row++) {
             for (int j = 0; j < STRIDE;) {
-                const int end = MIN(j + 1 + (int)(run_random(&state) % 40), STRIDE);
+                const int length = 1 + run_random(&state) % 40, end = MIN(j + length, STRIDE);
                 const int value = BAND_BASE - 2 + run_random(&state) % (BAND_SIZE + 4);
                 const int masked = run_random(&state) % 4 == 0, as_above = row && run_random(&state) % 3 == 0;
                 for (; j < end; j++) {
@@ -468,10 +473,9 @@ static char *test_update_histograms()
         for (int i = 0; i < SIZE; i++)
             counts[i] = expected[i] = run_random(&state);
         update_histograms(expected, image, mask, leaving, entering, width, STRIDE, pad_size, BAND_BASE, BAND_SIZE);
-        cambi_update_histograms_avx2(counts, image, mask, leaving, entering, width, STRIDE, pad_size, BAND_BASE, BAND_SIZE);
-        mu_assert("cambi_update_histograms_avx2 is not update_histograms", !memcmp(counts, expected, sizeof(counts)));
+        simd(counts, image, mask, leaving, entering, width, STRIDE, pad_size, BAND_BASE, BAND_SIZE);
+        mu_assert("the SIMD update_histograms is not update_histograms", !memcmp(counts, expected, sizeof(counts)));
     }
-#endif
     return NULL;
 }
 
@@ -581,10 +585,12 @@ static char *test_update_run()
     uint16_t start[MAX_WIDTH + CAMBI_HISTOGRAM_SPARE], expected[MAX_WIDTH + CAMBI_HISTOGRAM_SPARE];
     uint16_t counts[MAX_WIDTH + CAMBI_HISTOGRAM_SPARE];
     unsigned state = 1;
-    int simd = 0;
+    VmafRunUpdater simd = NULL;
     vmaf_init_cpu();
 #if ARCH_X86
-    simd = !!(vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2);
+    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2) simd = cambi_update_run_avx2;
+#elif ARCH_AARCH64
+    if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) simd = cambi_update_run_neon;
 #endif
     for (int n = 0; n < 4000; n++) {
         const int width = widths[run_random(&state) % 8], pad_size = pad_sizes[run_random(&state) % 6];
@@ -600,15 +606,12 @@ static char *test_update_run()
         memcpy(counts, start, size);
         update_run(counts, first, last, pad_size, width, sign);
         mu_assert("update_run is not its columns one by one", !memcmp(counts, expected, size));
-#if ARCH_X86
         if (simd) {
             memcpy(counts, start, size);
-            cambi_update_run_avx2(counts, first, last, pad_size, width, sign);
-            mu_assert("cambi_update_run_avx2 is not its columns one by one", !memcmp(counts, expected, size));
+            simd(counts, first, last, pad_size, width, sign);
+            mu_assert("the SIMD update_run is not its columns one by one", !memcmp(counts, expected, size));
         }
-#endif
     }
-    (void) simd;
     return NULL;
 }
 
