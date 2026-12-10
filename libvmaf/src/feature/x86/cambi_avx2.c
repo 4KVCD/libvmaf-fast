@@ -116,30 +116,29 @@ void filter_mode_avx2(const VmafPicture *image, int width, int height, uint16_t 
     }
 }
 
-void cambi_increment_range_avx2(uint16_t *arr, int left, int right) {
-    __m256i val_vector = _mm256_set1_epi16(1);
-    int col = left;
-    for (; col + 15 < right; col += 16) {
-        __m256i data = _mm256_loadu_si256((__m256i*) &arr[col]);
-        data = _mm256_add_epi16(data, val_vector);
-        _mm256_storeu_si256((__m256i*) &arr[col], data);
+// cambi.c's update_run, 16 windows at a time.
+void cambi_update_run_avx2(uint16_t *counts, int first, int last, int pad_size, int width, int sign) {
+    static const uint16_t first_lanes[32] = {
+        0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+        0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+    };
+    const __m256i lanes = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m256i step = _mm256_set1_epi16(16);
+    const __m256i signs = _mm256_set1_epi16((short)sign);
+    const __m256i most = _mm256_set1_epi16((short)MIN(last - first + 1, 2 * pad_size + 1));
+    const int end = MIN(last + pad_size + 1, width);
+    int col = MAX(first - pad_size, 0);
+    __m256i from_left = _mm256_add_epi16(_mm256_set1_epi16((short)(col - (first - pad_size) + 1)), lanes);
+    __m256i from_right = _mm256_sub_epi16(_mm256_set1_epi16((short)(last + pad_size + 1 - col)), lanes);
+    for (; col < end; col += 16) {
+        __m256i added = _mm256_min_epu16(_mm256_min_epu16(from_left, from_right), most);
+        if (end - col < 16)  // nothing from column `end` on
+            added = _mm256_and_si256(added, _mm256_loadu_si256((const __m256i*)&first_lanes[16 - (end - col)]));
+        const __m256i data = _mm256_loadu_si256((const __m256i*)&counts[col]);
+        _mm256_storeu_si256((__m256i*)&counts[col], _mm256_add_epi16(data, _mm256_sign_epi16(added, signs)));
+        from_left = _mm256_add_epi16(from_left, step);
+        from_right = _mm256_sub_epi16(from_right, step);
     }
-    for (; col < right; col++) {
-        arr[col]++;
-    } 
-}
-
-void cambi_decrement_range_avx2(uint16_t *arr, int left, int right) {
-    __m256i val_vector = _mm256_set1_epi16(1);
-    int col = left;
-    for (; col + 15 < right; col += 16) {
-        __m256i data = _mm256_loadu_si256((__m256i*) &arr[col]);
-        data = _mm256_sub_epi16(data, val_vector);
-        _mm256_storeu_si256((__m256i*) &arr[col], data);
-    }
-    for (; col < right; col++) {
-        arr[col]--;
-    } 
 }
 
 void calculate_c_values_row_avx2(
@@ -326,68 +325,8 @@ void calculate_c_values_avx2(VmafPicture *pic, const VmafPicture *mask_pic,
                              float *c_values, uint16_t *histograms, uint16_t window_size,
                              const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
                              const int *diff_weights, const int *all_diffs, int width, int height) {
-    uint16_t pad_size = window_size >> 1;
-
-    int v_lo_signed = (int)vlt_luma - 3 * (int)num_diffs + 1;
-    uint16_t v_band_base = v_lo_signed > 0 ? (uint16_t)v_lo_signed : 0;
-    uint16_t v_band_size = tvi_for_diff[num_diffs - 1] + 1 - v_band_base;
-
-    uint16_t *image = pic->data[0];
-    uint16_t *mask = mask_pic->data[0];
-    ptrdiff_t stride = pic->stride[0] >> 1;
-
-    /* c_values is not cleared: the row function writes every column */
-    memset(histograms, 0, width * v_band_size * sizeof(uint16_t));
-
-    for (int i = 0; i < pad_size; i++) {
-        for (int j = 0; j < pad_size; j++) {
-            update_histogram_add_edge_first_pass(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-        }
-        for (int j = pad_size; j < width - pad_size - 1; j++) {
-            update_histogram_add_first_pass(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-        }
-        for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++) {
-            update_histogram_add_edge_first_pass(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-        }
-    }
-
-    for (int i = 0; i < pad_size + 1; i++) {
-        if (i + pad_size < height) {
-            for (int j = 0; j < pad_size; j++) {
-                update_histogram_add_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-            }
-            for (int j = pad_size; j < width - pad_size - 1; j++) {
-                update_histogram_add(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-            }
-            for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++) {
-                update_histogram_add_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-            }
-        }
-        calculate_c_values_row_avx2(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
-    }
-    for (int i = pad_size + 1; i < height - pad_size; i++) {
-        for (int j = 0; j < pad_size; j++)
-            uh_slide_edge(histograms, image, mask, i, j, width, stride, pad_size, v_band_base, v_band_size, cambi_increment_range_avx2, cambi_decrement_range_avx2);
-        for (int j = pad_size; j < width - pad_size - 1; j++)
-            uh_slide(histograms, image, mask, i, j, width, stride, pad_size, v_band_base, v_band_size, cambi_increment_range_avx2, cambi_decrement_range_avx2);
-        for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++)
-            uh_slide_edge(histograms, image, mask, i, j, width, stride, pad_size, v_band_base, v_band_size, cambi_increment_range_avx2, cambi_decrement_range_avx2);
-        calculate_c_values_row_avx2(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
-    }
-    for (int i = height - pad_size; i < height; i++) {
-        if (i - pad_size - 1 >= 0) {
-            for (int j = 0; j < pad_size; j++) {
-                update_histogram_subtract_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_decrement_range_avx2);
-            }
-            for (int j = pad_size; j < width - pad_size - 1; j++) {
-                update_histogram_subtract(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_decrement_range_avx2);
-            }
-            for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++) {
-                update_histogram_subtract_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_decrement_range_avx2);
-            }
-        }
-        calculate_c_values_row_avx2(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
-    }
+    cambi_c_values_pass(pic, mask_pic, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
+                        diff_weights, all_diffs, width, height, calculate_c_values_row_avx2, cambi_update_run_avx2);
 }
 
 static inline __m256i inclusive_prefix_epi32(__m256i x) {

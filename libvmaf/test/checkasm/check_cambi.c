@@ -463,9 +463,9 @@ static void check_calculate_c_values(void)
         // not a value it makes: every column has to be written
         memset(c_values_a, 0xFF, (size_t) w * h * sizeof(float));
         uint16_t *hist_c =
-            malloc((size_t) w * v_band_size * sizeof(uint16_t));
+            malloc(((size_t) w * v_band_size + CAMBI_HISTOGRAM_SPARE) * sizeof(uint16_t));
         uint16_t *hist_a =
-            malloc((size_t) w * v_band_size * sizeof(uint16_t));
+            malloc(((size_t) w * v_band_size + CAMBI_HISTOGRAM_SPARE) * sizeof(uint16_t));
 
         checkasm_call_ref(&pic, &mask_pic, c_values_c, hist_c, window_size,
                            num_diffs, tvi_for_diff, vlt_luma, diff_weights,

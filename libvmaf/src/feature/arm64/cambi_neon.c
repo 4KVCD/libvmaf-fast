@@ -18,7 +18,7 @@
 
 /*
  * libvmaf-fast's NEON code for CAMBI's kernels, each the scalar code of
- * cambi.c lane by lane (x86/cambi_avx2.c is upstream's AVX2 of the same).
+ * cambi.c lane by lane (x86/cambi_avx2.c has the AVX2 ones).
  * All but the c-values are integer work. A c-value is the largest of a few
  * float products, each one IEEE multiply of the same two floats as the
  * scalar code's, so the same float; NEON has no gather, so the histogram
@@ -100,26 +100,6 @@ void filter_mode_neon(const VmafPicture *image, int width, int height, uint16_t 
         }
         curr_line = (curr_line + 1 == 3 ? 0 : curr_line + 1);
     }
-}
-
-void cambi_increment_range_neon(uint16_t *arr, int left, int right)
-{
-    const uint16x8_t one = vdupq_n_u16(1);
-    int col = left;
-    for (; col + 8 <= right; col += 8)
-        vst1q_u16(&arr[col], vaddq_u16(vld1q_u16(&arr[col]), one));
-    for (; col < right; col++)
-        arr[col]++;
-}
-
-void cambi_decrement_range_neon(uint16_t *arr, int left, int right)
-{
-    const uint16x8_t one = vdupq_n_u16(1);
-    int col = left;
-    for (; col + 8 <= right; col += 8)
-        vst1q_u16(&arr[col], vsubq_u16(vld1q_u16(&arr[col]), one));
-    for (; col < right; col++)
-        arr[col]--;
 }
 
 /* 1 where a sample equals its right neighbour and (except on the last row)

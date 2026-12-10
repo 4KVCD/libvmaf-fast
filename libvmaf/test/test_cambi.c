@@ -386,7 +386,7 @@ static char *test_calculate_c_values()
     uint16_t vlt_luma = 0;
     uint16_t window_size = 3;
     const uint16_t num_diffs = 4;
-    uint16_t histograms[4*1032];
+    uint16_t histograms[4*1032 + CAMBI_HISTOGRAM_SPARE];
 
     uint16_t *diffs_to_consider = NULL;
     int *diff_weights = NULL;
@@ -414,7 +414,7 @@ static char *test_calculate_c_values()
     err |= get_sample_image_8x8(&mask_8x8, 1);
     mu_assert("test_calculate_c_values alloc #4 error", !err);
     window_size = 9;
-    uint16_t histograms_8x8[8*1032];
+    uint16_t histograms_8x8[8*1032 + CAMBI_HISTOGRAM_SPARE];
     calculate_c_values(&input_8x8, &mask_8x8, combined_c_values_8x8, histograms_8x8,
                        window_size, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, 8, 8);
 
@@ -466,21 +466,52 @@ static char *test_c_value_pixel()
     return NULL;
 }
 
-static char *test_update_range()
+static unsigned run_random(unsigned *state)
 {
-    uint16_t arr[15] = {5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5};
-    increment_range(arr, 5, 10);
-    mu_assert("increment_range i=5", arr[5] == 6);
-    mu_assert("increment_range i=7", arr[7] == 6);
-    mu_assert("increment_range i=9", arr[9] == 6);
-    mu_assert("increment_range i=10", arr[10] == 5);
+    *state = *state * 1103515245u + 12345u;
+    return *state >> 8;
+}
 
-    decrement_range(arr, 2, 6);
-    mu_assert("decrement_range i=2", arr[2] == 4);
-    mu_assert("decrement_range i=4", arr[4] == 4);
-    mu_assert("decrement_range i=5", arr[5] == 5);
-    mu_assert("decrement_range i=8", arr[8] == 6);
-
+/* A run's update is each of its columns counted alone in the windows that
+ * reach it, at the picture's edges too, and nothing past the last of them:
+ * runs of 1 to 200 columns, also longer than the window, in pictures also
+ * narrower than it. */
+static char *test_update_run()
+{
+    static const int widths[] = { 1, 7, 16, 17, 33, 64, 250, 333 };
+    static const int pad_sizes[] = { 1, 4, 8, 16, 29, 32 };
+    enum { MAX_WIDTH = 333 };
+    uint16_t start[MAX_WIDTH + CAMBI_HISTOGRAM_SPARE], expected[MAX_WIDTH + CAMBI_HISTOGRAM_SPARE];
+    uint16_t counts[MAX_WIDTH + CAMBI_HISTOGRAM_SPARE];
+    unsigned state = 1;
+    int simd = 0;
+    vmaf_init_cpu();
+#if ARCH_X86
+    simd = !!(vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2);
+#endif
+    for (int n = 0; n < 4000; n++) {
+        const int width = widths[run_random(&state) % 8], pad_size = pad_sizes[run_random(&state) % 6];
+        const int cols = MAX(width, pad_size);
+        const int first = run_random(&state) % cols, last = MIN(first + n % 200, cols - 1);
+        const int sign = run_random(&state) % 2 ? 1 : -1;
+        for (int i = 0; i < width + CAMBI_HISTOGRAM_SPARE; i++)
+            expected[i] = start[i] = run_random(&state) % 4 ? run_random(&state) % 70 : run_random(&state);
+        for (int j = first; j <= last; j++)
+            for (int i = MAX(j - pad_size, 0); i < MIN(j + pad_size + 1, width); i++)
+                expected[i] += sign;
+        const size_t size = (width + CAMBI_HISTOGRAM_SPARE) * sizeof(*counts);
+        memcpy(counts, start, size);
+        update_run(counts, first, last, pad_size, width, sign);
+        mu_assert("update_run is not its columns one by one", !memcmp(counts, expected, size));
+#if ARCH_X86
+        if (simd) {
+            memcpy(counts, start, size);
+            cambi_update_run_avx2(counts, first, last, pad_size, width, sign);
+            mu_assert("cambi_update_run_avx2 is not its columns one by one", !memcmp(counts, expected, size));
+        }
+#endif
+    }
+    (void) simd;
     return NULL;
 }
 
@@ -972,7 +1003,7 @@ char *run_tests()
 
     mu_run_test(test_calculate_c_values);
     mu_run_test(test_c_value_pixel);
-    mu_run_test(test_update_range);
+    mu_run_test(test_update_run);
 
     mu_run_test(test_spatial_pooling);
     mu_run_test(test_quick_select);

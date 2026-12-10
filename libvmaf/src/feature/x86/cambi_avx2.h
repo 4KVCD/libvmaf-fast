@@ -33,9 +33,7 @@ void compute_dp_row_avx2(uint32_t *dp_curr, const uint32_t *dp_prev,
 void compute_mask_row_avx2(uint16_t *mask_row, const uint32_t *dp_bottom, const uint32_t *dp_top,
                            int width, int pad_size, uint32_t mask_index);
 
-void cambi_increment_range_avx2(uint16_t *arr, int left, int right);
-
-void cambi_decrement_range_avx2(uint16_t *arr, int left, int right);
+void cambi_update_run_avx2(uint16_t *counts, int first, int last, int pad_size, int width, int sign);
 
 void get_derivative_data_for_row_avx2(const uint16_t *image_data, uint16_t *derivative_buffer, int width, int height, int row, int stride);
 
