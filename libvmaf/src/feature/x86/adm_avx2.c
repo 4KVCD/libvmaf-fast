@@ -2931,10 +2931,49 @@ void adm_dwt2_16_avx2(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer 
     if (half_w_mod16 >= (w + 1) / 2)
         half_w_mod16 = half_w_mod16 - 16 > 1 ? half_w_mod16 - 16 : 1;
 
+    /*
+     * The vertical pass multiplies signed 16-bit numbers: 32768 is taken from
+     * the samples, and put back in one constant with the normalization and the
+     * rounding of the scalar loop. Modulo 2^32, as there for 16-bit samples.
+     */
+    const __m256i sign = _mm256_set1_epi16(INT16_MIN);
+    const __m256i v01_lo = _mm256_set1_epi32((uint16_t)filter_lo[0] | (uint32_t)filter_lo[1] << 16);
+    const __m256i v23_lo = _mm256_set1_epi32((uint16_t)filter_lo[2] | (uint32_t)filter_lo[3] << 16);
+    const __m256i v01_hi = _mm256_set1_epi32((uint16_t)filter_hi[0] | (uint32_t)filter_hi[1] << 16);
+    const __m256i v23_hi = _mm256_set1_epi32((uint16_t)filter_hi[2] | (uint32_t)filter_hi[3] << 16);
+    const __m256i add_lo = _mm256_set1_epi32((int32_t)((uint32_t)dwt2_db2_coeffs_lo_sum * (32768u - add_shift_VP) + add_shift_VP));
+    const __m256i add_hi = _mm256_set1_epi32((int32_t)((uint32_t)dwt2_db2_coeffs_hi_sum * (32768u - add_shift_VP) + add_shift_VP));
+    /* left first, so that the 16 bits the scalar loop keeps are what is packed */
+    const __m128i up = _mm_cvtsi32_si128(16 - shift_VP);
+    const int w_mod16 = w - (w % 16);
+
     for (int i = 0; i < (h + 1) / 2; ++i) {
         /* Vertical pass. */
+        const uint16_t *src0 = src + ind_y[0][i] * src_stride, *src1 = src + ind_y[1][i] * src_stride;
+        const uint16_t *src2 = src + ind_y[2][i] * src_stride, *src3 = src + ind_y[3][i] * src_stride;
 
-        for (int j = 0; j < w; ++j) {
+        for (int j = 0; j < w_mod16; j += 16) {
+            __m256i s0 = _mm256_xor_si256(sign, _mm256_loadu_si256((const __m256i*)(src0 + j)));
+            __m256i s1 = _mm256_xor_si256(sign, _mm256_loadu_si256((const __m256i*)(src1 + j)));
+            __m256i s2 = _mm256_xor_si256(sign, _mm256_loadu_si256((const __m256i*)(src2 + j)));
+            __m256i s3 = _mm256_xor_si256(sign, _mm256_loadu_si256((const __m256i*)(src3 + j)));
+            __m256i s01_l = _mm256_unpacklo_epi16(s0, s1), s01_h = _mm256_unpackhi_epi16(s0, s1);
+            __m256i s23_l = _mm256_unpacklo_epi16(s2, s3), s23_h = _mm256_unpackhi_epi16(s2, s3);
+
+            __m256i lo_l = _mm256_add_epi32(_mm256_madd_epi16(s01_l, v01_lo), _mm256_madd_epi16(s23_l, v23_lo));
+            __m256i lo_h = _mm256_add_epi32(_mm256_madd_epi16(s01_h, v01_lo), _mm256_madd_epi16(s23_h, v23_lo));
+            lo_l = _mm256_srai_epi32(_mm256_sll_epi32(_mm256_add_epi32(lo_l, add_lo), up), 16);
+            lo_h = _mm256_srai_epi32(_mm256_sll_epi32(_mm256_add_epi32(lo_h, add_lo), up), 16);
+            _mm256_storeu_si256((__m256i*)(tmplo + j), _mm256_packs_epi32(lo_l, lo_h));
+
+            __m256i hi_l = _mm256_add_epi32(_mm256_madd_epi16(s01_l, v01_hi), _mm256_madd_epi16(s23_l, v23_hi));
+            __m256i hi_h = _mm256_add_epi32(_mm256_madd_epi16(s01_h, v01_hi), _mm256_madd_epi16(s23_h, v23_hi));
+            hi_l = _mm256_srai_epi32(_mm256_sll_epi32(_mm256_add_epi32(hi_l, add_hi), up), 16);
+            hi_h = _mm256_srai_epi32(_mm256_sll_epi32(_mm256_add_epi32(hi_h, add_hi), up), 16);
+            _mm256_storeu_si256((__m256i*)(tmphi + j), _mm256_packs_epi32(hi_l, hi_h));
+        }
+
+        for (int j = w_mod16; j < w; ++j) {
             uint16_t u_s0 = src[ind_y[0][i] * src_stride + j];
             uint16_t u_s1 = src[ind_y[1][i] * src_stride + j];
             uint16_t u_s2 = src[ind_y[2][i] * src_stride + j];

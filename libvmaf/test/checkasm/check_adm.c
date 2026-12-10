@@ -401,28 +401,31 @@ static void check_adm_dwt2(void)
         {
             checkasm_declare(void, const uint8_t *, const adm_dwt_band_t *,
                               AdmBuffer *, int, int, int, int, int);
+            static const int depths[] = { 12, 16, 10 };
             uint16_t *src = malloc((size_t) h * w * sizeof(uint16_t));
-            for (int i2 = 0; i2 < h * w; i2++)
-                src[i2] = (uint16_t) checkasm_rand_uint32() & 0x3ff;
 
             if (checkasm_check_func(get_dwt2_16(checkasm_get_cpu_flags()),
                                      "adm_dwt2_16_%dx%d", w, h))
             {
-                checkasm_call_ref((const uint8_t *) src, &buf.ref_dwt2, &buf,
-                                   w, h, w,
-                                   dst_stride, 10);
-                checkasm_call_new((const uint8_t *) src, &buf.dis_dwt2, &buf,
-                                   w, h, w,
-                                   dst_stride, 10);
+                for (size_t d = 0; d < sizeof(depths) / sizeof(*depths); d++) {
+                    const unsigned top = (1u << depths[d]) - 1;
+                    for (int i2 = 0; i2 < h * w; i2++)
+                        src[i2] = (uint16_t) (checkasm_rand_uint32() & top);
 
-                check2d_band(buf.ref_dwt2.band_a, buf.dis_dwt2.band_a,
-                             w_half, h_half, dst_stride, "band_a");
-                check2d_band(buf.ref_dwt2.band_h, buf.dis_dwt2.band_h,
-                             w_half, h_half, dst_stride, "band_h");
-                check2d_band(buf.ref_dwt2.band_v, buf.dis_dwt2.band_v,
-                             w_half, h_half, dst_stride, "band_v");
-                check2d_band(buf.ref_dwt2.band_d, buf.dis_dwt2.band_d,
-                             w_half, h_half, dst_stride, "band_d");
+                    checkasm_call_ref((const uint8_t *) src, &buf.ref_dwt2,
+                                       &buf, w, h, w, dst_stride, depths[d]);
+                    checkasm_call_new((const uint8_t *) src, &buf.dis_dwt2,
+                                       &buf, w, h, w, dst_stride, depths[d]);
+
+                    check2d_band(buf.ref_dwt2.band_a, buf.dis_dwt2.band_a,
+                                 w_half, h_half, dst_stride, "band_a");
+                    check2d_band(buf.ref_dwt2.band_h, buf.dis_dwt2.band_h,
+                                 w_half, h_half, dst_stride, "band_h");
+                    check2d_band(buf.ref_dwt2.band_v, buf.dis_dwt2.band_v,
+                                 w_half, h_half, dst_stride, "band_v");
+                    check2d_band(buf.ref_dwt2.band_d, buf.dis_dwt2.band_d,
+                                 w_half, h_half, dst_stride, "band_d");
+                }
 
                 checkasm_bench_new((const uint8_t *) src, &buf.dis_dwt2, &buf,
                                     w, h, w,

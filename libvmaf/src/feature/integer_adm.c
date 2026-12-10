@@ -37,8 +37,17 @@
 
 #define MAX(x, y) (((x) > (y)) ? (x) : (y))
 
+/*
+ * libvmaf-fast: the part of a scale's input that is transformed. The scores are made of the
+ * middle of the bands: at each side, ADM_BORDER_FACTOR of them is left out.
+ */
+typedef struct AdmRegion {
+    int x, y, w, h;
+} AdmRegion;
+
 typedef struct AdmState {
     AdmBuffer buf;
+    AdmRegion region[4];
     bool debug;
     bool adm_skip_aim;
     bool adm_skip_scale0;
@@ -2377,6 +2386,97 @@ static void i16_to_i32(adm_dwt_band_t *src, i4_adm_dwt_band_t *dst,
     }
 }
 
+/*
+ * libvmaf-fast, down to adm_region_view(): which part of a scale's input the
+ * scores need, and the buffers as the transform of that part sees them.
+ */
+
+/* Some of a band's columns, or rows: from `from` to `to` - 1 */
+typedef struct AdmSpan {
+    int from, to;
+} AdmSpan;
+
+/* What adm_decouple() and adm_csf() read of a band; the sums read less */
+static AdmSpan adm_scored_span(int size)
+{
+    const int from = MAX((int)(size * ADM_BORDER_FACTOR - 0.5 - 1), 0);
+    return (AdmSpan) { from, MIN(size - from + 2, size) };
+}
+
+/*
+ * The input, `size` long, to transform for `bands`. A coefficient i is made of
+ * the samples 2 * i - 1 to 2 * i + 2. The first and the last of a transform read
+ * mirrored samples instead, so it starts one early and ends one late, unless
+ * there the picture ends as well.
+ */
+static AdmSpan adm_input_span(AdmSpan bands, int size)
+{
+    const int from = MAX(2 * (bands.from - 1), 0);
+    return (AdmSpan) { from, MIN(2 * (bands.to + 1), size) };
+}
+
+/*
+ * `input` made longer until the SIMD code, which takes up to 32 columns at
+ * once, has none left over, if the picture has room for it: so never more than
+ * with the whole picture. Nothing reads the coefficients this adds.
+ */
+static AdmSpan adm_whole_blocks(AdmSpan input, int size)
+{
+    const int length = (input.to - input.from + 31) / 32 * 32;
+    const int beyond = input.from + length - size;
+    if (beyond <= 0) return (AdmSpan) { input.from, input.from + length };
+    return (AdmSpan) { MAX(input.from - beyond, 0) / 2 * 2, size };
+}
+
+static void adm_regions_init(AdmRegion region[4], int w, int h)
+{
+    int width[5] = { w }, height[5] = { h };  /* of the scales' inputs */
+    for (int scale = 0; scale < 4; ++scale) {
+        width[scale + 1] = (width[scale] + 1) / 2;
+        height[scale + 1] = (height[scale] + 1) / 2;
+    }
+
+    AdmSpan x = { w, 0 }, y = { h, 0 };  /* what the scale after needs */
+    for (int scale = 3; scale >= 0; --scale) {
+        const AdmSpan scored_x = adm_scored_span(width[scale + 1]);
+        const AdmSpan scored_y = adm_scored_span(height[scale + 1]);
+        x = (AdmSpan) { MIN(x.from, scored_x.from), MAX(x.to, scored_x.to) };
+        y = (AdmSpan) { MIN(y.from, scored_y.from), MAX(y.to, scored_y.to) };
+        x = adm_input_span(x, width[scale]);
+        y = adm_input_span(y, height[scale]);
+        const AdmSpan columns = adm_whole_blocks(x, width[scale]);
+        region[scale] = (AdmRegion) { columns.from, y.from, columns.to - columns.from, y.to - y.from };
+    }
+}
+
+static void shift_bands(adm_dwt_band_t *band, i4_adm_dwt_band_t *i4_band,
+                        ptrdiff_t offset)
+{
+    band->band_a += offset;
+    band->band_h += offset;
+    band->band_v += offset;
+    band->band_d += offset;
+    i4_band->band_a += offset;
+    i4_band->band_h += offset;
+    i4_band->band_v += offset;
+    i4_band->band_d += offset;
+}
+
+/*
+ * `buf` as the transform of `region` sees it, as if the region were a picture:
+ * the bands begin where its coefficients belong.
+ */
+static AdmBuffer adm_region_view(const AdmBuffer *buf, const AdmRegion *region,
+                                 ptrdiff_t stride)
+{
+    AdmBuffer view = *buf;
+    const ptrdiff_t offset = region->y / 2 * stride + region->x / 2;
+    shift_bands(&view.ref_dwt2, &view.i4_ref_dwt2, offset);
+    shift_bands(&view.dis_dwt2, &view.i4_dis_dwt2, offset);
+    dwt2_src_indices_filt(view.ind_y, view.ind_x, region->w, region->h);
+    return view;
+}
+
 void adm_dwt2_8(const uint8_t *src, const adm_dwt_band_t *dst,
                        AdmBuffer *buf, int w, int h, int src_stride,
                        int dst_stride)
@@ -2905,60 +3005,40 @@ void integer_compute_adm(AdmState *s, VmafPicture *ref_pic, VmafPicture *dis_pic
     double aim_num[2] = { 0, 0 };
 
     for (unsigned scale = 0; scale < 4; ++scale) {
-        dwt2_src_indices_filt(buf->ind_y, buf->ind_x, w, h);
+        const AdmRegion *region = &s->region[scale];
+        const ptrdiff_t ref_offset = region->y * (ptrdiff_t)curr_ref_stride + region->x;
+        const ptrdiff_t dis_offset = region->y * (ptrdiff_t)curr_dis_stride + region->x;
+        AdmBuffer view = adm_region_view(buf, region, buf_stride);
 
         // DWT (and decouple) once per scale -- view-distance-independent.
+        // libvmaf-fast: the transforms get the region. The sizes from here on
+        // are the whole band's.
+        w = (w + 1) / 2;
+        h = (h + 1) / 2;
         if (scale == 0) {
-            if (adm_skip_scale0) {
-                // skip scale 0 by downsampling by 2 using low-pass filters in DWT2
-                if (ref_pic->bpc == 8) {
-                    adm_dwt2_8_lo(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                            curr_ref_stride, buf_stride);
-                    adm_dwt2_8_lo(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                            curr_dis_stride, buf_stride);
-                }
-                else {
-                    adm_dwt2_16_lo(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                                curr_ref_stride, buf_stride, ref_pic->bpc);
-                    adm_dwt2_16_lo(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                                curr_dis_stride, buf_stride, dis_pic->bpc);
-                }
-
-                i16_to_i32(&buf->ref_dwt2, &buf->i4_ref_dwt2, w, h, buf_stride);
-                i16_to_i32(&buf->dis_dwt2, &buf->i4_dis_dwt2, w, h, buf_stride);
-
-                w = (w + 1) / 2;
-                h = (h + 1) / 2;
+            if (ref_pic->bpc == 8) {
+                s->dwt2_8((const uint8_t *)ref_pic->data[0] + ref_offset, &view.ref_dwt2,
+                          &view, region->w, region->h, curr_ref_stride, buf_stride);
+                s->dwt2_8((const uint8_t *)dis_pic->data[0] + dis_offset, &view.dis_dwt2,
+                          &view, region->w, region->h, curr_dis_stride, buf_stride);
             }
             else {
-                if (ref_pic->bpc == 8) {
-                    s->dwt2_8(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                              curr_ref_stride, buf_stride);
-                    s->dwt2_8(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                              curr_dis_stride, buf_stride);
-                }
-                else {
-                    s->dwt2_16(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                                curr_ref_stride, buf_stride, ref_pic->bpc);
-                    s->dwt2_16(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                                curr_dis_stride, buf_stride, dis_pic->bpc);
-                }
-
-                i16_to_i32(&buf->ref_dwt2, &buf->i4_ref_dwt2, w, h, buf_stride);
-                i16_to_i32(&buf->dis_dwt2, &buf->i4_dis_dwt2, w, h, buf_stride);
-
-                w = (w + 1) / 2;
-                h = (h + 1) / 2;
-
-                s->adm_decouple(buf, w, h, buf_stride, adm_enhn_gain_limit, div_lookup);
+                s->dwt2_16((const uint16_t *)ref_pic->data[0] + ref_offset, &view.ref_dwt2,
+                           &view, region->w, region->h, curr_ref_stride, buf_stride, ref_pic->bpc);
+                s->dwt2_16((const uint16_t *)dis_pic->data[0] + dis_offset, &view.dis_dwt2,
+                           &view, region->w, region->h, curr_dis_stride, buf_stride, dis_pic->bpc);
             }
+
+            i16_to_i32(&view.ref_dwt2, &view.i4_ref_dwt2, region->w, region->h, buf_stride);
+            i16_to_i32(&view.dis_dwt2, &view.i4_dis_dwt2, region->w, region->h, buf_stride);
+
+            if (!adm_skip_scale0)
+                s->adm_decouple(buf, w, h, buf_stride, adm_enhn_gain_limit, div_lookup);
         }
         else {
-            s->adm_dwt2_s123_combined(i4_curr_ref_scale, i4_curr_dis_scale, buf, w, h, curr_ref_stride,
-                                   curr_dis_stride, buf_stride, scale);
-
-            w = (w + 1) / 2;
-            h = (h + 1) / 2;
+            s->adm_dwt2_s123_combined(i4_curr_ref_scale + ref_offset, i4_curr_dis_scale + dis_offset,
+                                      &view, region->w, region->h, curr_ref_stride,
+                                      curr_dis_stride, buf_stride, scale);
 
             s->adm_decouple_s123(buf, w, h, buf_stride, adm_enhn_gain_limit, div_lookup);
         }
@@ -3173,6 +3253,8 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     (void) pix_fmt;
     (void) bpc;
 
+    adm_regions_init(s->region, w, h);  // libvmaf-fast
+
     s->dwt2_8 = adm_dwt2_8;
     s->dwt2_16 = adm_dwt2_16;
     s->adm_decouple = adm_decouple;
@@ -3188,7 +3270,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 #if ARCH_X86
     unsigned flags = vmaf_get_cpu_flags();
     if (flags & VMAF_X86_CPU_FLAG_AVX2) {
-        if (!(w % 8)) s->dwt2_8 = adm_dwt2_8_avx2;
+        if (!(s->region[0].w % 8)) s->dwt2_8 = adm_dwt2_8_avx2;
         s->dwt2_16 = adm_dwt2_16_avx2;
         s->adm_decouple = adm_decouple_avx2;
         s->adm_decouple_s123 = adm_decouple_s123_avx2;
@@ -3218,7 +3300,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 #elif ARCH_AARCH64
     unsigned flags = vmaf_get_cpu_flags();
     if (flags & VMAF_ARM_CPU_FLAG_NEON) {
-        if (!(w % 8)) s->dwt2_8 = adm_dwt2_8_neon;
+        if (!(s->region[0].w % 8)) s->dwt2_8 = adm_dwt2_8_neon;
         s->adm_decouple = adm_decouple_neon;
         s->adm_cm = adm_cm_neon;
         s->i4_adm_cm = i4_adm_cm_neon;
@@ -3226,6 +3308,14 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         s->adm_dwt2_s123_combined = adm_dwt2_s123_combined_neon;
     }
 #endif
+
+    // libvmaf-fast: without scale 0, its transform only halves the picture: of
+    // the bands, band_a alone is read. SIMD code for all four is faster than C
+    // for one.
+    if (s->adm_skip_scale0) {
+        if (s->dwt2_8 == adm_dwt2_8) s->dwt2_8 = adm_dwt2_8_lo;
+        if (s->dwt2_16 == adm_dwt2_16) s->dwt2_16 = adm_dwt2_16_lo;
+    }
 
     if (adm_buffer_alloc(&s->buf, w, h)) goto fail;
 
