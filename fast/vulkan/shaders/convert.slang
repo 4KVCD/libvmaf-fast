@@ -14,6 +14,8 @@
 //   STEP 4  CONVERT
 //   STEP 5  two resizes, across then down or down then across, as one
 //           (FLOATS: float, else int16)
+//   STEP 6  COLOUR as STEP 3 with UPSAMPLE, and the float resizes of up to
+//           two of its planes (a STEP 5 pair each) in the same pass
 // The plan's samples come out bit for bit as zimg's on the CPU only if every
 // float operation rounds as there: the shader is compiled with NO_CONTRACTION
 // (every multiply and add decorated NoContraction, so none is fused), and
@@ -46,7 +48,7 @@
 [[vk::push_constant]] cbuffer Constants {
     uint step;      // the step record's offset in `plan` (STEP 5: the first step's)
     uint places;    // the offset of the buffers' places: three words each (where, base, stride)
-    uint vertical;  // UPSAMPLE: where the down steps' offsets are in `plan`; STEP 5: the second step's offset
+    uint vertical;  // UPSAMPLE: where the down steps' offsets are in `plan` (then the across steps', then STEP 6's pairs'); STEP 5: the second step's offset
     uint zero;      // 0.0f, from outside so that fma(c, x, +0.0) is not folded into c * x
 };
 
@@ -116,6 +118,7 @@
 [vk::constant_id(29)] const uint kShape25 = 0;
 [vk::constant_id(30)] const uint kShape26 = 0;
 [vk::constant_id(31)] const uint kShape27 = 0;
+[vk::constant_id(32)] const uint kShape28 = 0;
 
 // Word a, b or c by p (0, 1 or 2): a plane's own shape word.
 #define PICK3(p, a, b, c) ((p) == 0u ? (a) : (p) == 1u ? (b) : (c))
@@ -238,8 +241,8 @@ uint half_from_float(float f)
     return sign | q;
 }
 
-#if STEP == 1 || STEP == 2 || STEP == 5 || (STEP == 3 && UPSAMPLE)
-#if STEP == 1 || (STEP == 5 && FLOATS) || STEP == 3
+#if STEP == 1 || STEP == 2 || STEP == 5 || (STEP == 3 && UPSAMPLE) || STEP == 6
+#if STEP == 1 || (STEP == 5 && FLOATS) || STEP == 3 || STEP == 6
 #define RESIZE_FLOATS 1
 #else
 #define RESIZE_FLOATS 0
@@ -351,7 +354,7 @@ uint second_sample(uint x, uint y, uint x0, uint y0, uint lo)
 }
 #endif
 
-#if STEP == 3
+#if STEP == 3 || STEP == 6
 // A colour step's shape: the operations' count and kinds (up to 8), then by
 // plane the read and write kinds and where its input and output are, and
 // with UPSAMPLE its down step's filter width (0: the plane read as planned)
@@ -369,7 +372,7 @@ uint second_sample(uint x, uint y, uint x0, uint y0, uint lo)
 #define ACROSS_READ(p) ((kShape27 >> (9u * (p) + 7u)) & 3u)
 #endif
 
-#if STEP == 3 && UPSAMPLE
+#if (STEP == 3 || STEP == 6) && UPSAMPLE
 // The upsample's resize down made in the colour step (UPSAMPLE,
 // convert_colour_up): where the plan makes a colour step's plane by a float
 // resize across a source plane and then one down into scratch
@@ -415,7 +418,7 @@ uint down_value(uint p, uint d, uint fw, uint read, uint x, uint y)
 }
 #endif
 
-#if STEP == 3
+#if STEP == 3 || STEP == 6
 // Operation k's kind (shape word 1 + k): a choice the driver resolves once
 // the loop over the operations is unrolled.
 uint op_kind(uint k)
@@ -482,7 +485,161 @@ uint3 colour_sample(uint x, uint y, uint index)
 #define OUT_WHERE kShape3
 #endif
 
-#if STEP != 5
+#if STEP == 6
+// The colour step and the float resizes of up to two of its planes, each a
+// pair (STEP 5's: down then across or across then down) that alone reads
+// what the colour step writes there, as one pass (conversion.cpp's
+// plan_colour_down). A workgroup makes a CD_TW x CD_TH tile of the pairs'
+// output: the colour step's samples that the tile's filters reach go into
+// shared memory (each plane's as the colour step would have written it),
+// then the first steps' samples that the tile's second steps read, also in
+// shared memory, then the second steps' from those, each as its step makes
+// it (22 KB of shared memory a workgroup; the host checks the limit). The
+// colour step's other planes are written a sample at a time (to scratch a
+// word a sample: the host keeps them out of 16-bit scratch), each sample by
+// one tile: the tile owns the rows from its first output row's filter's
+// left to the next tile's (the first tile from 0, the last to the end), and
+// the same in columns.
+// The pairs' shape (shape word 28, bits): the first's filter width (0-6),
+// direction (7, 1: down), read and write kinds (8-9, 10-11); the second's
+// filter width (12-18), read and write kinds (19-20, 21-22) and where its
+// output is (23-25, the same for every plane: the host sees to it); the
+// planes made down here (26-28, a bit each). In `plan` at `vertical` + 6 +
+// p and + 9 + p: plane p's first and second step (after the across steps'
+// offsets).
+#define CD_SHAPE kShape28
+#define CD_A_FW (CD_SHAPE & 127u)
+#define CD_A_DOWN ((CD_SHAPE >> 7) & 1u)
+#define CD_A_READ ((CD_SHAPE >> 8) & 3u)
+#define CD_A_WRITE ((CD_SHAPE >> 10) & 3u)
+#define CD_B_FW ((CD_SHAPE >> 12) & 127u)
+#define CD_B_READ ((CD_SHAPE >> 19) & 3u)
+#define CD_B_WRITE ((CD_SHAPE >> 21) & 3u)
+#define CD_B_OUT_WHERE ((CD_SHAPE >> 23) & 7u)  // (3 bits: PLACE_SCRATCH16 is 4)
+#define CD_PLANES ((CD_SHAPE >> 26) & 7u)
+#define CD_TW 32
+#define CD_TH 16
+#define CD_ROWS 32  // the colour samples a tile reaches, at most (the host checks)
+#define CD_COLS 56
+#define CD_PLANE (CD_ROWS * CD_COLS)
+#define CD_MIDDLE 1024  // a plane's first-step samples: CD_TH x CD_COLS (first down) or CD_ROWS x CD_TW (across)
+
+groupshared uint gColour[2 * CD_PLANE];   // 14 KB
+groupshared uint gMiddle[2 * CD_MIDDLE];  // 8 KB
+
+// The samples tile t (first output sample `o0`, to `oEnd`, of n) reaches
+// in the colour step's `size` along a filter table: [lo, hi) for the
+// filters, [own0, own1) the ones it writes.
+void reach(uint table, uint fw, uint o0, uint oEnd, uint n, uint size, out uint lo, out uint hi, out uint own0, out uint own1)
+{
+    const uint first = plan[table + o0];
+    own0 = o0 == 0 ? 0u : first;
+    own1 = oEnd == n ? size : plan[table + oEnd];
+    lo = min(own0, first);
+    hi = max(own1, plan[table + oEnd - 1] + fw);
+}
+
+// A thread of the 16 x 16: the colour samples of its rows and columns 16
+// apart, then the first steps' of the planes made down here, then two
+// neighbouring samples of a row of the tile for each such plane.
+[numthreads(16, 16, 1)]
+void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local : SV_GroupIndex)
+{
+    const bool aDown = CD_A_DOWN != 0;
+    const uint q = (CD_PLANES & 1u) != 0 ? 0u : (CD_PLANES & 2u) != 0 ? 1u : 2u;  // the first such plane
+    const uint a = plan[vertical + 6 + q], b = plan[vertical + 9 + q];
+    const uint outW = plan[b + S_OUT_W], outH = plan[b + S_OUT_H];
+    const uint colourW = plan[step + S_OUT_W], colourH = plan[step + S_OUT_H];
+    const uint down = aDown ? a : b, across = aDown ? b : a;
+    const uint x0 = group.x * CD_TW, y0 = group.y * CD_TH;
+    const uint xEnd = min(x0 + CD_TW, outW), yEnd = min(y0 + CD_TH, outH);
+    uint r0, r1, ownR0, ownR1, c0, c1, ownC0, ownC1;
+    reach(plan[down + S_TABLE], aDown ? CD_A_FW : CD_B_FW, y0, yEnd, outH, colourH, r0, r1, ownR0, ownR1);
+    reach(plan[across + S_TABLE], aDown ? CD_B_FW : CD_A_FW, x0, xEnd, outW, colourW, c0, c1, ownC0, ownC1);
+    const uint width = c1 - c0;
+    for (uint i = local; i < (r1 - r0) * width; i += 256) {
+        {
+            const uint r = r0 + i / width, c = c0 + i % width;
+            const uint3 v = colour_sample(c, r, r * colourW + c);
+            const bool own = r >= ownR0 && r < ownR1 && c >= ownC0 && c < ownC1;
+            uint slot = 0;
+            [unroll]
+            for (uint p = 0; p < 3; ++p) {
+                if (((CD_PLANES >> p) & 1u) != 0) {
+                    gColour[slot * CD_PLANE + (r - r0) * CD_COLS + (c - c0)] = v[p];
+                    ++slot;
+                } else if (own) {
+                    store2(place_of(plan[step + S_OUT + p], OUT_WHERE(p)), colourW, c, r, v[p], 0u, false);
+                }
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // The first steps' samples the tile's second steps read: going down
+    // first, the tile's rows by the colour samples' columns (rows of
+    // CD_COLS); across first, the colour samples' rows by the tile's
+    // columns (rows of CD_TW). Each as the first step would write it.
+    {
+        const uint rows = aDown ? yEnd - y0 : r1 - r0, columns = aDown ? c1 - c0 : xEnd - x0;
+        const uint pitch = aDown ? CD_COLS : CD_TW;
+        uint slot = 0;
+        [unroll]
+        for (uint p = 0; p < 3; ++p) {
+            if (((CD_PLANES >> p) & 1u) != 0) {
+                const uint pa = plan[vertical + 6 + p];
+                const uint table = plan[pa + S_TABLE];
+                const uint coefs = table + (aDown ? plan[pa + S_OUT_H] : plan[pa + S_OUT_W]);
+                for (uint i = inGroup.y; i < rows; i += 16) {
+                    for (uint j = inGroup.x; j < columns; j += 16) {
+                        // Its sample at (row, column) of the first step's output.
+                        const uint o = aDown ? y0 + i : x0 + j;
+                        uint at = slot * CD_PLANE + (aDown ? (plan[table + o] - r0) * CD_COLS + j
+                                                           : i * CD_COLS + (plan[table + o] - c0));
+                        const uint coef = coefs + o * CD_A_FW;
+                        float m0 = 0.0, m1 = 0.0;
+                        for (uint t = 0; t < CD_A_FW; ++t, at += aDown ? CD_COLS : 1u)
+                            add_tap(t, asfloat(plan[coef + t]), read_value(CD_A_READ, pa + S_READ, gColour[at]), aDown, m0, m1);
+                        gMiddle[slot * CD_MIDDLE + i * pitch + j] = write_value(CD_A_WRITE, pa + S_WRITE, CD_A_FW == 1 ? m0 : m0 + m1);
+                    }
+                }
+                ++slot;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint x = x0 + inGroup.x * 2, y = y0 + inGroup.y;
+    if (x >= xEnd || y >= yEnd)
+        return;
+    const bool both = x + 1 < xEnd;
+    uint slot = 0;
+    [unroll]
+    for (uint p = 0; p < 3; ++p) {
+        if (((CD_PLANES >> p) & 1u) != 0) {
+            const uint pb = plan[vertical + 9 + p];
+            const uint table = plan[pb + S_TABLE];
+            const uint coefs = table + (aDown ? plan[pb + S_OUT_W] : plan[pb + S_OUT_H]);
+            uint v[2] = { 0u, 0u };
+            [unroll]
+            for (uint e = 0; e < 2; ++e) {
+                if (e == 1 && !both)
+                    break;
+                // The second step's sample at (x + e, y): along the row when
+                // the first went down, else down the column.
+                const uint o = aDown ? x + e : y;
+                uint at = slot * CD_MIDDLE + (aDown ? (y - y0) * CD_COLS + (plan[table + o] - c0)
+                                                    : (plan[table + o] - r0) * CD_TW + (x + e - x0));
+                const uint coef = coefs + o * CD_B_FW;
+                float acc0 = 0.0, acc1 = 0.0;
+                for (uint k = 0; k < CD_B_FW; ++k, at += aDown ? 1u : CD_TW)
+                    add_tap(k, asfloat(plan[coef + k]), read_value(CD_B_READ, pb + S_READ, gMiddle[at]), !aDown, acc0, acc1);
+                v[e] = write_value(CD_B_WRITE, pb + S_WRITE, CD_B_FW == 1 ? acc0 : acc0 + acc1);
+            }
+            store2(place_of(plan[pb + S_OUT], CD_B_OUT_WHERE), outW, x, y, v[0], v[1], both);
+            ++slot;
+        }
+    }
+}
+#elif STEP != 5
 [numthreads(16, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {

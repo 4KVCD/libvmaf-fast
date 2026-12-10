@@ -62,6 +62,7 @@ struct Tuning {
     bool resize2d = true;          // VV_RESIZE_2D=0: HDR VMAF's conversion, a pass for each resize (no STEP 5)
     bool narrowScratch = true;     // VV_NARROW_SCRATCH=0: HDR VMAF's conversion, its 16-bit scratch samples a word each
     bool colourAcross = true;      // VV_COLOUR_ACROSS=0: HDR VMAF's conversion, the chroma's resize across up in its own pass (a room)
+    int colourDown = -1;           // VV_COLOUR_DOWN=0 or 1: HDR VMAF's conversion, its chroma resizes down in the colour step (STEP 6) off or on (unset: the GPU's kind decides)
     unsigned copyThreads = 0;      // VV_COPY_THREADS=N (1 to 16): the threads copying frames in (0: the default)
     std::string subgroups;         // VV_SUBGROUP="shader=16,shader=8" or "*=16": shaders' SIMD widths
     std::string pipelineStats;     // VV_PIPELINE_STATS=<file>: the driver's compiler's report of each shader

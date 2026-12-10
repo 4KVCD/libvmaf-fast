@@ -36,6 +36,7 @@ struct BuildEnv {
     bool resize2d;         // HDR VMAF's conversion: two resizes as one pass where it can (vv_context::resize2d)
     bool colourAcross;     // ... and the chroma's resize across up in the colour step (vv_context::colourAcross)
     bool narrowScratch;    // ... and its 16-bit scratch two samples a word (vv_context::narrowScratch)
+    bool colourDown;       // ... and the chroma's resizes down in the colour step's pass (vv_context::colourDown)
     // VMAF v1 from a decoder: the chroma planes in a slot's staging (vv_context::sharedChroma)
     uint32_t sharedChroma, sharedChromaSpacing, sharedChromaStride;
     // The pictures the features read (unless direct), the sums they add to, the division table, and ADM's band

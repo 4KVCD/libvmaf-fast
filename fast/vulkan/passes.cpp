@@ -170,8 +170,8 @@ int Pipelines::make_layouts(int shader, uint32_t bindings)
         const uint32_t length = code[at] >> 16, opcode = code[at] & 0xFFFF;
         if (opcode == 71 && length == 4 && code[at + 2] == 1) {
             pipeline.specialized = true;
-            if (code[at + 3] < 32)
-                pipeline.specIds |= 1u << code[at + 3];
+            if (code[at + 3] < 64)
+                pipeline.specIds |= 1ull << code[at + 3];
         }
         if (opcode == 71 && length == 4 && code[at + 2] == 33)
             bindingOf.emplace_back(code[at + 1], code[at + 3]);
@@ -343,7 +343,7 @@ int PassBuilder::add(std::vector<Pass> &list, int shader, std::initializer_list<
                      uint32_t constantBytes, uint32_t gx, uint32_t gy)
 {
     ++passesMade;
-    if (constantBytes > sizeof(Pass::constants))  // (and a word past 31 would be no specialization constant)
+    if (constantBytes > sizeof(Pass::constants))  // (and a word past 63 would be no specialization constant)
         return fail(-1, "a pass's constants do not fit");
     if (bound.size() > kMaxBindings)
         return fail(-1, std::string("too many buffers bound to the shader ") + kShaders[shader].name);

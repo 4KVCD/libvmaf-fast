@@ -239,6 +239,9 @@ struct vv_context {
     // ... and its scratch that holds only 16-bit samples two a word
     // (conversion.cpp's add_side; choose_routes).
     bool narrowScratch = true;
+    // ... and the chroma's two resizes down in the colour step's pass
+    // (conversion.cpp's plan_colour_down; choose_routes).
+    bool colourDown = false;
     PictureImport pictureImport{ gpu };
     int set_pictures(HANDLE reference, uint32_t referenceW, uint32_t referenceH, int referenceX, int referenceY,
                      HANDLE distorted, uint32_t distortedW, uint32_t distortedH, int distortedX, int distortedY);

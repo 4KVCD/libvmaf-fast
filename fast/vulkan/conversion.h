@@ -24,7 +24,7 @@ namespace vv {
 // distorted): its plan (libvmaf's vmaf_picture_convert_gpu_plan) followed
 // by where each of the plan's buffers is for each slot (convert.slang's
 // places), the plan on the GPU, its scratch planes, and a pass per step that
-// runs (conversion.cpp's plan_upsample and plan_pairs leave some out).
+// runs (conversion.cpp's plan_upsample, plan_pairs and plan_colour_down leave some out).
 struct Conversion {
     struct ConvertSide {
         std::vector<uint32_t> words;
