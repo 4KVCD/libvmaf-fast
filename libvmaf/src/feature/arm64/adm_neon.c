@@ -241,101 +241,135 @@ void adm_dwt2_16_lo_neon(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuff
     }
 }
 
-static inline float32x4_t adm_dot_s16(int16x4_t ah, int16x4_t av,
-                                     int16x4_t bh, int16x4_t bv)
+// The part of a w x h band that the contrast masking reads: the columns and rows
+// within the borders the score leaves out, and one more on each side for its filter.
+static void adm_region(int w, int h, int *left, int *top, int *right, int *bottom)
 {
-    const int32x4_t h = vmull_s16(ah, bh);
-    const int32x4_t v = vmull_s16(av, bv);
-    const int64x2_t lo = vaddl_s32(vget_low_s32(h), vget_low_s32(v));
-    const int64x2_t hi = vaddl_s32(vget_high_s32(h), vget_high_s32(v));
-    return vcombine_f32(vcvt_f32_f64(vcvtq_f64_s64(lo)),
-                        vcvt_f32_f64(vcvtq_f64_s64(hi)));
+    *left = w * ADM_BORDER_FACTOR - 0.5 - 1;
+    *top = h * ADM_BORDER_FACTOR - 0.5 - 1;
+    *right = w - *left + 2;
+    *bottom = h - *top + 2;
+    *left = *left < 0 ? 0 : *left;
+    *top = *top < 0 ? 0 : *top;
+    *right = *right > w ? w : *right;
+    *bottom = *bottom > h ? h : *bottom;
 }
 
-static inline uint32x2_t adm_angle_f64(float32x2_t dot, float32x2_t omag,
-                                      float32x2_t tmag, double cos_sq)
+// ah * bh + av * bv, rounded to float once, as the C code's. (The wavelet's filters keep
+// the coefficients within 22930, and so the sum within 1.1 * 10^9.)
+static inline float32x4_t adm_dot_lo_s16(int16x8_t ah, int16x8_t av, int16x8_t bh, int16x8_t bv)
 {
-    const float64x2_t d = vmulq_n_f64(vcvt_f64_f32(dot), 1.0 / 4096.0);
-    const float64x2_t o = vmulq_n_f64(vcvt_f64_f32(omag), 1.0 / 4096.0);
-    const float64x2_t t = vmulq_n_f64(vcvt_f64_f32(tmag), 1.0 / 4096.0);
-    return vmovn_u64(vandq_u64(vcgeq_f64(d, vdupq_n_f64(0)),
-        vcgeq_f64(vmulq_f64(d, d), vmulq_f64(vmulq_n_f64(o, cos_sq), t))));
+    const int32x4_t h = vmull_s16(vget_low_s16(ah), vget_low_s16(bh));
+    return vcvtq_f32_s32(vmlal_s16(h, vget_low_s16(av), vget_low_s16(bv)));
 }
 
-static inline int16x4_t adm_decouple_band(const int16_t *ref, int16x4_t o,
-                                         int16x4_t t, uint32x4_t angle,
-                                         int gain, const int32_t *lookup)
+static inline float32x4_t adm_dot_hi_s16(int16x8_t ah, int16x8_t av, int16x8_t bh, int16x8_t bv)
 {
-    const int32_t div[4] = { lookup[ref[0] + 32768], lookup[ref[1] + 32768],
-                             lookup[ref[2] + 32768], lookup[ref[3] + 32768] };
-    const int32x4_t recip = vld1q_s32(div);
-    const int32x4_t dis = vmovl_s16(t), orig = vmovl_s16(o);
-    const int32x4_t ratio = vcombine_s32(
-        vrshrn_n_s64(vmull_s32(vget_low_s32(recip), vget_low_s32(dis)), 15),
-        vrshrn_n_s64(vmull_s32(vget_high_s32(recip), vget_high_s32(dis)), 15));
-    const int32x4_t k = vbslq_s32(vceqq_s32(orig, vdupq_n_s32(0)),
-        vdupq_n_s32(32768), vmaxq_s32(vdupq_n_s32(0),
-                                      vminq_s32(ratio, vdupq_n_s32(32768))));
-    const int32x4_t rst = vrshrq_n_s32(vmulq_s32(k, orig), 15);
-    if (!vmaxvq_u32(angle)) return vmovn_s32(rst);
-    const int32x4_t scaled = vmulq_n_s32(rst, gain);
-    const uint32x4_t active = vandq_u32(angle, vcgtq_s32(k, vdupq_n_s32(0)));
-    return vmovn_s32(vbslq_s32(
-        vandq_u32(active, vcgtq_s32(orig, vdupq_n_s32(0))), vminq_s32(scaled, dis),
-        vbslq_s32(vandq_u32(active, vcltq_s32(orig, vdupq_n_s32(0))),
-                   vmaxq_s32(scaled, dis), rst)));
+    return vcvtq_f32_s32(vmlal_high_s16(vmull_high_s16(ah, bh), av, bv));
+}
+
+// Where two vectors are within a degree: dot >= 0 && dot^2 >= cos_sq * omag * tmag,
+// in doubles, as the C code's. (It divides both sides by 2^24, which changes nothing.)
+static uint32x4_t adm_exact_angle(float32x4_t dot, float32x4_t omag, float32x4_t tmag, float cos_sq)
+{
+    const float64x2_t dot_lo = vcvt_f64_f32(vget_low_f32(dot)), dot_hi = vcvt_high_f64_f32(dot);
+    const float64x2_t omag_lo = vcvt_f64_f32(vget_low_f32(omag)), omag_hi = vcvt_high_f64_f32(omag);
+    const float64x2_t tmag_lo = vcvt_f64_f32(vget_low_f32(tmag)), tmag_hi = vcvt_high_f64_f32(tmag);
+    const float64x2_t limit_lo = vmulq_f64(vmulq_n_f64(omag_lo, cos_sq), tmag_lo);
+    const float64x2_t limit_hi = vmulq_f64(vmulq_n_f64(omag_hi, cos_sq), tmag_hi);
+    const uint64x2_t inside_lo = vcgeq_f64(vmulq_f64(dot_lo, dot_lo), limit_lo);
+    const uint64x2_t inside_hi = vcgeq_f64(vmulq_f64(dot_hi, dot_hi), limit_hi);
+    return vandq_u32(vcgezq_f32(dot), vuzp1q_u32(vreinterpretq_u32_u64(inside_lo), vreinterpretq_u32_u64(inside_hi)));
+}
+
+// The same in floats. close: where the two sides are within 2^-18 of each other, and
+// rounding, here three times by up to 2^-24, could decide.
+static inline uint32x4_t adm_angle(float32x4_t dot, float32x4_t omag, float32x4_t tmag, float cos_sq,
+                                   uint32x4_t *close)
+{
+    const float32x4_t square = vmulq_f32(dot, dot);
+    const float32x4_t limit = vmulq_f32(vmulq_n_f32(omag, cos_sq), tmag);
+    *close = vcltq_f32(vabdq_f32(square, limit), vmulq_n_f32(limit, 0x1p-18f));
+    return vandq_u32(vcgezq_f32(dot), vcgeq_f32(square, limit));
+}
+
+// Where (oh, ov) and (th, tv) are within a degree.
+static inline uint16x8_t adm_angle_s16(int16x8_t oh, int16x8_t ov, int16x8_t th, int16x8_t tv, float cos_sq)
+{
+    const float32x4_t dot_lo = adm_dot_lo_s16(oh, ov, th, tv), dot_hi = adm_dot_hi_s16(oh, ov, th, tv);
+    const float32x4_t omag_lo = adm_dot_lo_s16(oh, ov, oh, ov), omag_hi = adm_dot_hi_s16(oh, ov, oh, ov);
+    const float32x4_t tmag_lo = adm_dot_lo_s16(th, tv, th, tv), tmag_hi = adm_dot_hi_s16(th, tv, th, tv);
+    uint32x4_t close_lo, close_hi;
+    uint32x4_t angle_lo = adm_angle(dot_lo, omag_lo, tmag_lo, cos_sq, &close_lo);
+    uint32x4_t angle_hi = adm_angle(dot_hi, omag_hi, tmag_hi, cos_sq, &close_hi);
+    if (vmaxvq_u32(vorrq_u32(close_lo, close_hi))) {
+        angle_lo = adm_exact_angle(dot_lo, omag_lo, tmag_lo, cos_sq);
+        angle_hi = adm_exact_angle(dot_hi, omag_hi, tmag_hi, cos_sq);
+    }
+    return vuzp1q_u16(vreinterpretq_u16_u32(angle_lo), vreinterpretq_u16_u32(angle_hi));
+}
+
+// The part of dis that orig (the eight from ref on) explains, times gain, but not
+// beyond dis. most: the smallest magnitude whose product with the gain passes 2^15.
+static inline int16x8_t adm_decouple_band(const int16_t *ref, int16x8_t orig, int16x8_t dis,
+                                          int16x8_t gain, uint16x8_t most, const int32_t *lookup)
+{
+    // 2^30 / orig, or 0 where that is 0.
+    const int32_t inverse[8] = { lookup[ref[0] + 32768], lookup[ref[1] + 32768],
+                                 lookup[ref[2] + 32768], lookup[ref[3] + 32768],
+                                 lookup[ref[4] + 32768], lookup[ref[5] + 32768],
+                                 lookup[ref[6] + 32768], lookup[ref[7] + 32768] };
+    // The quotient times 2^15, rounded, from 0 to 2^16 - 1: from 2^15 (the sign bit) on
+    // orig explains it all.
+    const int32x4_t lo = vqrdmulhq_s32(vld1q_s32(inverse), vshll_n_s16(vget_low_s16(dis), 16));
+    const int32x4_t hi = vqrdmulhq_s32(vld1q_s32(inverse + 4), vshll_high_n_s16(dis, 16));
+    const int16x8_t ratio = vreinterpretq_s16_u16(vqmovun_high_s32(vqmovun_s32(lo), hi));
+    const int16x8_t rst = vbslq_s16(vcltzq_s16(ratio), orig, vqrdmulhq_s16(orig, ratio));
+    // rst is 0 or has the sign of dis, and its magnitude is no larger: only a gain above
+    // 1 passes dis. Stopped at most, the product fits 16 bits and still passes any dis.
+    const uint16x8_t part = vminq_u16(vreinterpretq_u16_s16(vabsq_s16(rst)), most);
+    const uint16x8_t product = vmulq_u16(part, vreinterpretq_u16_s16(gain));
+    const uint16x8_t beyond = vcgtq_u16(product, vreinterpretq_u16_s16(vabsq_s16(dis)));
+    return vbslq_s16(beyond, dis, vmulq_s16(rst, gain));
 }
 
 void adm_decouple_neon(AdmBuffer *buf, int w, int h, int stride,
                        double adm_enhn_gain_limit, int32_t *adm_div_lookup)
 {
-    const float cos_sq = cos(1.0 * M_PI / 180.0) * cos(1.0 * M_PI / 180.0);
-    int left = w * ADM_BORDER_FACTOR - 0.5 - 1;
-    int top = h * ADM_BORDER_FACTOR - 0.5 - 1;
-    int right = w - left + 2, bottom = h - top + 2;
-    left = left < 0 ? 0 : left;
-    top = top < 0 ? 0 : top;
-    right = right > w ? w : right;
-    bottom = bottom > h ? h : bottom;
-    if (right - left < 4 || adm_enhn_gain_limit != (int) adm_enhn_gain_limit) {
+    int left, top, right, bottom;
+    adm_region(w, h, &left, &top, &right, &bottom);
+    // (Up to there the gain, and most times it, fit 16 bits.)
+    if (right - left < 8 || !(adm_enhn_gain_limit >= 1 && adm_enhn_gain_limit <= INT16_MAX) ||
+        adm_enhn_gain_limit != (int) adm_enhn_gain_limit) {
         adm_decouple(buf, w, h, stride, adm_enhn_gain_limit, adm_div_lookup);
         return;
     }
+    const float cos_sq = cos(1.0 * M_PI / 180.0) * cos(1.0 * M_PI / 180.0);
+    const int limit = (int) adm_enhn_gain_limit;
+    const uint16x8_t most = vdupq_n_u16((uint16_t) (32768 / limit + 1));
     for (int i = top; i < bottom; i++) {
-        for (int j = left; ; j += 4) {
-            if (j > right - 4) j = right - 4;
-            const int off = i * stride + j;
-            const int16x4_t oh = vld1_s16(buf->ref_dwt2.band_h + off);
-            const int16x4_t ov = vld1_s16(buf->ref_dwt2.band_v + off);
-            const int16x4_t od = vld1_s16(buf->ref_dwt2.band_d + off);
-            const int16x4_t th = vld1_s16(buf->dis_dwt2.band_h + off);
-            const int16x4_t tv = vld1_s16(buf->dis_dwt2.band_v + off);
-            const int16x4_t td = vld1_s16(buf->dis_dwt2.band_d + off);
-            uint32x4_t angle = vdupq_n_u32(0);
-            // With gain 1, the Q15 reconstruction already lies between zero and dis.
-            if (adm_enhn_gain_limit != 1.0) {
-                const float32x4_t dot = adm_dot_s16(oh, ov, th, tv);
-                const float32x4_t omag = adm_dot_s16(oh, ov, oh, ov);
-                const float32x4_t tmag = adm_dot_s16(th, tv, th, tv);
-                angle = vcombine_u32(
-                    adm_angle_f64(vget_low_f32(dot), vget_low_f32(omag),
-                                   vget_low_f32(tmag), cos_sq),
-                    adm_angle_f64(vget_high_f32(dot), vget_high_f32(omag),
-                                   vget_high_f32(tmag), cos_sq));
-            }
-            const int16x4_t rh = adm_decouple_band(buf->ref_dwt2.band_h + off,
-                oh, th, angle, adm_enhn_gain_limit, adm_div_lookup);
-            const int16x4_t rv = adm_decouple_band(buf->ref_dwt2.band_v + off,
-                ov, tv, angle, adm_enhn_gain_limit, adm_div_lookup);
-            const int16x4_t rd = adm_decouple_band(buf->ref_dwt2.band_d + off,
-                od, td, angle, adm_enhn_gain_limit, adm_div_lookup);
-            vst1_s16(buf->decouple_r.band_h + off, rh);
-            vst1_s16(buf->decouple_r.band_v + off, rv);
-            vst1_s16(buf->decouple_r.band_d + off, rd);
-            vst1_s16(buf->decouple_a.band_h + off, vsub_s16(th, rh));
-            vst1_s16(buf->decouple_a.band_v + off, vsub_s16(tv, rv));
-            vst1_s16(buf->decouple_a.band_d + off, vsub_s16(td, rd));
-            if (j == right - 4) break;
+        for (int j = left; ; j += 8) {
+            if (j > right - 8) j = right - 8;
+            const ptrdiff_t off = (ptrdiff_t) i * stride + j;
+            const int16x8_t oh = vld1q_s16(buf->ref_dwt2.band_h + off);
+            const int16x8_t ov = vld1q_s16(buf->ref_dwt2.band_v + off);
+            const int16x8_t od = vld1q_s16(buf->ref_dwt2.band_d + off);
+            const int16x8_t th = vld1q_s16(buf->dis_dwt2.band_h + off);
+            const int16x8_t tv = vld1q_s16(buf->dis_dwt2.band_v + off);
+            const int16x8_t td = vld1q_s16(buf->dis_dwt2.band_d + off);
+            int16x8_t gain = vdupq_n_s16(1);
+            if (limit > 1)
+                gain = vbslq_s16(adm_angle_s16(oh, ov, th, tv, cos_sq), vdupq_n_s16((int16_t) limit), gain);
+            const int16x8_t rh = adm_decouple_band(buf->ref_dwt2.band_h + off, oh, th, gain, most, adm_div_lookup);
+            const int16x8_t rv = adm_decouple_band(buf->ref_dwt2.band_v + off, ov, tv, gain, most, adm_div_lookup);
+            const int16x8_t rd = adm_decouple_band(buf->ref_dwt2.band_d + off, od, td, gain, most, adm_div_lookup);
+            vst1q_s16(buf->decouple_r.band_h + off, rh);
+            vst1q_s16(buf->decouple_r.band_v + off, rv);
+            vst1q_s16(buf->decouple_r.band_d + off, rd);
+            vst1q_s16(buf->decouple_a.band_h + off, vsubq_s16(th, rh));
+            vst1q_s16(buf->decouple_a.band_v + off, vsubq_s16(tv, rv));
+            vst1q_s16(buf->decouple_a.band_d + off, vsubq_s16(td, rd));
+            if (j == right - 8) break;
         }
     }
 }
@@ -441,20 +475,6 @@ float adm_csf_den_scale_neon(const adm_dwt_band_t *src, int w, int h, int src_st
     return den;
 }
 
-// The part of a w x h band that the contrast masking reads: without the borders
-// the score leaves out, but for the one coefficient its filter reaches.
-static void adm_csf_region(int w, int h, int *left, int *top, int *right, int *bottom)
-{
-    *left = w * ADM_BORDER_FACTOR - 0.5 - 1;
-    *top = h * ADM_BORDER_FACTOR - 0.5 - 1;
-    *right = w - *left + 2;
-    *bottom = h - *top + 2;
-    *left = *left < 0 ? 0 : *left;
-    *top = *top < 0 ? 0 : *top;
-    *right = *right > w ? w : *right;
-    *bottom = *bottom > h ? h : *bottom;
-}
-
 // src * factor / 2^15, rounded, for a factor of 16 bits. vqrdmulh takes those
 // below 2^15, and 2^15 itself gives src.
 static inline int16x8_t adm_csf_straight(int16x8_t x, uint16_t factor)
@@ -496,7 +516,7 @@ void adm_csf_neon(AdmBuffer *buf, int w, int h, int stride, double adm_norm_view
                   double adm_csf_diag_scale, bool measure_aim)
 {
     int left, top, right, bottom;
-    adm_csf_region(w, h, &left, &top, &right, &bottom);
+    adm_region(w, h, &left, &top, &right, &bottom);
     // The factors times 2^21 and 2^23, and the C code's constants for the default ones.
     double fixed[2] = { 36453, 49417 };
     if (adm_csf_mode != ADM_CSF_MODE_WATSON97 ||
@@ -554,7 +574,7 @@ void i4_adm_csf_neon(AdmBuffer *buf, int scale, int w, int h, int stride, double
                      double adm_csf_diag_scale, bool measure_aim)
 {
     int left, top, right, bottom;
-    adm_csf_region(w, h, &left, &top, &right, &bottom);
+    adm_region(w, h, &left, &top, &right, &bottom);
     if (right - left < 4) {
         i4_adm_csf(buf, scale, w, h, stride, adm_norm_view_dist, adm_ref_display_height, adm_csf_mode,
                    adm_csf_scale, adm_csf_diag_scale, measure_aim);
@@ -906,13 +926,8 @@ static inline float32x4_t adm_dot_s32(int32x4_t ah, int32x4_t av,
 void adm_decouple_s123_neon(AdmBuffer *buf, int w, int h, int stride,
                             double adm_enhn_gain_limit, int32_t *adm_div_lookup)
 {
-    int left = w * ADM_BORDER_FACTOR - 0.5 - 1;
-    int top = h * ADM_BORDER_FACTOR - 0.5 - 1;
-    int right = w - left + 2, bottom = h - top + 2;
-    left = left < 0 ? 0 : left;
-    top = top < 0 ? 0 : top;
-    right = right > w ? w : right;
-    bottom = bottom > h ? h : bottom;
+    int left, top, right, bottom;
+    adm_region(w, h, &left, &top, &right, &bottom);
     const uint32_t gain = (uint32_t) adm_enhn_gain_limit;
     if (right - left < 4 || gain < 1 || adm_enhn_gain_limit != gain) {
         adm_decouple_s123(buf, w, h, stride, adm_enhn_gain_limit, adm_div_lookup);
@@ -943,11 +958,7 @@ void adm_decouple_s123_neon(AdmBuffer *buf, int w, int h, int stride,
                 const float32x4_t dot = adm_dot_s32(oh, ov, th, tv, exact_double);
                 const float32x4_t omag = adm_dot_s32(oh, ov, oh, ov, exact_double);
                 const float32x4_t tmag = adm_dot_s32(th, tv, th, tv, exact_double);
-                const uint32x4_t a = vcombine_u32(
-                    adm_angle_f64(vget_low_f32(dot), vget_low_f32(omag),
-                                   vget_low_f32(tmag), cos_sq),
-                    adm_angle_f64(vget_high_f32(dot), vget_high_f32(omag),
-                                   vget_high_f32(tmag), cos_sq));
+                const uint32x4_t a = adm_exact_angle(dot, omag, tmag, cos_sq);
                 const int32x4_t g = vbslq_s32(a, vdupq_n_s32(gain), vdupq_n_s32(1));
                 rh = vbslq_s32(vandq_u32(a, ch), th, vmulq_s32(rh, g));
                 rv = vbslq_s32(vandq_u32(a, cv), tv, vmulq_s32(rv, g));

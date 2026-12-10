@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -276,6 +277,61 @@ static char *test_csf_matches_c()
     return NULL;
 }
 
+// Makes three reference and three distorted coefficients (h, v, d), noise so far, what
+// decoupling tells apart. The ends are the type's.
+static void relate(int32_t ref[3], int32_t dis[3], int column, int32_t min, int32_t max)
+{
+    const int kind = column / 2 % 4;
+    for (int band = 0; band < 3; ++band)
+        if (kind == 0) {
+            // Distorted as the reference times one factor, near which the angle is
+            // small, and a little noise.
+            ref[band] >>= column % 8;
+            dis[band] = ref[band] / 4 * (column / 8 % 5) + dis[band] / 128;
+        } else if (kind == 1) {
+            // The ends, of which any gain is too much.
+            ref[band] = ref[band] < 0 ? min : max;
+            dis[band] = dis[band] < 0 ? min : max;
+        }
+    if (kind == 2) {
+        // (h, v) turned by a degree, the limit of the angle, but for the rounding.
+        const double angle = (column & 1 ? 1 : -1) * 3.14159265358979 / 180, size = 0.95 - column % 8 * 0.1;
+        dis[0] = (int32_t) lrint(size * (ref[0] * cos(angle) - ref[1] * sin(angle)));
+        dis[1] = (int32_t) lrint(size * (ref[1] * cos(angle) + ref[0] * sin(angle)));
+    }
+}
+
+static char *test_decouple_matches_c()
+{
+    div_lookup_generator();
+    // (At most 100 in an option; from 2^15 on the C code does it.)
+    static const double gains[] = { 1.0, 1.2, 2.0, 7.0, 100.0, 32767.0, 32768.0 };
+    for (int run = 0; run < 3 * 7; ++run)
+        for (int w = 1; w <= 50; ++w) {
+            const int h = 2 + w % 9;
+            AdmBuffer buf[2];
+            mu_assert("no memory", same_noise(buf, w, h, 25, 0));
+            const int start = (run + 5 * w) % (MARGIN + 1), pitch = (int) (buf[0].ind_size_x >> 2);
+            AdmBuffer part[2] = { from_column(&buf[0], start), from_column(&buf[1], start) };
+            int16_t *bands[2][SHORT_BANDS];
+            int32_t *i4_bands[INT_BANDS];
+            all_bands(&buf[0], bands[0], i4_bands);
+            all_bands(&buf[1], bands[1], i4_bands);
+            for (int j = 0; j < pitch * h; ++j) {
+                int32_t pair[6];
+                for (int band = 0; band < 6; ++band)
+                    pair[band] = bands[0][band][j];
+                relate(pair, pair + 3, j, INT16_MIN, INT16_MAX);
+                for (int band = 0; band < 6; ++band)
+                    bands[0][band][j] = bands[1][band][j] = (int16_t) pair[band];
+            }
+            adm_decouple(&part[0], w, h, pitch, gains[run % 7], div_lookup);
+            adm_decouple_neon(&part[1], w, h, pitch, gains[run % 7], div_lookup);
+            mu_assert("the NEON decoupling differs from the C one", same_bands_then_free(buf, h));
+        }
+    return NULL;
+}
+
 static char *test_decouple_s123_matches_c()
 {
     div_lookup_generator();
@@ -366,44 +422,37 @@ static char *test_combined_wavelets_match_c()
     return NULL;
 }
 
-// The first scale's decoupling, and the masking of all of them.
-static char *test_other_stages_match_c()
+static char *test_masking_matches_c()
 {
     for (int run = 0; run < 12; ++run)
-        for (int w = 1; w <= 100; ++w) {
-            const int h = w < 32 ? 2 + w % 9 : 32 + w % 9, rows = (h + 1) / 2, start = (run + 5 * w) % (MARGIN + 1);
+        for (int w = 32; w <= 100; ++w) {
+            const int h = 32 + w % 9, rows = (h + 1) / 2, start = (run + 5 * w) % (MARGIN + 1);
             const bool aim = run & 1;
-            const double gain = run & 2 ? 100.0 : 1.0;
             AdmBuffer buf[2];
             mu_assert("no memory", same_noise(buf, w, h, 25, 0));
             AdmBuffer part[2] = { from_column(&buf[0], start), from_column(&buf[1], start) };
             const int pitch = (int) (buf[0].ind_size_x >> 2);
-            adm_decouple(&part[0], w, h, pitch, gain, div_lookup);
-            adm_decouple_neon(&part[1], w, h, pitch, gain, div_lookup);
-            int same = 1;
-            if (w >= 32) {
-                // The weighted bands hold magnitudes far below their type's.
-                for (int k = 0; k < 2; ++k) {
-                    int16_t *bands[SHORT_BANDS];
-                    int32_t *i4_bands[INT_BANDS];
-                    all_bands(&buf[k], bands, i4_bands);
-                    for (int band = 12; band < 18; ++band) {
-                        for (int j = 0; j < pitch * h; ++j)
-                            bands[band][j] &= 1023;
-                        for (int j = 0; j < pitch * rows; ++j)
-                            i4_bands[band][j] &= 4095;
-                    }
-                }
-                const float c = adm_cm(&part[0], w, h, pitch, pitch, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
-                const float neon = adm_cm_neon(&part[1], w, h, pitch, pitch, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
-                same = !memcmp(&c, &neon, sizeof c);
-                for (int scale = 1; scale <= 3; ++scale) {
-                    const float i4_c = i4_adm_cm(&part[0], w, rows, pitch, pitch, scale, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
-                    const float i4_neon = i4_adm_cm_neon(&part[1], w, rows, pitch, pitch, scale, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
-                    same &= !memcmp(&i4_c, &i4_neon, sizeof i4_c);
+            // The weighted bands hold magnitudes far below their type's.
+            for (int k = 0; k < 2; ++k) {
+                int16_t *bands[SHORT_BANDS];
+                int32_t *i4_bands[INT_BANDS];
+                all_bands(&buf[k], bands, i4_bands);
+                for (int band = 12; band < 18; ++band) {
+                    for (int j = 0; j < pitch * h; ++j)
+                        bands[band][j] &= 1023;
+                    for (int j = 0; j < pitch * rows; ++j)
+                        i4_bands[band][j] &= 4095;
                 }
             }
-            mu_assert("the NEON decoupling or masking differs from the C one", same_bands_then_free(buf, h) && same);
+            const float c = adm_cm(&part[0], w, h, pitch, pitch, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
+            const float neon = adm_cm_neon(&part[1], w, h, pitch, pitch, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
+            int same = !memcmp(&c, &neon, sizeof c);
+            for (int scale = 1; scale <= 3; ++scale) {
+                const float i4_c = i4_adm_cm(&part[0], w, rows, pitch, pitch, scale, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
+                const float i4_neon = i4_adm_cm_neon(&part[1], w, rows, pitch, pitch, scale, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
+                same &= !memcmp(&i4_c, &i4_neon, sizeof i4_c);
+            }
+            mu_assert("the NEON masking differs from the C one", same_bands_then_free(buf, h) && same);
         }
     return NULL;
 }
@@ -413,9 +462,10 @@ char *run_tests()
     mu_run_test(test_wavelet_matches_c);
     mu_run_test(test_csf_den_scale_matches_c);
     mu_run_test(test_csf_matches_c);
+    mu_run_test(test_decouple_matches_c);
     mu_run_test(test_decouple_s123_matches_c);
     mu_run_test(test_csf_den_s123_matches_c);
     mu_run_test(test_combined_wavelets_match_c);
-    mu_run_test(test_other_stages_match_c);
+    mu_run_test(test_masking_matches_c);
     return NULL;
 }
