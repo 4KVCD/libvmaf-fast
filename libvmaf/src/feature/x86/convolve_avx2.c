@@ -7,294 +7,175 @@
  */
 
 /*
- * AVX2 bit-exact fast path for `iqa_convolve` — 1-D separable,
- * interior-only (no boundary reflection).
+ * libvmaf-fast: iqa/convolve.c's 1D separable filter for AVX2, for the window
+ * of SSIM and MS-SSIM (11 taps, normalized). iqa_convolve_avx2 comes from VMAFx
+ * (github.com/VMAFx/vmafx, commit 1ed4affa,
+ * core/src/feature/x86/convolve_avx2.c); its two passes are this fork's own.
  *
- * Specialised for MS-SSIM / SSIM invariants:
- *   - `normalized == 1` (so scalar's `scale == 1.0f`, elided here)
- *   - separable: `kernel_h` and `kernel_v` non-NULL
- *   - `IQA_CONVOLVE_1D` is set in iqa_options.h
- *   - `kw == kh ∈ { 8 (square), 11 (Gaussian) }`
+ * An output of a pass is, in plain C,
  *
- * Bit-identical to the scalar reference under IQA_CONVOLVE_1D
- * (see ADR-0138 §Decision). The scalar inner body is:
+ *     double sum = 0.0;
+ *     for (each tap t) sum += (float)(in[t] * tap[t]);
+ *     out = (float)sum;
  *
- *   double sum = 0.0;
- *   for (...) sum += img[i] * k[j];        (*)
- *   dst[out] = (float)(sum * scale);
- *
- * At (*), `img[i] * k[j]` is `float * float` → `float` (single-
- * rounded; `FLT_EVAL_METHOD == 0` on x86-64 with SSE2+), then the
- * float product is implicitly promoted to `double` before `+= sum`.
- * We mirror this exactly: single-rounded float multiply in SIMD,
- * then widen to double, then double add.
- *
- *   - 4-lane `__m128 * __m128 = __m128` for the single-rounded
- *     float multiply (`_mm_mul_ps`).
- *   - Widen the float product to `__m256d` via `_mm256_cvtps_pd`.
- *   - Double add into a `__m256d` accumulator via `_mm256_add_pd`.
- *   - NO fused FMA — that would collapse two rounding steps into
- *     one and diverge by ULPs.
- *   - Round to float at store via `_mm256_cvtpd_ps`, matching the
- *     scalar's `(float)(sum * 1.0)` store.
- *
- * Primitive-argument signature (no `struct iqa_kernel`) decouples this
- * translation unit from iqa/convolve.h — keeps the x86_avx2 static
- * library's include set narrow and matches ms_ssim_decimate_avx2.c.
- *
- * Right-edge tail (columns not filling a 4-lane output chunk) uses
- * a masked 4-lane step with the same float-mul-widen-add sequence,
- * so every output pixel is byte-identical to scalar.
- *
- * See docs/adr/0138-iqa-convolve-avx2-bitexact-double.md and
- * docs/research/0011-iqa-convolve-avx2.md.
- */
-
-/*
- * libvmaf-fast: copied from VMAFx (github.com/VMAFx/vmafx, commit
- * 1ed4affa, core/src/feature/x86/convolve_avx2.c) but for VMAF_ASSERT_DEBUG,
- * which is assert() here, for pictures smaller than the kernel, which
- * have no output here as in the scalar filter (VMAFx asserted), and for
- * taps16_avx2, which makes 16 outputs at a time with the same operations.
- * The ADR and research notes named above are in that repository. Called
- * from iqa/convolve.c's _iqa_convolve.
+ * Here the float products are made first, rows of them, and then added in the
+ * same order, so every output is the same. Two things are won:
+ * - Taps with the same value share their products: a symmetric window of 11
+ *   taps has 6 values.
+ * - The products become doubles on their way from memory. That is one step for
+ *   the CPU; with the products in a register it is two, a shuffle first.
  */
 
 #include <assert.h>
 #include <immintrin.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 
+#include "feature/common/macros.h"
 #include "convolve_avx2.h"
 
-#define VMAF_ASSERT_DEBUG(x) assert(x)
+#define MAX_TAPS CONVOLVE_AVX2_MAX_TAPS
+#define MIN(x, y) (((x) < (y)) ? (x) : (y))
 
-/*
- * Lane-mask storage for the 4-lane AVX2 tail — sliced by
- * `_mm_loadu_si128((const __m128i *)(tail_lane_mask + 4 - tail_n))`
- * to produce a mask with `tail_n` high-bit lanes set.
- * Read-only static: zero initialisation, no runtime cost.
- */
-static const int tail_lane_mask[8] = {-1, -1, -1, -1, 0, 0, 0, 0};
+/* A window's different values, and which of them each tap has */
+typedef struct Window {
+    int taps, n_values;
+    float value[MAX_TAPS];
+    int value_of[MAX_TAPS];
+} Window;
 
-/*
- * Per-output-chunk tap reduction: for one 4-lane chunk of output
- * columns, reduce `img[kx+u]` over the tap range with coefficients
- * `kh`, accumulating into `*acc` as double.
- *
- * The float-mul-widen-double-add pattern mirrors scalar
- * `sum += img[i] * k[j]` exactly (see file header).
- */
-static inline __m256d h_tap4_avx2(const float *img_row, int kx, int uc, int kw_even,
-                                  const float *kh)
+static Window find_values(const float *kernel, int taps)
 {
-    __m256d acc = _mm256_setzero_pd();
-    int k_offset = 0;
-    for (int u = -uc; u <= uc - kw_even; ++u, ++k_offset) {
-        const __m128 f4 = _mm_loadu_ps(img_row + kx + u);
-        const __m128 coeff_f = _mm_set1_ps(kh[k_offset]);
-        const __m128 prod_f = _mm_mul_ps(f4, coeff_f);
-        const __m256d prod = _mm256_cvtps_pd(prod_f);
-        acc = _mm256_add_pd(prod, acc);
+    Window window = { .taps = taps };
+    for (int t = 0; t < taps; t++) {
+        int v = 0;
+        while (v < window.n_values && window.value[v] != kernel[t])
+            v++;
+        if (v == window.n_values)
+            window.value[window.n_values++] = kernel[t];
+        window.value_of[t] = v;
     }
-    return acc;
+    return window;
 }
 
-/*
- * Masked variant of h_tap4_avx2 for the 1..3 tail columns.
- * `_mm_maskload_ps` reads only masked lanes, keeping memory access
- * safe past the scalar right boundary.
- */
-static inline __m256d h_tap4_masked_avx2(const float *img_row, int kx, int uc, int kw_even,
-                                         const float *kh, __m128i tail_mask)
+/* products[v * stride + i] = in[i] * window->value[v] for 32 inputs. Written
+ * out: MSVC does not unroll the loop over them. */
+static FORCE_INLINE void multiply_32(float *products, ptrdiff_t stride, const float *in, const Window *window)
 {
-    __m256d acc = _mm256_setzero_pd();
-    int k_offset = 0;
-    for (int u = -uc; u <= uc - kw_even; ++u, ++k_offset) {
-        const __m128 f4 = _mm_maskload_ps(img_row + kx + u, tail_mask);
-        const __m128 coeff_f = _mm_set1_ps(kh[k_offset]);
-        const __m128 prod_f = _mm_mul_ps(f4, coeff_f);
-        const __m256d prod = _mm256_cvtps_pd(prod_f);
-        acc = _mm256_add_pd(prod, acc);
-    }
-    return acc;
-}
-
-/*
- * libvmaf-fast: 16 outputs at once, dst[0..15]: output i is the sum over the
- * taps t of first[t * step + i] * k[t], made as h_tap4_avx2 and v_tap4_avx2
- * make it (the float product, widened, added to a double in tap order,
- * rounded to float at the store). With their one accumulator, each double
- * add waits for the one before it; four independent accumulators keep the
- * adder busy, as decimate_avx2.c does (about 1.5x the outputs a second).
- * Each output's operations and their order are unchanged, so every output
- * is the same. step is 1 for the horizontal pass, a row for the vertical.
- */
-static inline void taps16_avx2(const float *first, ptrdiff_t step, int taps, const float *k,
-                               float *dst)
-{
-    __m256d a0 = _mm256_setzero_pd(), a1 = a0, a2 = a0, a3 = a0;
-    for (int t = 0; t < taps; ++t) {
-        const float *in = first + t * step;
-        const __m128 coeff_f = _mm_set1_ps(k[t]);
-        a0 = _mm256_add_pd(_mm256_cvtps_pd(_mm_mul_ps(_mm_loadu_ps(in), coeff_f)), a0);
-        a1 = _mm256_add_pd(_mm256_cvtps_pd(_mm_mul_ps(_mm_loadu_ps(in + 4), coeff_f)), a1);
-        a2 = _mm256_add_pd(_mm256_cvtps_pd(_mm_mul_ps(_mm_loadu_ps(in + 8), coeff_f)), a2);
-        a3 = _mm256_add_pd(_mm256_cvtps_pd(_mm_mul_ps(_mm_loadu_ps(in + 12), coeff_f)), a3);
-    }
-    _mm_storeu_ps(dst, _mm256_cvtpd_ps(a0));
-    _mm_storeu_ps(dst + 4, _mm256_cvtpd_ps(a1));
-    _mm_storeu_ps(dst + 8, _mm256_cvtpd_ps(a2));
-    _mm_storeu_ps(dst + 12, _mm256_cvtpd_ps(a3));
-}
-
-/*
- * One row of the horizontal pass: SIMD inner loops (16, then 4 output
- * pixels per iteration) plus a masked 4-lane tail covering 1..3 remaining
- * columns.
- */
-static void h_row_avx2(const float *img_row, float *cache_row, int uc, int kw_even, int dst_w,
-                       int dst_w_simd, const float *kh)
-{
-    const int taps = 2 * uc + 1 - kw_even; /* u = -uc .. uc - kw_even */
-    int x = 0;
-    for (; x + 16 <= dst_w_simd; x += 16) {
-        const int kx = x + uc;
-        taps16_avx2(img_row + kx - uc, 1, taps, kh, cache_row + kx);
-    }
-    for (; x < dst_w_simd; x += 4) {
-        const int kx = x + uc;
-        const __m256d acc = h_tap4_avx2(img_row, kx, uc, kw_even, kh);
-        _mm_storeu_ps(cache_row + kx, _mm256_cvtpd_ps(acc));
-    }
-
-    const int tail_n = dst_w - dst_w_simd;
-    if (tail_n > 0) {
-        const __m128i tail_mask = _mm_loadu_si128((const __m128i *)(tail_lane_mask + 4 - tail_n));
-        const int kx = dst_w_simd + uc;
-        const __m256d acc = h_tap4_masked_avx2(img_row, kx, uc, kw_even, kh, tail_mask);
-        _mm_maskstore_ps(cache_row + kx, tail_mask, _mm256_cvtpd_ps(acc));
+    const __m256 x0 = _mm256_loadu_ps(in), x1 = _mm256_loadu_ps(in + 8);
+    const __m256 x2 = _mm256_loadu_ps(in + 16), x3 = _mm256_loadu_ps(in + 24);
+    for (int v = 0; v < window->n_values; v++, products += stride) {
+        const __m256 value = _mm256_broadcast_ss(&window->value[v]);
+        _mm256_storeu_ps(products, _mm256_mul_ps(x0, value));
+        _mm256_storeu_ps(products + 8, _mm256_mul_ps(x1, value));
+        _mm256_storeu_ps(products + 16, _mm256_mul_ps(x2, value));
+        _mm256_storeu_ps(products + 24, _mm256_mul_ps(x3, value));
     }
 }
 
-/*
- * Horizontal pass: for each covered row `ky ∈ [0, h_covered)`, compute
- * the convolved pixel at `img_cache[ky*w + kx]` for `kx ∈ [uc, uc+dst_w)`.
- */
-static void h_pass_avx2(const float *img, int w, int uc, int kw_even, int kh_even, int dst_h,
-                        int dst_w, int vc, const float *kh, float *img_cache)
+/* The same for n inputs. Products are written up to a multiple of 8, those
+ * past the inputs as 0. */
+static FORCE_INLINE void multiply_row(float *products, ptrdiff_t stride, const float *in, int n, const Window *window)
 {
-    VMAF_ASSERT_DEBUG(uc >= 1);
-    VMAF_ASSERT_DEBUG(dst_w >= 1);
-    VMAF_ASSERT_DEBUG(vc >= 0);
-    VMAF_ASSERT_DEBUG(dst_h >= 1);
-
-    const int y_lo = -vc;
-    /* See convolve.c:iqa_convolve — stop at `dst_h + vc - kh_even` so
-     * we don't write cache row ky = h on even-tap kernels (OOB by one
-     * row). That row is never read by the v-pass. */
-    const int y_hi = dst_h + vc - kh_even;
-    const int dst_w_simd = (dst_w / 4) * 4;
-
-    for (int y = y_lo; y < y_hi; ++y) {
-        const int ky = y + vc;
-        const float *img_row = img + (ptrdiff_t)ky * (ptrdiff_t)w;
-        float *cache_row = img_cache + (ptrdiff_t)ky * (ptrdiff_t)w;
-        h_row_avx2(img_row, cache_row, uc, kw_even, dst_w, dst_w_simd, kh);
+    int i = 0;
+    for (; i + 32 <= n; i += 32)
+        multiply_32(products + i, stride, in + i, window);
+    for (; i < n; i += 8) {
+        const __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        const __m256i is_input = _mm256_cmpgt_epi32(_mm256_set1_epi32(n - i), lanes);
+        const __m256 x = _mm256_maskload_ps(in + i, is_input);
+        for (int v = 0; v < window->n_values; v++) {
+            const __m256 value = _mm256_broadcast_ss(&window->value[v]);
+            _mm256_storeu_ps(products + v * stride + i, _mm256_mul_ps(x, value));
+        }
     }
 }
 
-/*
- * Per-output-chunk vertical tap reduction: for one 4-lane chunk of
- * output columns at `kx`, reduce `img_cache[(ky+v)*w + kx]` over the
- * tap range with coefficients `kv`.
- */
-static inline __m256d v_tap4_avx2(const float *img_cache, int w, int ky, int kx, int vc,
-                                  int kh_even, const float *kv)
+/* sum + 4 products. The factor 1 changes nothing, but AMD's CPUs multiply and
+ * add on other ports than they add, and the conversions keep those busy. */
+static FORCE_INLINE __m256d add_4_products(__m256d sum, const float *products, __m256d one)
 {
-    __m256d acc = _mm256_setzero_pd();
-    int k_offset = 0;
-    for (int v = -vc; v <= vc - kh_even; ++v, ++k_offset) {
-        const float *row_v = img_cache + (ptrdiff_t)(ky + v) * (ptrdiff_t)w + kx;
-        const __m128 f4 = _mm_loadu_ps(row_v);
-        const __m128 coeff_f = _mm_set1_ps(kv[k_offset]);
-        const __m128 prod_f = _mm_mul_ps(f4, coeff_f);
-        const __m256d prod = _mm256_cvtps_pd(prod_f);
-        acc = _mm256_add_pd(prod, acc);
-    }
-    return acc;
+    return _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(products)), one, sum);
 }
 
-/*
- * Masked variant of v_tap4_avx2 for the 1..3 tail columns.
- */
-static inline __m256d v_tap4_masked_avx2(const float *img_cache, int w, int ky, int kx, int vc,
-                                         int kh_even, const float *kv, __m128i tail_mask)
+/* add_products' outputs: 8 vectors of sums side by side, as each waits for its
+ * last addition */
+#define OUTPUTS 32
+
+/* out[i] = products[offset[0] + i] + ... + products[offset[taps - 1] + i] for
+ * i < n <= OUTPUTS. Reads the products of all OUTPUTS. */
+static FORCE_INLINE void add_products(float *out, int n, const float *products, const ptrdiff_t *offset, int taps)
 {
-    __m256d acc = _mm256_setzero_pd();
-    int k_offset = 0;
-    for (int v = -vc; v <= vc - kh_even; ++v, ++k_offset) {
-        const float *row_v = img_cache + (ptrdiff_t)(ky + v) * (ptrdiff_t)w + kx;
-        const __m128 f4 = _mm_maskload_ps(row_v, tail_mask);
-        const __m128 coeff_f = _mm_set1_ps(kv[k_offset]);
-        const __m128 prod_f = _mm_mul_ps(f4, coeff_f);
-        const __m256d prod = _mm256_cvtps_pd(prod_f);
-        acc = _mm256_add_pd(prod, acc);
+    const __m256d one = _mm256_set1_pd(1.0);
+    __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0;
+    for (int t = 0; t < taps; t++) {
+        const float *p = products + offset[t];
+        s0 = add_4_products(s0, p, one);
+        s1 = add_4_products(s1, p + 4, one);
+        s2 = add_4_products(s2, p + 8, one);
+        s3 = add_4_products(s3, p + 12, one);
+        s4 = add_4_products(s4, p + 16, one);
+        s5 = add_4_products(s5, p + 20, one);
+        s6 = add_4_products(s6, p + 24, one);
+        s7 = add_4_products(s7, p + 28, one);
     }
-    return acc;
+    float part[OUTPUTS], *const to = n < OUTPUTS ? part : out;
+    _mm256_storeu_ps(to, _mm256_set_m128(_mm256_cvtpd_ps(s1), _mm256_cvtpd_ps(s0)));
+    _mm256_storeu_ps(to + 8, _mm256_set_m128(_mm256_cvtpd_ps(s3), _mm256_cvtpd_ps(s2)));
+    _mm256_storeu_ps(to + 16, _mm256_set_m128(_mm256_cvtpd_ps(s5), _mm256_cvtpd_ps(s4)));
+    _mm256_storeu_ps(to + 24, _mm256_set_m128(_mm256_cvtpd_ps(s7), _mm256_cvtpd_ps(s6)));
+    if (n < OUTPUTS)
+        memcpy(out, part, n * sizeof(*out));
 }
 
-/*
- * One row of the vertical pass: SIMD inner loops (16, then 4 output pixels
- * per iteration) plus masked 4-lane tail.
- */
-static void v_row_avx2(const float *img_cache, float *dst_row, int w, int ky, int uc, int vc,
-                       int kh_even, int dst_w, int dst_w_simd, const float *kv)
+/* The horizontal pass: rows of `width` outputs, output x from the `taps`
+ * inputs from in[x] on. */
+static void filter_across(float *out, const float *in, ptrdiff_t stride, int width, int rows, const Window *window)
 {
-    const int taps = 2 * vc + 1 - kh_even; /* v = -vc .. vc - kh_even */
-    const float *first_row = img_cache + (ptrdiff_t)(ky - vc) * (ptrdiff_t)w;
-    int x = 0;
-    for (; x + 16 <= dst_w_simd; x += 16) {
-        taps16_avx2(first_row + x + uc, w, taps, kv, dst_row + x);
-    }
-    for (; x < dst_w_simd; x += 4) {
-        const int kx = x + uc;
-        const __m256d acc = v_tap4_avx2(img_cache, w, ky, kx, vc, kh_even, kv);
-        _mm_storeu_ps(dst_row + x, _mm256_cvtpd_ps(acc));
-    }
+    enum {
+        CHUNK = 8 * OUTPUTS,  /* outputs at a time: their products stay in the L1 cache */
+        ROOM = CHUNK + 32,    /* and the taps - 1 inputs after them */
+    };
+    /* Aligned, as the ring below: loads across two cache lines cost up to 8 % */
+    _Alignas(64) float products[MAX_TAPS][ROOM] = { { 0 } };
+    ptrdiff_t offset[MAX_TAPS];
+    for (int t = 0; t < window->taps; t++)
+        offset[t] = (ptrdiff_t)window->value_of[t] * ROOM + t;
 
-    const int tail_n = dst_w - dst_w_simd;
-    if (tail_n > 0) {
-        const __m128i tail_mask = _mm_loadu_si128((const __m128i *)(tail_lane_mask + 4 - tail_n));
-        const int kx = dst_w_simd + uc;
-        const __m256d acc = v_tap4_masked_avx2(img_cache, w, ky, kx, vc, kh_even, kv, tail_mask);
-        _mm_maskstore_ps(dst_row + dst_w_simd, tail_mask, _mm256_cvtpd_ps(acc));
+    for (int y = 0; y < rows; y++, in += stride, out += stride) {
+        for (int x = 0; x < width; x += CHUNK) {
+            const int outputs = MIN(width - x, CHUNK);
+            multiply_row(products[0], ROOM, in + x, outputs + window->taps - 1, window);
+            for (int i = 0; i < outputs; i += OUTPUTS)
+                add_products(out + x + i, MIN(outputs - i, OUTPUTS), products[0] + i, offset, window->taps);
+        }
     }
 }
 
-/*
- * Vertical pass: for each output row `y ∈ [0, dst_h)` and output
- * column `x ∈ [0, dst_w)`, compute `dst[y*dst_w + x]` by reducing
- * `img_cache[(y+vc+v)*w + (x+uc)]` over `v ∈ [-vc, vc-kh_even]`.
- *
- * Loop order swapped vs. scalar (y-outer for contiguous writes). The
- * per-output-pixel reduction order is identical, so the result is
- * bit-identical.
- */
-static void v_pass_avx2(const float *img_cache, int w, int vc, int kh_even, int dst_h, int dst_w,
-                        int uc, const float *kv, float *dst)
+/* The vertical pass: each output from the `taps` inputs from its own row down.
+ * It goes down OUTPUTS columns at a time, with the products of the last `taps`
+ * rows in a ring. */
+static void filter_down(float *out, ptrdiff_t out_stride, const float *in, ptrdiff_t stride, int width, int out_rows,
+                        const Window *window)
 {
-    VMAF_ASSERT_DEBUG(dst_w >= 1);
-    VMAF_ASSERT_DEBUG(dst_h >= 1);
-    VMAF_ASSERT_DEBUG(uc >= 0);
-    VMAF_ASSERT_DEBUG(vc >= 1);
+    enum { ROW = MAX_TAPS * OUTPUTS };  /* a row's products */
+    const int taps = window->taps;
+    _Alignas(64) float ring[MAX_TAPS * ROW] = { 0 };
+    ptrdiff_t offset[MAX_TAPS][MAX_TAPS];  /* by the ring's oldest row */
+    for (int oldest = 0; oldest < taps; oldest++) {
+        for (int t = 0; t < taps; t++)
+            offset[oldest][t] = (ptrdiff_t)(oldest + t) % taps * ROW + window->value_of[t] * OUTPUTS;
+    }
 
-    const int dst_w_simd = (dst_w / 4) * 4;
-
-    for (int y = 0; y < dst_h; ++y) {
-        const int ky = y + vc;
-        float *dst_row = dst + (ptrdiff_t)y * (ptrdiff_t)dst_w;
-        v_row_avx2(img_cache, dst_row, w, ky, uc, vc, kh_even, dst_w, dst_w_simd, kv);
+    for (int x = 0; x < width; x += OUTPUTS) {
+        const int columns = MIN(width - x, OUTPUTS);
+        for (int y = 0, row = 0; y < out_rows + taps - 1; y++) {
+            multiply_row(ring + row * ROW, OUTPUTS, in + y * stride + x, columns, window);
+            row = row + 1 == taps ? 0 : row + 1;  /* the oldest now */
+            if (y >= taps - 1)
+                add_products(out + (y - taps + 1) * out_stride + x, columns, ring, offset[row], taps);
+        }
     }
 }
 
@@ -302,24 +183,19 @@ void iqa_convolve_avx2(float *img, int w, int h, const float *kernel_h, const fl
                        int kw, int kh, int normalized, float *workspace, float *result, int *rw,
                        int *rh)
 {
-    VMAF_ASSERT_DEBUG(img != NULL);
-    VMAF_ASSERT_DEBUG(kernel_h != NULL);
-    VMAF_ASSERT_DEBUG(kernel_v != NULL);
-    VMAF_ASSERT_DEBUG(normalized == 1);
+    assert(img != NULL);
+    assert(kernel_h != NULL);
+    assert(kernel_v != NULL);
+    assert(kw <= MAX_TAPS && kh <= MAX_TAPS);
+    assert(normalized == 1);
     (void)normalized;
 
-    const int uc = kw / 2;
-    const int vc = kh / 2;
-    const int kw_even = (kw & 1) ? 0 : 1;
-    const int kh_even = (kh & 1) ? 0 : 1;
     const int dst_w = w - kw + 1;
     const int dst_h = h - kh + 1;
 
     /* libvmaf-fast: a picture narrower or shorter than the kernel has no
      * position where the kernel fits, so no output: the scalar filter's
-     * loops then do nothing and it reports the same sizes. The passes below
-     * need at least one output (a 9x9 picture under SSIM's 11x11 window
-     * failed their asserts). */
+     * loops then do nothing and it reports the same sizes. */
     if (dst_w < 1 || dst_h < 1) {
         if (rw)
             *rw = dst_w;
@@ -351,8 +227,9 @@ void iqa_convolve_avx2(float *img, int w, int h, const float *kernel_h, const fl
         owned = 1;
     }
 
-    h_pass_avx2(img, w, uc, kw_even, kh_even, dst_h, dst_w, vc, kernel_h, img_cache);
-    v_pass_avx2(img_cache, w, vc, kh_even, dst_h, dst_w, uc, kernel_v, dst);
+    const Window across = find_values(kernel_h, kw), down = find_values(kernel_v, kh);
+    filter_across(img_cache, img, w, dst_w, h, &across);
+    filter_down(dst, dst_w, img_cache, w, dst_w, dst_h, &down);
 
     if (owned) {
         free(img_cache);

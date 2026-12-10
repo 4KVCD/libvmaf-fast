@@ -10,21 +10,12 @@
 #define LIBVMAF_FEATURE_X86_CONVOLVE_AVX2_H
 
 /*
- * AVX2 bit-exact fast path for `iqa_convolve` — 1-D separable,
- * 11-tap Gaussian or 8-tap box kernel, normalised, no border
- * reflection.
- *
- * Primitive-argument signature decouples x86 SIMD sources from the
- * vendored iqa/convolve.h `struct iqa_kernel` (keeps the x86_avx2 static
- * library's include set narrow, matching the rest of core/src/feature/x86/).
- *
- * Bit-identical to the scalar reference by construction: `__m256d`
- * (4-lane double) accumulator with separate `_mm256_mul_pd` /
- * `_mm256_add_pd` to mirror the scalar's unfused `sum += a*b`.
- *
- * See docs/adr/0138-iqa-convolve-avx2-bitexact-double.md and
- * docs/research/0011-iqa-convolve-avx2.md.
+ * iqa/convolve.c's 1D separable filter for AVX2: normalized kernels of at most
+ * CONVOLVE_AVX2_MAX_TAPS taps each way, outputs only where the kernel is all
+ * inside the picture. The same outputs as plain C's. workspace (w x h floats)
+ * and result may be NULL: the function then has its own, and works in place.
  */
+#define CONVOLVE_AVX2_MAX_TAPS 15
 void iqa_convolve_avx2(float *img, int w, int h, const float *kernel_h, const float *kernel_v,
                        int kw, int kh, int normalized, float *workspace, float *result, int *rw,
                        int *rh);
