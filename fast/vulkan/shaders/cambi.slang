@@ -355,12 +355,16 @@ void main(uint3 id : SV_DispatchThreadID)
 // it taken away. A workgroup takes a tile of S columns and a band of rows;
 // in shared memory it keeps, per column its windows reach, how many masked,
 // in-band pixels of each value the window's rows have there (a byte: at most
-// 2 * pad + 1 <= 65), and a pixel's count of a value is the sum of the bytes
-// of its window's 2 * pad + 1 columns. The values are taken VALUES at a time
-// (window k: the values 56k - 4 .. 56k + 59, for the pixels of value
-// 56k .. 56k + 55, which read their value +- 4), only the windows the tile's
-// pixels are in: one or two where the picture is flat, which is where pixels
-// are masked. For pads up to 32 (CVALUES otherwise).
+// 2 * pad + 1 <= 65), and the same of every eight columns. A pixel's count of a
+// value is the sum over its window's 2 * pad + 1 columns: of the eights they are
+// in, less the columns of the first and the last eight outside it. (The bytes
+// alone, up to 16 words a count, made the pass 1.25 times as long with a
+// 3840x1608 picture's windows of 59 on an RTX 3070, as long with 1920x1080's of 33.)
+// The values are taken VALUES at a time (window k: from 56k - 4 to 56k + 59 above
+// the lowest of the tile's pixels, for those 56k .. 56k + 55 above it, which read
+// their value +- 4), only the windows the tile's pixels are in: mostly one where
+// the picture is flat, which is where pixels are masked. For pads up to 32
+// (CVALUES otherwise).
 // A thread loads and counts the four pixels of a row whose counts share a word:
 // loading and counting them one by one was half of the pass on an RTX 3070. Of
 // each window of values only the columns that its own pixels reach are counted:
@@ -376,11 +380,15 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
 #define COLS (S + 2 * MAX_PAD)  // the columns its windows reach: less shared memory, more workgroups at once
 #define WORDS (COLS / 4)
+#define EIGHTS (COLS / 16)  // the words of a value's eights of columns, two a word
+#define MAX_EIGHTS ((2 * MAX_PAD - 1) / 16 + 2)  // those that a window's 2 * pad + 1 columns are in, at most
 #define VALUES 64        // a window of values
 #define CORE 56          // VALUES - 2 * NUM_DIFFS
 #define MAX_ROWS 128     // rows per workgroup, at most
 
-groupshared uint gCounts[VALUES * WORDS + 1];  // [value - the window's first][column], a byte each (+ 1: window_count)
+groupshared uint gCounts[VALUES * WORDS];  // [value - the window's first][column], a byte each
+groupshared uint gEights[VALUES * EIGHTS + 1];  // [value - the window's first][eight columns], 16 bits each (+ 1: window_count)
+groupshared uint gLowest;                  // the lowest value of the tile's pixels
 groupshared uint gWindows;                 // the windows the tile's pixels are in (bits)
 groupshared uint gRowWindows[MAX_ROWS];   // and each row's
 groupshared uint gFirst[32], gLast[32];   // the first and last of the tile's columns with pixels in each window
@@ -412,37 +420,46 @@ int pixel_at(int x, int y)
 void count_pixels(int4 compact, uint j, int first, bool remove)
 {
     const uint4 local = uint4(compact - first);  // (NONE and values below the window: past VALUES too)
+    const uint eight = 1u << ((j & 2u) * 8u);
     [unroll] for (uint i = 0; i < 4; ++i) {
         const uint one = 1u << (i * 8u);
         // (local below 64: masked so, the compiler multiplies in 24 bits)
-        if (local[i] < VALUES) InterlockedAdd(gCounts[(local[i] & 63u) * WORDS + j], remove ? 0u - one : one);
+        if (local[i] < VALUES) {
+            InterlockedAdd(gCounts[(local[i] & 63u) * WORDS + j], remove ? 0u - one : one);
+            InterlockedAdd(gEights[(local[i] & 63u) * EIGHTS + (j >> 2)], remove ? 0u - eight : eight);
+        }
     }
 }
 
-#define MAX_WORDS ((2 * MAX_PAD + 3) / 4 + 1)  // the words a window's 2 * pad + 1 columns are in, at most
-
 // The pixels of value first + local in the window that starts at local column
-// t: a fixed number of words read (those past the window's last, inside
-// gCounts, left out), so that their reads are made together. A byte is at most 65
-// (2 * pad + 1 rows), so three words add up bytewise without a carry (at
-// most 195) before they are split into 16-bit halves.
+// t: a fixed number of words read (those of eights past the window's last, inside
+// gEights, left out), so that their reads are made together.
 uint window_count(int local, uint t, int pad)
 {
-    const uint base = (uint(local) & 63u) * WORDS + (t >> 2), last = t + uint(2 * pad);  // (local 0 .. 63: in 24 bits)
-    const uint words = (last >> 2) - (t >> 2);  // the last's, from the first
-    uint sum = 0, bytewise = 0;
-    [unroll] for (uint k = 0; k < MAX_WORDS; ++k) {
-        uint bytes = gCounts[base + k];  // (inside gCounts also past the window: no branch)
-        if (k > words) bytes = 0;
-        if (k == 0) bytes &= 0xFFFFFFFFu << ((t & 3u) * 8u);
-        if (k == words) bytes &= 0xFFFFFFFFu >> ((3u - (last & 3u)) * 8u);
-        bytewise += bytes;
-        if (k % 3u == 2u || k == MAX_WORDS - 1) {
-            sum += (bytewise & 0x00FF00FFu) + ((bytewise >> 8) & 0x00FF00FFu);
-            bytewise = 0;
-        }
+    const uint value = uint(local) & 63u, last = t + uint(2 * pad);  // (local 0 .. 63: in 24 bits)
+    // The eights the window's columns are in (a half at most 5 * 8 * 65).
+    const uint words = (last >> 4) - (t >> 4);  // the last's word, from the first's
+    uint sum = 0;
+    [unroll] for (uint k = 0; k < MAX_EIGHTS; ++k) {
+        uint two = gEights[value * EIGHTS + (t >> 4) + k];  // (inside gEights also past the window: no branch)
+        if (k > words) two = 0;
+        if (k == 0 && (t & 8u) != 0) two &= 0xFFFF0000u;
+        if (k == words && (last & 8u) == 0) two &= 0xFFFFu;
+        sum += two;
     }
-    return (sum & 0xFFFFu) + (sum >> 16);
+    // The columns of the first eight before the window, and of the last after it:
+    // two words each, whose masked bytes (at most 65) add up without a carry.
+    const uint before = t & 7u, after = 7u - (last & 7u);
+    const uint before0 = before >= 4 ? ~0u : (1u << (before * 8u)) - 1u;
+    const uint before1 = before >= 4 ? (1u << ((before - 4) * 8u)) - 1u : 0u;
+    const uint after0 = after >= 4 ? ~(~0u >> ((after - 4) * 8u)) : 0u;
+    const uint after1 = after >= 4 ? ~0u : ~(~0u >> (after * 8u));
+    const uint first = value * WORDS + ((t >> 3) << 1), end = value * WORDS + ((last >> 3) << 1);
+    const uint left = (gCounts[first] & before0) + (gCounts[first + 1] & before1);
+    const uint right = (gCounts[end] & after0) + (gCounts[end + 1] & after1);
+    const uint outside = (left & 0x00FF00FFu) + ((left >> 8) & 0x00FF00FFu)
+                       + (right & 0x00FF00FFu) + ((right >> 8) & 0x00FF00FFu);
+    return (sum & 0xFFFFu) + (sum >> 16) - (outside & 0xFFFFu) - (outside >> 16);
 }
 
 [shader("compute")]
@@ -450,26 +467,36 @@ uint window_count(int local, uint t, int pad)
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
 {
     const int w = int(pc[0]), h = int(pc[1]), pad = int(pc[2]);
-    const int bandBase = int(pc[4]), bandSize = int(pc[5]);
+    const int bandBase = int(pc[4]);
     const int x0 = int(group.x) * S, y0 = int(group.y * pc[14]);
     const int y1 = min(y0 + int(pc[14]), h);
     const int x = x0 + int(t);
     const int rows = y1 - y0;
-    if (t == 0) gWindows = 0;
+    if (t == 0) {
+        gWindows = 0;
+        gLowest = NONE;
+    }
     for (int i = int(t); i < rows; i += 64) gRowWindows[i] = 0;
     if (t < 32) {
         gFirst[t] = S;
         gLast[t] = 0;
     }
     GroupMemoryBarrierWithGroupSync();
-    // The windows of values the tile's masked, in-band pixels are in, in all
-    // and row by row; the other pixels' c-values are 0.
+    // The lowest value of the tile's masked, in-band pixels: the windows of values
+    // start there, so that a flat tile's pixels are seldom in two.
+    uint lowest = NONE;
+    for (int y = y0; y < y1 && x < w; ++y) lowest = min(lowest, uint(pixel_at(x, y)));
+    InterlockedMin(gLowest, lowest);
+    GroupMemoryBarrierWithGroupSync();
+    const int low = int(gLowest);
+    // The windows the pixels are in, in all and row by row; the other pixels'
+    // c-values are 0.
     uint windows = 0;
     for (int y = y0; y < y1; ++y) {
         if (x >= w) break;
         const int compact = pixel_at(x, y);
         if (compact != NONE) {
-            const uint bit = 1u << (uint(compact) / CORE);
+            const uint bit = 1u << (uint(compact - low) / CORE);
             windows |= bit;
             InterlockedOr(gRowWindows[y - y0], bit);
         } else {
@@ -490,7 +517,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
         const int k = int(firstbitlow(todo));
         const uint bit = 1u << uint(k);
         todo &= todo - 1;
-        const int first = k * CORE - NUM_DIFFS;
+        const int first = low + k * CORE - NUM_DIFFS;
         // The window slides from the first row with pixels in it to the last.
         int ys = rows, ye = -1;
         for (int i = 0; i < rows; ++i) {
@@ -505,6 +532,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
         const int from = int(gFirst[k] + uint(margin - pad)) >> 2;
         const int across = (int(gLast[k] + uint(margin + pad)) >> 2) - from + 1;
         for (uint i = t; i < VALUES * WORDS; i += 64) gCounts[i] = 0;
+        for (uint i = t; i < VALUES * EIGHTS; i += 64) gEights[i] = 0;
         GroupMemoryBarrierWithGroupSync();
         // The window of row ys, word by word, four loads at a time.
         const int words = 2 * pad * across;
@@ -536,7 +564,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
             if (counts4) count_pixels(pixels, word, first, remove);
             if ((gRowWindows[y - y0] & bit) == 0) continue;  // nothing to read: no barrier
             GroupMemoryBarrierWithGroupSync();
-            if (o != NONE && o / CORE == k) {
+            if (o != NONE && (o - low) / CORE == k) {
                 const int compact = o, I = o + bandBase;
                 float c = 0.0;
                 const int local = compact - first;  // 4 .. 59: its value +- 4 are in the window
@@ -548,9 +576,9 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
                 const int value = I + NUM_DIFFS;
                 [unroll] for (int d = 0; d < NUM_DIFFS; ++d) {
                     if (value <= int(pc[6 + d]) && value + d + 1 > int(pc[3])) {
-                        // (The gate keeps compact + d + 1 inside the band, as on the CPU.)
-                        const uint p1 = compact + d + 1 < bandSize ? counts[NUM_DIFFS + d + 1] : 0u;
-                        const uint p2 = compact - d - 1 >= 0 ? counts[NUM_DIFFS - d - 1] : 0u;
+                        // (Values outside the band have no counts.)
+                        const uint p1 = counts[NUM_DIFFS + d + 1];
+                        const uint p2 = counts[NUM_DIFFS - d - 1];
                         const uint pm = p1 > p2 ? p1 : p2;
                         const float val = float(int(pc[10 + d]) * int(p0) * int(pm)) * reciprocal[pm + p0];
                         if (val > c) c = val;
@@ -558,9 +586,8 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
                 }
                 cValues[y * w + x] = asuint(c);
             }
-            GroupMemoryBarrierWithGroupSync();
+            GroupMemoryBarrierWithGroupSync();  // (also after the last row, which has pixels in the window)
         }
-        GroupMemoryBarrierWithGroupSync();
     }
 }
 
