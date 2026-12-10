@@ -131,6 +131,7 @@ $shaders = [ordered]@{
     'convert_resize_float' = 'convert', 'STEP=1', 'NO_CONTRACTION=1'
     'convert_resize_int16' = 'convert', 'STEP=2', 'NO_CONTRACTION=1'
     'convert_colour'       = 'convert', 'STEP=3', 'NO_CONTRACTION=1'
+    'convert_colour_up'    = 'convert', 'STEP=3', 'UPSAMPLE=1', 'NO_CONTRACTION=1'  # (with the resizes down)
     'convert_samples'      = 'convert', 'STEP=4', 'NO_CONTRACTION=1'
     # CIEDE2000 (shaders/ciede.slang), in float.
     'ciede_8'           = 'ciede', 'BPC16=0'

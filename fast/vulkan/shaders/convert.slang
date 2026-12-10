@@ -9,7 +9,8 @@
 // each step's arithmetic). One dispatch per step:
 //   STEP 1  RESIZE_FLOAT_H / _V (push constant `vertical`)
 //   STEP 2  RESIZE_INT16_H / _V
-//   STEP 3  COLOUR
+//   STEP 3  COLOUR (UPSAMPLE: with the resizes down before it, which then
+//           have no dispatch of their own)
 //   STEP 4  CONVERT
 // The plan's samples come out bit for bit as zimg's on the CPU only if every
 // float operation rounds as there: the shader is compiled with NO_CONTRACTION
@@ -27,6 +28,10 @@
 // samples of a row, so that a 16-bit target word is written whole by one
 // thread.
 
+#ifndef UPSAMPLE
+#define UPSAMPLE 0
+#endif
+
 [[vk::binding(0)]] StructuredBuffer<uint> plan;
 [[vk::binding(1)]] StructuredBuffer<uint> source;
 [[vk::binding(2)]] RWStructuredBuffer<uint> scratch;
@@ -36,7 +41,7 @@
 [[vk::push_constant]] cbuffer Constants {
     uint step;      // the step record's offset in `plan`
     uint places;    // the offset of the buffers' places: three words each (where, base, stride)
-    uint vertical;  // a resize's direction
+    uint vertical;  // a resize's direction; UPSAMPLE: where the down steps' offsets are in `plan`
     uint zero;      // 0.0f, from outside so that fma(c, x, +0.0) is not folded into c * x
 };
 
@@ -219,6 +224,44 @@ uint resize_sample(uint x, uint y)
 }
 #endif
 
+#if STEP == 3 && UPSAMPLE
+// The chroma upsample's resize down made in the colour step (UPSAMPLE,
+// convert_colour_up): where the plan makes a colour step's plane by a float
+// resize across a source plane and then one down into scratch
+// (conversion.cpp's plan_upsample), the across step runs as planned but into
+// scratch that the colour step leaves alone, and each colour sample's value
+// of the plane is what the down step would have written there, made here
+// from the across step's samples as that step makes it. Push constant
+// `vertical` is where the down steps are, a word a plane (0: the plane read
+// as planned); the host has pointed each one's input at the across step's
+// output.
+
+// What down step `d` writes at (x, y): its taps into accumulators k % 2, as
+// STEP 1 adds them.
+uint down_value(uint d, uint x, uint y)
+{
+    const uint fw = plan[d + S_FILTER_WIDTH], table = plan[d + S_TABLE];
+    const uint coef = table + plan[d + S_OUT_H] + y * fw;
+    const uint inW = plan[d + S_IN_W];
+    uint at = plan[table + y] * inW + x;
+    const Place in = place_of(plan[d + S_IN]);
+    float acc0 = 0.0, acc1 = 0.0;
+    for (uint k = 0; k < fw; ++k, at += inW) {
+        const float c = asfloat(plan[coef + k]);
+        const float v = read_value(d + S_READ, load(in, at));
+        if (k == 0)
+            acc0 = c * v;
+        else if (k == 1)
+            acc1 = c * v;
+        else if ((k & 1u) == 0u)
+            acc0 = fma(c, v, acc0);
+        else
+            acc1 = fma(c, v, acc1);
+    }
+    return write_value(d + S_WRITE, fw == 1 ? acc0 : acc0 + acc1);
+}
+#endif
+
 #if STEP == 3
 // One colour operation on the three channels.
 void colour_op(uint kind, uint at, inout float v[3])
@@ -243,11 +286,18 @@ void colour_op(uint kind, uint at, inout float v[3])
     v = next;
 }
 
-uint3 colour_sample(uint index)
+uint3 colour_sample(uint x, uint y, uint index)
 {
     float v[3];
-    for (uint p = 0; p < 3; ++p)
-        v[p] = read_value(step + S_READ + 4 * p, load(place_of(plan[step + S_IN + p]), index));
+    for (uint p = 0; p < 3; ++p) {
+#if UPSAMPLE
+        const uint down = plan[vertical + p];
+        const uint raw = down != 0 ? down_value(down, x, y) : load(place_of(plan[step + S_IN + p]), index);
+#else
+        const uint raw = load(place_of(plan[step + S_IN + p]), index);
+#endif
+        v[p] = read_value(step + S_READ + 4 * p, raw);
+    }
     const uint list = plan[step + S_TABLE];
     for (uint k = 0; k < plan[step + S_FILTER_WIDTH]; ++k)
         colour_op(plan[list + 2 * k], plan[list + 2 * k + 1], v);
@@ -273,7 +323,7 @@ void main(uint3 id : SV_DispatchThreadID)
     // Each sample's three planes are read before any is written: the step
     // may write a buffer it reads.
     const uint index = y * outW + x;
-    const uint3 a = colour_sample(index), b = both ? colour_sample(index + 1) : uint3(0, 0, 0);
+    const uint3 a = colour_sample(x, y, index), b = both ? colour_sample(x + 1, y, index + 1) : uint3(0, 0, 0);
     for (uint p = 0; p < 3; ++p)
         store2(place_of(plan[step + S_OUT + p]), outW, x, y, a[p], b[p], both);
 #else

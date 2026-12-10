@@ -32,7 +32,7 @@ SHARED = 1 << 19
 
 def case(name, w=641, h=361, bits=8, frames=7, flags=0, env=None, v1=False, route="submit", step=1, options=None,
          cambi=None, speed=False, ciede=False, ms_ssim=0, convert=False, profile=False, read_buffers=False,
-         evidence=False, expect_fail=False, banded=False, on_off=False, k_edges=False, lanes=0):
+         evidence=False, expect_fail=False, banded=False, on_off=False, k_edges=False, lanes=0, source=(960, 540, 10)):
     """One case: a context, how its frames go in (route) and what it calculates. `route`: submit (vv_submit, or
     vv_submit_v1 where chroma is needed), staging (vv_staging + vv_commit), shared (flag bit 19: vv_shared_next +
     vv_test_fill_slot), host_plane (shared, the distorted luma by vv_shared_host_plane), split (flag bits 19 and 3:
@@ -105,6 +105,12 @@ CASES = [
     # The HDR models' conversion (from 960x540 10-bit PQ to 640x360 16-bit)
     case("v1_convert", v1=True, w=640, h=360, bits=16, convert=True, options=V1_OPTIONS + [1.0]),
     case("v1_convert_speed_cambi", v1=True, w=640, h=360, bits=16, convert=True, speed=True, cambi=0),
+    # ... from the same size, from a smaller one, at 12 bits, and with odd chroma sizes (`source`: w, h, bits)
+    case("v1_convert_same", v1=True, w=640, h=360, bits=16, convert=True, source=(640, 360, 10)),
+    case("v1_convert_up", v1=True, w=640, h=360, bits=16, convert=True, speed=True, source=(320, 180, 10)),
+    case("v1_convert_12", v1=True, w=640, h=360, bits=16, convert=True, source=(960, 540, 12)),
+    case("v1_convert_odd", v1=True, w=642, h=362, bits=16, convert=True, speed=True, source=(482, 270, 10)),
+    case("v1_convert_odd_up", v1=True, w=642, h=362, bits=16, convert=True, source=(322, 182, 12)),
     # Failures: their codes and texts
     case("fail_size", w=16, h=16, frames=0, expect_fail=True),
     case("fail_bits", bits=7, frames=0, expect_fail=True),
@@ -219,7 +225,8 @@ def write_rows(address, stride, plane):
 
 
 def conversion_plans(dist, c):
-    """vv_v1_convert's two plans, from libvmaf: 960x540 10-bit PQ BT.2020 to the context's size at 16 bits, ICtCp."""
+    """vv_v1_convert's two plans, from libvmaf: the case's source (960x540 10-bit unless set) PQ BT.2020 to the
+    context's size at 16 bits, ICtCp."""
     libvmaf = ctypes.CDLL(str(dist / "libvmaf" / "libvmaf.dll"))
 
     class Colour(ctypes.Structure):
@@ -238,8 +245,10 @@ def conversion_plans(dist, c):
     libvmaf.vmaf_picture_convert_gpu_plan.argtypes = [ctypes.POINTER(Picture), ctypes.POINTER(Target),
                                                       ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
                                                       ctypes.POINTER(ctypes.c_size_t)]
-    source = Picture(pix_fmt=1, bpc=10, w=(ctypes.c_uint * 3)(960, 480, 480), h=(ctypes.c_uint * 3)(540, 270, 270),
-                     stride=(ctypes.c_ssize_t * 3)(1920, 960, 960), color=Colour(1, 2, 2, 2))
+    sw, sh, bits = c["source"]
+    source = Picture(pix_fmt=1, bpc=bits, w=(ctypes.c_uint * 3)(sw, sw // 2, sw // 2),
+                     h=(ctypes.c_uint * 3)(sh, sh // 2, sh // 2), stride=(ctypes.c_ssize_t * 3)(2 * sw, sw, sw),
+                     color=Colour(1, 2, 2, 2))
     target = Target(pix_fmt=1, bpc=16, w=c["w"], h=c["h"], color=Colour(1, 2, 2, 3), resample_filter=3)
     plans, words = [], []
     for _side in range(2):
@@ -262,7 +271,7 @@ class Run:
         sample = 1 if c["bits"] <= 8 else 2
         self.stride = (c["w"] * sample + 3) & ~3
         self.plans = conversion_plans(dist, c) if c["convert"] else None
-        source = (960, 540, 10) if c["convert"] else (c["w"], c["h"], c["bits"])
+        source = c["source"] if c["convert"] else (c["w"], c["h"], c["bits"])
         self.pairs = frames(*source, c["frames"], seed=zlib.crc32(c["name"].encode()), banded=c["banded"])
         self.device, self.dist = device, dist
         self.topk = CAMBI_OPTIONS[3]  # (cambi_edges)

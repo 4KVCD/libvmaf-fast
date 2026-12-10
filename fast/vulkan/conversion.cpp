@@ -9,6 +9,8 @@
 
 #include "../../libvmaf/include/libvmaf/picture_gpu_plan.h"
 
+#include <algorithm>
+
 namespace vv {
 namespace {
 
@@ -26,6 +28,134 @@ bool plan_buffer_fits(uint32_t kind, uint32_t plane, uint64_t elements, const ui
         return elements == (uint64_t)sourceW[plane] * sourceH[plane];
     const uint64_t targetW = plane ? (uint64_t)(w >> 1) : (uint64_t)w, targetH = plane ? (uint64_t)(h >> 1) : (uint64_t)h;
     return kind == VMAF_GPU_PLAN_TARGET && elements == targetW * targetH;
+}
+
+// The upsample's resize down made in the colour step (convert.slang's
+// UPSAMPLE; the plans have it for the chroma planes): where a checked plan's
+// colour step reads a plane that a float
+// resize down wrote into scratch from what a float resize across wrote into
+// scratch from a source plane, the down step is left out (its pass, and its
+// output written and read again): the across step writes somewhere the steps
+// leave alone until the colour step has read it, which makes the down step's
+// samples from there. Only where no step that runs reads what the plan would
+// have had in a buffer by then that is not there; else nothing changes.
+struct Upsample {
+    std::vector<char> skip;  // the down steps left out
+    uint32_t down[3] = {};   // the colour step's plane p's down step's offset (0: the plane read as planned)
+    uint32_t across[3] = {}; // ... and its across step's index
+    // Where an across step writes: a plan scratch buffer's elements from
+    // `offset` on, or new scratch (buffer -1).
+    struct Room { int buffer = -1; uint64_t offset = 0, elements = 0; } room[3];
+};
+
+Upsample plan_upsample(const uint32_t *plan)
+{
+    const uint32_t steps = plan[VMAF_GPU_PLAN_H_STEP_COUNT], buffers = plan[VMAF_GPU_PLAN_H_BUFFER_COUNT];
+    auto step = [&](uint32_t i) { return plan + plan[VMAF_GPU_PLAN_H_STEPS] + i * VMAF_GPU_PLAN_STEP_WORDS; };
+    auto record = [&](uint32_t b) { return plan + plan[VMAF_GPU_PLAN_H_BUFFERS] + b * VMAF_GPU_PLAN_BUFFER_WORDS; };
+    // The last step before `before` that writes buffer b, or -1.
+    auto writer = [&](uint32_t b, uint32_t before) {
+        for (int j = (int)before - 1; j >= 0; --j)
+            for (uint32_t p = 0; p < step((uint32_t)j)[VMAF_GPU_PLAN_S_PLANES]; ++p)
+                if (step((uint32_t)j)[VMAF_GPU_PLAN_S_OUT + p] == b)
+                    return j;
+        return -1;
+    };
+    Upsample none, u;
+    u.skip.assign(steps, 0);
+    int colour = -1;
+    for (uint32_t i = 0; i < steps; ++i)
+        if (step(i)[VMAF_GPU_PLAN_S_KIND] == VMAF_GPU_PLAN_COLOUR) {
+            if (colour >= 0)
+                return none;
+            colour = (int)i;
+        }
+    if (colour < 0)
+        return none;
+    const uint32_t *c = step((uint32_t)colour);
+    std::vector<char> moved(steps, 0);  // the across steps, which write elsewhere
+    bool any = false;
+    for (uint32_t p = 0; p < 3; ++p) {
+        const int down = writer(c[VMAF_GPU_PLAN_S_IN + p], (uint32_t)colour);
+        if (down < 0 || step((uint32_t)down)[VMAF_GPU_PLAN_S_KIND] != VMAF_GPU_PLAN_RESIZE_FLOAT_V)
+            continue;
+        const uint32_t *d = step((uint32_t)down);
+        const int across = writer(d[VMAF_GPU_PLAN_S_IN], (uint32_t)down);
+        if (across < 0 || step((uint32_t)across)[VMAF_GPU_PLAN_S_KIND] != VMAF_GPU_PLAN_RESIZE_FLOAT_H || moved[(size_t)across])
+            continue;
+        const uint32_t *a = step((uint32_t)across);
+        if (record(a[VMAF_GPU_PLAN_S_IN])[VMAF_GPU_PLAN_B_KIND] != VMAF_GPU_PLAN_SOURCE
+            || record(a[VMAF_GPU_PLAN_S_OUT])[VMAF_GPU_PLAN_B_KIND] != VMAF_GPU_PLAN_SCRATCH
+            || record(d[VMAF_GPU_PLAN_S_OUT])[VMAF_GPU_PLAN_B_KIND] != VMAF_GPU_PLAN_SCRATCH
+            || a[VMAF_GPU_PLAN_S_OUT_W] != d[VMAF_GPU_PLAN_S_IN_W] || a[VMAF_GPU_PLAN_S_OUT_H] != d[VMAF_GPU_PLAN_S_IN_H]
+            || d[VMAF_GPU_PLAN_S_OUT_W] != c[VMAF_GPU_PLAN_S_OUT_W] || d[VMAF_GPU_PLAN_S_OUT_H] != c[VMAF_GPU_PLAN_S_OUT_H])
+            continue;
+        u.down[p] = (uint32_t)(d - plan);
+        u.across[p] = (uint32_t)across;
+        u.room[p].elements = (uint64_t)a[VMAF_GPU_PLAN_S_OUT_W] * a[VMAF_GPU_PLAN_S_OUT_H];
+        u.skip[(size_t)down] = moved[(size_t)across] = 1;
+        any = true;
+    }
+    if (!any)
+        return none;
+    // Whether every step that runs reads only what it would have read
+    // without the change, with the rooms as in u. fresh[b]: how many of
+    // buffer b's leading elements hold what the plan has there by now (all
+    // at the start; none once a step left out or moved would have written
+    // it, or a room is written in it, until a step that runs writes it
+    // again). And no step that runs writes a room's buffer from the room's
+    // across step to the colour step.
+    auto holds = [&]() {
+        std::vector<uint64_t> fresh(buffers, UINT64_MAX);
+        for (uint32_t i = 0; i < steps; ++i) {
+            const uint32_t *s = step(i);
+            const uint32_t planes = s[VMAF_GPU_PLAN_S_PLANES];
+            if (u.skip[i]) {  // (what it would write is not there: the colour step makes it from the room)
+                fresh[s[VMAF_GPU_PLAN_S_OUT]] = 0;
+                continue;
+            }
+            for (uint32_t p = 0; p < planes; ++p)
+                if (!((int)i == colour && u.down[p])
+                    && (uint64_t)s[VMAF_GPU_PLAN_S_IN_W] * s[VMAF_GPU_PLAN_S_IN_H] > fresh[s[VMAF_GPU_PLAN_S_IN + p]])
+                    return false;
+            for (uint32_t p = 0; p < planes; ++p) {
+                const uint32_t out = s[VMAF_GPU_PLAN_S_OUT + p];
+                if (moved[i]) {
+                    fresh[out] = 0;  // (the across step's own output, which it no longer writes)
+                    continue;
+                }
+                for (uint32_t q = 0; q < 3; ++q)
+                    if (u.down[q] && u.room[q].buffer == (int)out && u.across[q] < i && (int)i <= colour)
+                        return false;
+                fresh[out] = std::max<uint64_t>(fresh[out], (uint64_t)s[VMAF_GPU_PLAN_S_OUT_W] * s[VMAF_GPU_PLAN_S_OUT_H]);
+            }
+            for (uint32_t q = 0; q < 3; ++q)
+                if (u.down[q] && u.across[q] == i && u.room[q].buffer >= 0)
+                    fresh[(uint32_t)u.room[q].buffer] = 0;
+        }
+        return true;
+    };
+    if (!holds())
+        return none;
+    // Each room in plan scratch where it fits and holds, the rooms of a
+    // buffer one after another; else new scratch.
+    std::vector<uint64_t> used(buffers, 0);
+    for (uint32_t p = 0; p < 3; ++p) {
+        if (!u.down[p])
+            continue;
+        for (uint32_t b = 0; b < buffers && u.room[p].buffer < 0; ++b) {
+            if (record(b)[VMAF_GPU_PLAN_B_KIND] != VMAF_GPU_PLAN_SCRATCH
+                || used[b] + u.room[p].elements > record(b)[VMAF_GPU_PLAN_B_ELEMENTS])
+                continue;
+            u.room[p].buffer = (int)b;
+            u.room[p].offset = used[b];
+            if (holds())
+                used[b] += u.room[p].elements;
+            else
+                u.room[p].buffer = -1;
+        }
+    }
+    return u;
 }
 
 // A side's plan checked, step by step, so that the shaders read and write
@@ -113,7 +243,7 @@ int Conversion::load_plan(int side, const uint32_t *plan, size_t words, int w, i
 }
 
 // A side's places (convert.slang: where each plan buffer is, for each slot),
-// its plan and places on the GPU, its scratch, and a pass per step.
+// its plan and places on the GPU, its scratch, and a pass per step that runs.
 int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
 {
     // What the passes are built from, by the names it had as the context's.
@@ -126,11 +256,29 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
     ConvertSide &c = convertSides[side];
     const uint32_t buffers = c.words[VMAF_GPU_PLAN_H_BUFFER_COUNT];
     const uint32_t chromaStride = chroma_stride_bytes(w), chromaPlane = chromaStride * (uint32_t)(h / 2);
+    // The resize down in the colour step where the plan allows
+    // (plan_upsample). In the words on the GPU each moved across step writes,
+    // and its down step reads, a buffer numbered after the plan's (its room:
+    // in a plan scratch buffer or in new scratch), and the down steps'
+    // offsets follow the plan (push constant `vertical`).
+    const Upsample up = plan_upsample(c.words.data());
+    uint32_t rooms = 0;
+    for (uint32_t p = 0; p < 3; ++p) {
+        if (!up.down[p])
+            continue;
+        const uint32_t room = buffers + rooms++;
+        c.words[c.words[VMAF_GPU_PLAN_H_STEPS] + up.across[p] * VMAF_GPU_PLAN_STEP_WORDS + VMAF_GPU_PLAN_S_OUT] = room;
+        c.words[up.down[p] + VMAF_GPU_PLAN_S_IN] = room;
+    }
+    const uint32_t downAt = (uint32_t)c.words.size();
+    c.words.insert(c.words.end(), up.down, up.down + 3);
     std::vector<uint32_t> places;
     uint64_t scratchWords = 0;
+    std::vector<uint64_t> scratchAt(buffers);
     for (size_t k = 0; k < slots.size(); ++k) {
         scratchWords = 0;
         for (uint32_t b = 0; b < buffers; ++b) {
+            scratchAt[b] = scratchWords;
             const uint32_t *record = c.words.data() + c.words[VMAF_GPU_PLAN_H_BUFFERS] + b * VMAF_GPU_PLAN_BUFFER_WORDS;
             const uint32_t plane = record[VMAF_GPU_PLAN_B_PLANE];
             switch (record[VMAF_GPU_PLAN_B_KIND]) {
@@ -151,11 +299,21 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
                 break;
             }
         }
+        for (const Upsample::Room &room : up.room) {
+            if (!room.elements)
+                continue;
+            if (room.buffer >= 0) {
+                places.insert(places.end(), { 1u, (uint32_t)(scratchAt[(size_t)room.buffer] + room.offset), 0u });
+            } else {
+                places.insert(places.end(), { 1u, (uint32_t)scratchWords, 0u });
+                scratchWords += room.elements;
+            }
+        }
     }
     if (scratchWords >= (1ull << 30) || (uint64_t)slots.size() * convertSourceBytes >= (1ull << 32))
         return fail(-3, "the conversion's pictures are too large");
     c.placesAt = (uint32_t)c.words.size();
-    c.placesWords = 3 * buffers;
+    c.placesWords = 3 * (buffers + rooms);
     c.words.insert(c.words.end(), places.begin(), places.end());
     const uint32_t *plan = c.words.data();
     const uint32_t placesAt = c.placesAt;
@@ -167,13 +325,18 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
         return error;
     Buffer *luma = side ? &picDis : &picRef;
     for (uint32_t i = 0; i < plan[VMAF_GPU_PLAN_H_STEP_COUNT]; ++i) {
+        if (rooms && up.skip[i])
+            continue;
         const uint32_t at = plan[VMAF_GPU_PLAN_H_STEPS] + i * VMAF_GPU_PLAN_STEP_WORDS;
         const uint32_t kind = plan[at + VMAF_GPU_PLAN_S_KIND];
-        const int shader = kind == VMAF_GPU_PLAN_COLOUR ? kShader_convert_colour
+        const bool withDown = kind == VMAF_GPU_PLAN_COLOUR && rooms;
+        const int shader = withDown ? kShader_convert_colour_up
+                           : kind == VMAF_GPU_PLAN_COLOUR ? kShader_convert_colour
                            : kind == VMAF_GPU_PLAN_CONVERT ? kShader_convert_samples
                            : kind <= VMAF_GPU_PLAN_RESIZE_FLOAT_V ? kShader_convert_resize_float
                                                                   : kShader_convert_resize_int16;
-        const uint32_t vertical = kind == VMAF_GPU_PLAN_RESIZE_FLOAT_V || kind == VMAF_GPU_PLAN_RESIZE_INT16_V;
+        const uint32_t vertical = withDown ? downAt
+                                  : kind == VMAF_GPU_PLAN_RESIZE_FLOAT_V || kind == VMAF_GPU_PLAN_RESIZE_INT16_V;
         // (the places' offset is slot 0's here: record_convert pushes the frame's slot's)
         const uint32_t constants[4] = { at, placesAt, vertical, 0 };  // (the last: 0.0f)
         const uint32_t outW = plan[at + VMAF_GPU_PLAN_S_OUT_W], outH = plan[at + VMAF_GPU_PLAN_S_OUT_H];
@@ -186,6 +349,8 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
         // SpEED's chroma is the slot's own: a set a slot for a step that writes it.
         bool writesChroma = false;
         for (uint32_t p = 0; p < plan[at + VMAF_GPU_PLAN_S_PLANES]; ++p) {
+            if (plan[at + VMAF_GPU_PLAN_S_OUT + p] >= buffers)
+                continue;
             const uint32_t *out = plan + plan[VMAF_GPU_PLAN_H_BUFFERS]
                                   + plan[at + VMAF_GPU_PLAN_S_OUT + p] * VMAF_GPU_PLAN_BUFFER_WORDS;
             writesChroma = writesChroma || (out[VMAF_GPU_PLAN_B_KIND] == VMAF_GPU_PLAN_TARGET && out[VMAF_GPU_PLAN_B_PLANE]);
