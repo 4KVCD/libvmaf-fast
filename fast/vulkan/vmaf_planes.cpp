@@ -68,7 +68,10 @@ int VmafPlanes::enable(const BuildEnv &env, Buffer &logTable)
                                  env.shared, env.resize2d, env.colourAcross, env.narrowScratch, env.sharedChroma,
                                  env.sharedChromaSpacing, env.sharedChromaStride, picRef, picDis, env.acc, divTable,
                                  plane.bandsRef, plane.bandsDis, plane.motion, plane.scored, env.upload, env.compile };
-        if (int error = plane.vmaf.build(planeEnv, logTable, plane.slotBase))
+        builder.pushed = pushed && reads_chroma();
+        const int error = plane.vmaf.build(planeEnv, logTable, plane.slotBase);
+        builder.pushed = false;
+        if (error)
             return error;
         for (std::vector<Pass> *list : { &plane.motion[0], &plane.motion[1], &plane.scored })
             turns_by_level(*list);

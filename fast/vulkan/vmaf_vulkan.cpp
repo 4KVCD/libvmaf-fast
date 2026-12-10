@@ -99,6 +99,7 @@ vv::Tuning vv::Tuning::read()
     on("VV_RESIZE_2D", t.resize2d);
     on("VV_COLOUR_ACROSS", t.colourAcross);
     on("VV_NARROW_SCRATCH", t.narrowScratch);
+    on("VV_PLANES_PUSHED", t.planesPushed);
     if (const char *text = getenv("VV_COPY_THREADS"))
         t.copyThreads = (unsigned)std::clamp(atoi(text), 1, 16);
     if (const char *text = getenv("VV_SUBGROUP"))
@@ -315,6 +316,7 @@ void vv_context::choose_routes(const CreateFlags &f, const Tuning &tuning)
     vmaf.choose_routes(tuning, gpu.subgroupSums, f.decoupleVariant, passLimit, v1);
     for (VmafPlanes::Plane &plane : vmafPlanes.planes)  // (VMAF on planes: VMAF v0.6.1's, in a VMAF v1 context)
         plane.vmaf.choose_routes(tuning, gpu.subgroupSums, f.decoupleVariant, passLimit, false);
+    vmafPlanes.pushed = tuning.planesPushed;
 
     // The pictures from a decoder's textures: VMAF v1 at 8 or 10 bits (NV12,
     // P010), motion against the frame before (not the five-frame window).

@@ -73,7 +73,7 @@ VkResult Pipelines::compile_one(int shader, const std::vector<uint32_t> &words, 
 
 // Every pass's pipeline: those not made yet compiled (a specialized shader
 // anew for each set of values of its constants, which may follow the picture's
-// size), then given to the passes.
+// size, or once for its pushed passes), then given to the passes.
 // One at a time in the process: NVIDIA's driver crashed inside
 // vkCreateComputePipelines (an access violation in nvoglv64.dll) while these
 // were compiled a thread each, although the calls may run at once. One at a
@@ -93,6 +93,11 @@ int Pipelines::compile(const std::vector<Pass *> &passes)
         const Pipeline &pipeline = items[pass.shader];
         if (!pipeline.specialized)
             return std::vector<uint32_t>();
+        if (pass.pushed && pipeline.canPush) {  // kPushed (params.slang) 1, the parameters not used
+            std::vector<uint32_t> words(33);
+            words[32] = 1;
+            return words;
+        }
         std::vector<uint32_t> words(pass.constants, pass.constants + pass.constantBytes / 4);
         for (uint32_t k = 0; k < (uint32_t)words.size(); ++k)
             if (!((pipeline.specIds >> k) & 1))
@@ -175,6 +180,8 @@ int Pipelines::make_layouts(int shader, uint32_t bindings)
             pipeline.specialized = true;
             if (code[at + 3] < 32)
                 pipeline.specIds |= 1u << code[at + 3];
+            else if (code[at + 3] == 32)
+                pipeline.canPush = true;
         }
         if (opcode == 71 && length == 4 && code[at + 2] == 33)
             bindingOf.emplace_back(code[at + 1], code[at + 3]);
@@ -389,6 +396,7 @@ int PassBuilder::add(std::vector<Pass> &list, int shader, std::initializer_list<
     }
     memcpy(pass.constants, constants, constantBytes);
     pass.constantBytes = constantBytes;
+    pass.pushed = pushed;
     pass.groups[0] = gx;
     pass.groups[1] = gy;
     pass.groups[2] = 1;

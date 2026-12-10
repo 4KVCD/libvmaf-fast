@@ -1,9 +1,8 @@
-// Derived from libvmaf (https://github.com/Netflix/vmaf): its CUDA feature
-// extractors, Copyright 2016-2023 Netflix, Inc. and Copyright 2021 NVIDIA
-// Corporation, and for VMAF v1 its CPU code (integer_adm.c), Copyright
-// 2016-2020 Netflix, Inc.; licensed under the BSD+Patent License
-// (https://opensource.org/licenses/BSDplusPatent); see LICENSE at the root
-// of this repository.
+// Derived from libvmaf (https://github.com/Netflix/vmaf), whose CUDA feature
+// extractors are Copyright 2016-2023 Netflix, Inc. and Copyright 2021 NVIDIA
+// Corporation, licensed under the BSD+Patent License
+// (https://opensource.org/licenses/BSDplusPatent); see
+// LICENSE at the root of this repository.
 //
 // ADM, the denominator: adm_csf_den_scale_line_kernel (SCALE0) and
 // adm_csf_den_s123_line_kernel of adm_csf_den.cu, the sum of the reference
@@ -25,42 +24,27 @@ struct Params {
     uint slot;
 };
 [[vk::push_constant]] Params pc;
-// The parameters as specialization constants (constant k: Params' word k):
-// the engine compiles the shader for its passes' (a pipeline for each set),
-// and the compiler folds what they decide.
-#if SCALE0
+#include "params.slang"
 [vk::constant_id(0)] const int kSpec_top = 0;
-#define P_top kSpec_top
+#define P_top PARAM(top)
 [vk::constant_id(1)] const int kSpec_left = 0;
-#define P_left kSpec_left
+#define P_left PARAM(left)
 [vk::constant_id(2)] const int kSpec_right = 0;
-#define P_right kSpec_right
+#define P_right PARAM(right)
 [vk::constant_id(3)] const int kSpec_stride = 0;
-#define P_stride kSpec_stride
+#define P_stride PARAM(stride)
 [vk::constant_id(4)] const uint kSpec_shiftSq = 0;
-#define P_shiftSq kSpec_shiftSq
+#define P_shiftSq PARAM(shiftSq)
 [vk::constant_id(5)] const uint kSpec_addSq = 0;
-#define P_addSq kSpec_addSq
+#define P_addSq PARAM(addSq)
 [vk::constant_id(6)] const uint kSpec_shiftCub = 0;
-#define P_shiftCub kSpec_shiftCub
+#define P_shiftCub PARAM(shiftCub)
 [vk::constant_id(7)] const uint kSpec_addCub = 0;
-#define P_addCub kSpec_addCub
+#define P_addCub PARAM(addCub)
 [vk::constant_id(8)] const uint kSpec_shiftAccum = 0;
-#define P_shiftAccum kSpec_shiftAccum
+#define P_shiftAccum PARAM(shiftAccum)
 [vk::constant_id(10)] const uint kSpec_slot = 0;
-#define P_slot kSpec_slot
-#else
-#define P_top pc.top
-#define P_left pc.left
-#define P_right pc.right
-#define P_stride pc.stride
-#define P_shiftSq pc.shiftSq
-#define P_addSq pc.addSq
-#define P_shiftCub pc.shiftCub
-#define P_addCub pc.addCub
-#define P_shiftAccum pc.shiftAccum
-#define P_slot pc.slot
-#endif
+#define P_slot PARAM(slot)
 [[vk::binding(0, 0)]] StructuredBuffer<uint> refBands;
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> acc;
 
@@ -70,59 +54,9 @@ struct Params {
 #define ADD_ACCUM ((uint64_t(1) << P_shiftAccum) >> 1)
 
 groupshared uint64_t gSums[128 * 3];
-#if !ROWWISE
 // Each warp's sums in eight parts a band: [warp][band][part].
 groupshared uint64_t gParts[4 * 3 * 8];
-#endif
 
-#if ROWWISE
-// VMAF v1 follows libvmaf's CPU code (adm_csf_den_scale, adm_csf_den_s123 of
-// integer_adm.c), which rounds each row's sum, not each warp's: one block of
-// threads takes a row.
-[shader("compute")]
-[numthreads(128, 1, 1)]
-void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
-{
-    int row = (P_top + int(group.y)) * P_stride;
-    uint64_t sums[3] = { 0, 0, 0 };
-    for (int j = P_left + int(local); j < P_right; j += 128) {
-        int bands[3];
-        adm_hvd(refBands, row + j, SCALE0 != 0, bands);
-        for (int b = 0; b < 3; ++b) {
-            int value = bands[b];
-#if SCALE0
-            uint64_t t = uint64_t(uint(abs(value)) & 0xFFFFu);
-            sums[b] += t * t * t;
-#else
-            uint64_t t = uint64_t(uint(abs(value)));
-            sums[b] += ((((t * t + P_addSq) >> P_shiftSq) * t) + P_addCub) >> P_shiftCub;
-#endif
-        }
-    }
-    for (int b = 0; b < 3; ++b)
-        gSums[local * 3 + b] = sums[b];
-    GroupMemoryBarrierWithGroupSync();
-    if ((local & 15) == 0) {
-        for (int b = 0; b < 3; ++b) {
-            uint64_t sum = 0;
-            for (uint t = 0; t < 16; ++t)
-                sum += gSums[(local + t) * 3 + b];
-            gSums[local * 3 + b] = sum;
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (local == 0) {
-        for (int b = 0; b < 3; ++b) {
-            uint64_t sum = 0;
-            for (uint t = 0; t < 128; t += 16)
-                sum += gSums[t * 3 + b];
-            sum = (sum + ADD_ACCUM) >> P_shiftAccum;
-            if (sum != 0)
-                acc_add64(acc, P_slot + uint(b), sum);
-        }
-    }
-}
-#else
 [shader("compute")]
 [numthreads(128, 1, 1)]
 void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
@@ -171,4 +105,3 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
             acc_add64(acc, P_slot + lane, sum);
     }
 }
-#endif

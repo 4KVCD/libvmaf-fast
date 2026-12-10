@@ -112,8 +112,8 @@ void adm_spans(int w, int h, bool skipScale0, AdmBox spans[kScales])
 } // namespace
 
 // VMAF v1's passes: motion and ADM as libvmaf's CPU code calculates them
-// (integer_motion.c, integer_adm.c), which is what the shaders' V1 and
-// ROWWISE variants follow where the CUDA kernels differ from it.
+// (integer_motion.c, integer_adm.c), which is what motion_v1 and adm_fused
+// follow where the CUDA kernels differ from it.
 int VmafV1Features::build(const BuildEnv &env)
 {
     // What the passes are built from, by the names it had as the context's.

@@ -36,6 +36,9 @@ struct VmafPlanes {
         Blocks<VmafRecord> records;
     };
     unsigned mask = 0;  // the planes on, a bit each: 1 Y, 2 Cb, 4 Cr
+    // With the chroma, the planes' passes share their pipelines (Pass::pushed). Made for each plane's size they
+    // were 2.2 s of compiling at a size new to an RTX 3070's driver, and no faster there.
+    bool pushed = true;
     Plane planes[3];
     Buffer divTable;        // VMAF v0.6.1's (the CUDA code's float division), the planes'
     unsigned sums = kSlots; // a frame's sums in acc, the planes' included

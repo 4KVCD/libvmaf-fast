@@ -498,6 +498,7 @@ int VmafFeatures::build(const BuildEnv &env, Buffer &logTable, uint32_t slotBase
                                 groups(right - left, 1024), (uint32_t)(bottom - top));
             if (error)
                 break;
+            scored.back().pushed |= scale != 0;  // scales 1-3 share a pipeline
         }
         if (admFused) {  // adm_decouple and adm_cm below, in one pass, then the rows' rounding
             int left = bw * (float)(ADM_BORDER_FACTOR) - 0.5f;
@@ -541,6 +542,8 @@ int VmafFeatures::build(const BuildEnv &env, Buffer &logTable, uint32_t slotBase
             error = builder.add(scored, scale == 0 ? kShader_adm_dcm_0 : kShader_adm_dcm,
                                 { &bandsRef[set], &bandsDis[set], &divTable, &admRows[scale] }, &constants, sizeof constants,
                                 groups(constants.endCol - start_col, kDcmTile[0]), groups(rows, kDcmTile[1]));
+            if (!error)
+                scored.back().pushed |= scale != 0;  // scales 1-3 share a pipeline
             const uint32_t finish[] = { (uint32_t)rows, (uint32_t)ceil_log2(bh), 0,
                                         slotBase + kSlotCm + scale * 3, (uint32_t)(kScales * 3) };
             if (!error)

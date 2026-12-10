@@ -6,7 +6,7 @@
 // of this repository.
 //
 // VMAF v1's ADM of a scale after its wavelet transform, in one pass: what
-// adm_decouple.slang (V1), adm_csf_den.slang (ROWWISE) and adm_cm.slang (both
+// libvmaf's decoupling, its CSF denominator and adm_cm.slang (both
 // images) calculate, without the six images they pass on.
 //
 // A workgroup takes ROWS rows of the bands and goes across them 128 columns
@@ -128,7 +128,7 @@
 [[vk::binding(5, 0)]] RWStructuredBuffer<int64_t> partial;
 #endif
 
-// A pixel's decoupling (adm_decouple.slang with V1 and VARIANT 0): the
+// A pixel's decoupling (adm_decouple.slang's VARIANT 0, as VMAF v1 has it): the
 // restored and additive values of its three bands, and per band
 // csfA / csfF of the additive and csfR / csfRF of the restored image.
 struct Decoupled {
