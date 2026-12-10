@@ -159,35 +159,62 @@ static const struct { unsigned w, h; } sizes[] = {
     { 173, 41 },
 };
 
-/* The statistic's widths: every number of columns left over by blocks of 16 */
-static const unsigned first_statistic_w = 16, last_statistic_w = 80;
+/* The statistic's widths: up to 80 (step 1: every number of columns left over
+ * by blocks of 16), and one of about 2080 */
+static const unsigned statistic_h = 17;
+
+static unsigned next_statistic_w(unsigned w, unsigned step)
+{
+    return w + (w < 80 ? step : 2003);
+}
 
 /* VMAF's gain limit, NEG's, and one between */
 static const double gain_limits[] = { DEFAULT_VIF_ENHN_GAIN_LIMIT, 1.0, 1.2 };
 
-/*
- * Two samples: unrelated noise, or a dis with twice ref's contrast, whose gain
- * the limits cut.
- */
-static void random_samples(unsigned mask, int related, unsigned *ref,
-                           unsigned *dis)
-{
-    *ref = checkasm_rand_uint32() & mask;
-    *dis = checkasm_rand_uint32() & mask;
-    if (related) {
-        *ref >>= 1;
-        *dis = 2 * *ref + (*dis & 1);
-    }
-}
+/* Pictures the statistic is taken of */
+enum {
+    NOISE,        /* ref and dis unrelated */
+    CONTRAST,     /* dis with twice ref's contrast: a gain the limits cut */
+    EXTREMES,     /* the lowest and the highest sample, at random */
+    WHITE,        /* the highest sample, but for a few */
+    BLACK,        /* the lowest one, but for a few */
+    NEARLY_FLAT,  /* the rounding of the means makes some variances negative */
+    GRAIN,        /* the same dis; ref with variances around the least that
+                     counts as texture, 2 in 8 bits */
+    CONTENTS
+};
 
 /*
- * Two samples of almost flat pictures: their means' rounding makes some of the
- * variances negative, and those count as none.
+ * Fills the pictures, with samples past their width too: the statistic may read
+ * those, but must not depend on them.
  */
-static void nearly_flat_samples(unsigned *ref, unsigned *dis)
+static void draw_pictures(VifBuffer *buf, int bpc, int scale, int content)
 {
-    *ref = 128 + checkasm_rand_uint32() % 2;
-    *dis = 200 + (checkasm_rand_uint32() % 64 == 0);
+    const int bytes = bpc == 8 && !scale ? 1 : 2;
+    const unsigned max = scale ? 0xffff : (1u << bpc) - 1;  /* after scale 0: 16 bits */
+    const unsigned flat_ref = checkasm_rand_uint32() % (max / 2);
+    const unsigned flat_dis = checkasm_rand_uint32() % (max / 2);
+
+    for (ptrdiff_t at = 0; at < statistic_h * buf->stride; at += bytes) {
+        const unsigned a = checkasm_rand_uint32(), b = checkasm_rand_uint32();
+        unsigned ref = a & max, dis = b & max;
+        if (content == CONTRAST) {
+            ref = (a & max) >> 1;
+            dis = 2 * ref + (b & 1);
+        } else if (content == EXTREMES) {
+            ref = a & 1 ? max : 0;
+            dis = b & 1 ? max : 0;
+        } else if (content == WHITE || content == BLACK) {
+            ref = (content == WHITE) == (a % 16 != 0) ? max : 0;
+            dis = (content == WHITE) == (b % 16 != 0) ? max : 0;
+        } else if (content == NEARLY_FLAT || content == GRAIN) {
+            ref = flat_ref + a % (content == GRAIN ? 5 * (max + 1) / 256 : 2);
+            dis = flat_dis + (b % 64 == 0);
+        }
+        memcpy((char *) buf->ref + at, &ref, bytes);
+        memcpy((char *) buf->dis + at, &dis, bytes);
+    }
+    pad_top_and_bottom(*buf, statistic_h, vif_filter1d_width[scale]);
 }
 
 static void check_vif_statistic_8(void)
@@ -201,23 +228,12 @@ static void check_vif_statistic_8(void)
 
     static VifPublicState s;
     log_generate(s.log2_table);
-    for (unsigned w = first_statistic_w; w <= last_statistic_w; w++) {
-        const unsigned h = 17;
+    const unsigned h = statistic_h;
+    for (unsigned w = 2; w < 2100; w = next_statistic_w(w, 1)) {
         if (vif_buffer_alloc(&s.buf, w, h, 8)) continue;
 
-        for (int content = 0; content < 3; content++) {
-            uint8_t *ref = s.buf.ref, *dis = s.buf.dis;
-            for (unsigned r = 0; r < h; r++)
-                for (unsigned c = 0; c < w; c++) {
-                    unsigned x, y;
-                    if (content == 2)
-                        nearly_flat_samples(&x, &y);
-                    else
-                        random_samples(255, content, &x, &y);
-                    ref[r * s.buf.stride + c] = (uint8_t) x;
-                    dis[r * s.buf.stride + c] = (uint8_t) y;
-                }
-            pad_top_and_bottom(s.buf, h, vif_filter1d_width[0]);
+        for (int content = 0; content < CONTENTS; content++) {
+            draw_pictures(&s.buf, 8, 0, content);
 
             for (size_t l = 0; l < sizeof(gain_limits) / sizeof(*gain_limits); l++) {
                 s.vif_enhn_gain_limit = gain_limits[l];
@@ -255,26 +271,14 @@ static void check_vif_statistic_16(void)
 
     static VifPublicState s;
     log_generate(s.log2_table);
-    for (unsigned w = first_statistic_w; w <= last_statistic_w; w++) {
-        const unsigned h = 17;
+    const unsigned h = statistic_h;
+    for (unsigned w = 2; w < 2100; w = next_statistic_w(w, 1)) {
         if (vif_buffer_alloc(&s.buf, w, h, 16)) continue;
 
-        for (size_t j = 0; j < sizeof(configs) / sizeof(*configs); j++) {
-            const int bpc = configs[j].bpc, scale = configs[j].scale;
-            const int related = w & 1;
-
-            /* the scales after the first get samples of 16 bits */
-            const unsigned mask = scale ? 0xffff : (1u << bpc) - 1;
-            uint16_t *ref = s.buf.ref, *dis = s.buf.dis;
-            const ptrdiff_t stride = s.buf.stride / sizeof(uint16_t);
-            for (unsigned r = 0; r < h; r++)
-                for (unsigned c = 0; c < w; c++) {
-                    unsigned x, y;
-                    random_samples(mask, related, &x, &y);
-                    ref[r * stride + c] = (uint16_t) x;
-                    dis[r * stride + c] = (uint16_t) y;
-                }
-            pad_top_and_bottom(s.buf, h, vif_filter1d_width[scale]);
+        for (size_t j = 0; j < CONTENTS * sizeof(configs) / sizeof(*configs); j++) {
+            const int content = j % CONTENTS;
+            const int bpc = configs[j / CONTENTS].bpc, scale = configs[j / CONTENTS].scale;
+            draw_pictures(&s.buf, bpc, scale, content);
 
             for (size_t l = 0; l < sizeof(gain_limits) / sizeof(*gain_limits); l++) {
                 s.vif_enhn_gain_limit = gain_limits[l];
@@ -285,10 +289,10 @@ static void check_vif_statistic_16(void)
                 if (num_c != num_a || den_c != den_a) {
                     if (checkasm_fail())
                         fprintf(stderr,
-                                "%ux%u bpc=%d scale=%d limit=%g: expected "
-                                "{%f,%f}, got {%f,%f}\n",
-                                w, h, bpc, scale, gain_limits[l], num_c, den_c,
-                                num_a, den_a);
+                                "%ux%u bpc=%d scale=%d content=%d limit=%g: "
+                                "expected {%f,%f}, got {%f,%f}\n",
+                                w, h, bpc, scale, content, gain_limits[l],
+                                num_c, den_c, num_a, den_a);
                 }
             }
         }
@@ -311,23 +315,13 @@ static void check_vif_two_limits(void)
 
     static VifPublicState s;
     log_generate(s.log2_table);
-    for (unsigned w = first_statistic_w; w <= last_statistic_w; w += 7) {
-        const unsigned h = 17;
-        for (size_t j = 0; j < sizeof(configs) / sizeof(*configs); j++) {
-            const int bpc = configs[j].bpc, scale = configs[j].scale;
-            const int bytes = bpc == 8 && !scale ? 1 : 2;
-            const unsigned mask = scale ? 0xffff : (1u << bpc) - 1;
-            if (vif_buffer_alloc(&s.buf, w, h, bytes * 8)) continue;
-
-            for (unsigned r = 0; r < h; r++)
-                for (unsigned c = 0; c < w; c++) {
-                    const size_t at = r * s.buf.stride + c * bytes;
-                    unsigned x, y;
-                    random_samples(mask, 1, &x, &y);
-                    memcpy((char *) s.buf.ref + at, &x, bytes);
-                    memcpy((char *) s.buf.dis + at, &y, bytes);
-                }
-            pad_top_and_bottom(s.buf, h, vif_filter1d_width[scale]);
+    const unsigned h = statistic_h;
+    for (unsigned w = 2; w < 2100; w = next_statistic_w(w, 7)) {
+        for (size_t j = 0; j < CONTENTS * sizeof(configs) / sizeof(*configs); j++) {
+            const int content = j % CONTENTS;
+            const int bpc = configs[j / CONTENTS].bpc, scale = configs[j / CONTENTS].scale;
+            if (vif_buffer_alloc(&s.buf, w, h, scale ? 16 : bpc)) continue;
+            draw_pictures(&s.buf, bpc, scale, content);
 
             float num_c[2] = { 0 }, num_a[2] = { 0 }, den_c = 0, den_a = 0;
             checkasm_call_ref(&s, gain_limits, num_c, &den_c, w, h, bpc, scale);
@@ -336,10 +330,10 @@ static void check_vif_two_limits(void)
             if (num_c[0] != num_a[0] || num_c[1] != num_a[1] || den_c != den_a) {
                 if (checkasm_fail())
                     fprintf(stderr,
-                            "%ux%u bpc=%d scale=%d: expected {%f,%f,%f}, got "
-                            "{%f,%f,%f}\n",
-                            w, h, bpc, scale, num_c[0], num_c[1], den_c,
-                            num_a[0], num_a[1], den_a);
+                            "%ux%u bpc=%d scale=%d content=%d: expected "
+                            "{%f,%f,%f}, got {%f,%f,%f}\n",
+                            w, h, bpc, scale, content, num_c[0], num_c[1],
+                            den_c, num_a[0], num_a[1], den_a);
             }
             vif_buffer_free(&s.buf);
         }

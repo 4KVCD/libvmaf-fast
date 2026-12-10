@@ -425,6 +425,13 @@ if is_asm_enabled and (host_machine.cpu_family().startswith('arm64') or host_mac
     )
 
     test('test_adm_neon', test_adm_neon)
+
+    test_vif_neon = executable('test_vif_neon',
+        ['test.c', 'test_vif_neon.c'],
+        include_directories : [libvmaf_inc, test_inc],
+        link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
+    )
+    test('test_vif_neon', test_vif_neon)
 endif
 
 if get_option('enable_checkasm')
