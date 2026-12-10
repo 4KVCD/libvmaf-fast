@@ -100,6 +100,23 @@ void adm_dwt2_8_neon(const uint8_t *src, const adm_dwt_band_t *dst,
             NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(accum_hi_h, shift_vp_vec, tmphi + j + 8);
         }
 
+        /* The last 8 columns where w is not a multiple of 16: the caller asks only for one of 8. */
+        if (w & 8)
+        {
+            int16x8_t s_16[4];
+
+            s_16[0] = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p_src_0)));
+            s_16[1] = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p_src_1)));
+            s_16[2] = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p_src_2)));
+            s_16[3] = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p_src_3)));
+
+            NEON_ADM_INSTANCE_ACCUM_AND_MACC_VEC_4_ELEMS_ARR_BY_4_ELEMENTS_FILTER_S32X4_LH(accum_lo, normalize_vec_vp_lo, s_16, filter_lo_vec);
+            NEON_ADM_INSTANCE_ACCUM_AND_MACC_VEC_4_ELEMS_ARR_BY_4_ELEMENTS_FILTER_S32X4_LH(accum_hi, normalize_vec_vp_hi, s_16, filter_hi_vec);
+
+            NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(accum_lo, shift_vp_vec, tmplo + w - 8);
+            NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(accum_hi, shift_vp_vec, tmphi + w - 8);
+        }
+
         /* Horizontal pass (lo and hi). */
         // j = 0 is a special case (entry src_ind_x[0][0] is mirrored 101 instead of -1).
         // Note that j = ((w + 1) / 2) has same mirroring yet that value is ignored/overriden so no need to implement it seperatly.
