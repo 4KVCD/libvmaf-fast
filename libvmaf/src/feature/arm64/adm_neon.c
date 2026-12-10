@@ -847,39 +847,41 @@ void adm_dwt2_s123_combined_neon(const int32_t *ref, const int32_t *dis,
                        dis_stride, dst_stride, scale);
 }
 
-static inline int32x2_t adm_decouple_ratio_s123(int32x2_t recip, int32x2_t dis,
-                                               int32x2_t shift)
+// recip * dis / 2^-down, rounded, within 32 bits.
+static inline int32x2_t adm_decouple_ratio_s123(int32x2_t recip, int32x2_t dis, int32x2_t down)
 {
-    int64x2_t ratio = vrshlq_s64(vmull_s32(recip, dis),
-                                vnegq_s64(vmovl_s32(vadd_s32(shift, vdup_n_s32(15)))));
-    ratio = vbslq_s64(vcltq_s64(ratio, vdupq_n_s64(0)), vdupq_n_s64(0), ratio);
-    ratio = vbslq_s64(vcgtq_s64(ratio, vdupq_n_s64(32768)), vdupq_n_s64(32768), ratio);
-    return vmovn_s64(ratio);
+    return vqmovn_s64(vrshlq_s64(vmull_s32(recip, dis), vmovl_s32(down)));
 }
 
+// The part of dis that orig explains, and where gain times it passes dis.
 static inline int32x4_t adm_decouple_band_s123(int32x4_t orig, int32x4_t dis,
-                                              const int32_t *lookup,
+                                              const int32_t *lookup, uint32_t gain,
                                               uint32x4_t *clamp)
 {
     const uint32x4_t mag = vreinterpretq_u32_s32(vabsq_s32(orig));
-    const int32x4_t shift = vmaxq_s32(vsubq_s32(vdupq_n_s32(17),
-                                      vreinterpretq_s32_u32(vclzq_u32(mag))), vdupq_n_s32(0));
+    // The lookup takes 15 bits: larger magnitudes are shifted to fit.
+    const int32x4_t right = vminq_s32(vsubq_s32(vreinterpretq_s32_u32(vclzq_u32(mag)),
+                                      vdupq_n_s32(17)), vdupq_n_s32(0));
     uint32_t index[4];
-    vst1q_u32(index, vrshlq_u32(mag, vnegq_s32(shift)));
+    vst1q_u32(index, vrshlq_u32(mag, right));
     const int32_t div[4] = { lookup[index[0] + 32768], lookup[index[1] + 32768],
                             lookup[index[2] + 32768], lookup[index[3] + 32768] };
     int32x4_t recip = vld1q_s32(div);
     recip = vbslq_s32(vcltq_s32(orig, vdupq_n_s32(0)), vnegq_s32(recip), recip);
-    int32x4_t k = vcombine_s32(
-        adm_decouple_ratio_s123(vget_low_s32(recip), vget_low_s32(dis), vget_low_s32(shift)),
-        adm_decouple_ratio_s123(vget_high_s32(recip), vget_high_s32(dis), vget_high_s32(shift)));
-    k = vbslq_s32(vceqq_s32(orig, vdupq_n_s32(0)), vdupq_n_s32(32768), k);
+    const int32x4_t down = vsubq_s32(right, vdupq_n_s32(15));
+    const int32x4_t ratio = vcombine_s32(
+        adm_decouple_ratio_s123(vget_low_s32(recip), vget_low_s32(dis), vget_low_s32(down)),
+        adm_decouple_ratio_s123(vget_high_s32(recip), vget_high_s32(dis), vget_high_s32(down)));
+    // (Where orig is 0, so is the result.)
+    const int32x4_t k = vminq_s32(vmaxq_s32(ratio, vdupq_n_s32(0)), vdupq_n_s32(32768));
     const int32x4_t rst = vcombine_s32(
         vrshrn_n_s64(vmull_s32(vget_low_s32(k), vget_low_s32(orig)), 15),
         vrshrn_n_s64(vmull_s32(vget_high_s32(k), vget_high_s32(orig)), 15));
-    *clamp = vandq_u32(vcgtq_s32(k, vdupq_n_s32(0)), vorrq_u32(
-        vandq_u32(vcgtq_s32(orig, vdupq_n_s32(0)), vcgtq_s32(rst, dis)),
-        vandq_u32(vcltq_s32(orig, vdupq_n_s32(0)), vcltq_s32(rst, dis))));
+    // rst is 0 or has dis's sign, so magnitudes compare. Those of rst stop just
+    // past 2^31 / gain, where the product fits 32 bits and passes any dis.
+    const uint32x4_t part = vminq_u32(vreinterpretq_u32_s32(vabsq_s32(rst)),
+                                      vdupq_n_u32(INT32_MAX / gain + 1));
+    *clamp = vcgtq_u32(vmulq_n_u32(part, gain), vreinterpretq_u32_s32(vabsq_s32(dis)));
     return rst;
 }
 
@@ -911,7 +913,8 @@ void adm_decouple_s123_neon(AdmBuffer *buf, int w, int h, int stride,
     top = top < 0 ? 0 : top;
     right = right > w ? w : right;
     bottom = bottom > h ? h : bottom;
-    if (right - left < 4 || adm_enhn_gain_limit != 1.0) {
+    const uint32_t gain = (uint32_t) adm_enhn_gain_limit;
+    if (right - left < 4 || gain < 1 || adm_enhn_gain_limit != gain) {
         adm_decouple_s123(buf, w, h, stride, adm_enhn_gain_limit, adm_div_lookup);
         return;
     }
@@ -927,12 +930,12 @@ void adm_decouple_s123_neon(AdmBuffer *buf, int w, int h, int stride,
             const int32x4_t tv = vld1q_s32(buf->i4_dis_dwt2.band_v + off);
             const int32x4_t td = vld1q_s32(buf->i4_dis_dwt2.band_d + off);
             uint32x4_t ch, cv, cd;
-            int32x4_t rh = adm_decouple_band_s123(oh, th, adm_div_lookup, &ch);
-            int32x4_t rv = adm_decouple_band_s123(ov, tv, adm_div_lookup, &cv);
-            int32x4_t rd = adm_decouple_band_s123(od, td, adm_div_lookup, &cd);
+            int32x4_t rh = adm_decouple_band_s123(oh, th, adm_div_lookup, gain, &ch);
+            int32x4_t rv = adm_decouple_band_s123(ov, tv, adm_div_lookup, gain, &cv);
+            int32x4_t rd = adm_decouple_band_s123(od, td, adm_div_lookup, gain, &cd);
             /* At gain 1, only overshooting reconstructions need the angle test. */
             const uint32x4_t active = vorrq_u32(vorrq_u32(ch, cv), cd);
-            if (vmaxvq_u32(active)) {
+            if (gain > 1 || vmaxvq_u32(active)) {
                 const int32x4_t magnitude = vmaxq_s32(
                     vmaxq_s32(vabsq_s32(oh), vabsq_s32(ov)),
                     vmaxq_s32(vabsq_s32(th), vabsq_s32(tv)));
@@ -945,9 +948,10 @@ void adm_decouple_s123_neon(AdmBuffer *buf, int w, int h, int stride,
                                    vget_low_f32(tmag), cos_sq),
                     adm_angle_f64(vget_high_f32(dot), vget_high_f32(omag),
                                    vget_high_f32(tmag), cos_sq));
-                rh = vbslq_s32(vandq_u32(a, ch), th, rh);
-                rv = vbslq_s32(vandq_u32(a, cv), tv, rv);
-                rd = vbslq_s32(vandq_u32(a, cd), td, rd);
+                const int32x4_t g = vbslq_s32(a, vdupq_n_s32(gain), vdupq_n_s32(1));
+                rh = vbslq_s32(vandq_u32(a, ch), th, vmulq_s32(rh, g));
+                rv = vbslq_s32(vandq_u32(a, cv), tv, vmulq_s32(rv, g));
+                rd = vbslq_s32(vandq_u32(a, cd), td, vmulq_s32(rd, g));
             }
             vst1q_s32(buf->i4_decouple_r.band_h + off, rh);
             vst1q_s32(buf->i4_decouple_r.band_v + off, rv);

@@ -237,10 +237,41 @@ static char *test_csf_matches_c()
     return NULL;
 }
 
+static char *test_decouple_s123_matches_c()
+{
+    div_lookup_generator();
+    static const double gains[] = { 1.0, 1.2, 2.0, 7.0, 100.0 };
+    for (unsigned run = 0; run < 5 * 29; ++run)
+        for (int w = 1; w <= 40; ++w) {
+            const int h = 2 + w % 9, bits = 3 + run / 5;
+            AdmBuffer buf[2];
+            mu_assert("no memory", same_noise(buf, w, h, bits, 0));
+            const int pitch = (int) (buf[0].ind_size_x >> 2);
+            // Distorted as the reference times one factor, near which the angle
+            // is small, and a little noise.
+            for (int k = 0; k < 2; ++k) {
+                int16_t *bands[SHORT_BANDS];
+                int32_t *i4_bands[INT_BANDS];
+                all_bands(&buf[k], bands, i4_bands);
+                for (int band = 0; band < 3; ++band)
+                    for (int j = 0; j < pitch * ((h + 1) / 2); ++j) {
+                        const int32_t ref = i4_bands[band][j] >> (j % 8);
+                        i4_bands[band][j] = ref;
+                        i4_bands[3 + band][j] = ref / 4 * (j / 4 % 5) + i4_bands[3 + band][j] / 128;
+                    }
+            }
+            adm_decouple_s123(&buf[0], w, (h + 1) / 2, pitch, gains[run % 5], div_lookup);
+            adm_decouple_s123_neon(&buf[1], w, (h + 1) / 2, pitch, gains[run % 5], div_lookup);
+            mu_assert("the NEON decoupling of scales 1 to 3 differs from the C one", same_bands_then_free(buf, h));
+        }
+    return NULL;
+}
+
 char *run_tests()
 {
     mu_run_test(test_wavelet_matches_c);
     mu_run_test(test_csf_den_scale_matches_c);
     mu_run_test(test_csf_matches_c);
+    mu_run_test(test_decouple_s123_matches_c);
     return NULL;
 }

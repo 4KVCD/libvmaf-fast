@@ -983,7 +983,9 @@ static void check_adm_decouple_s123(void)
                 }
             }
             for (size_t g = 0; g < sizeof(gains) / sizeof(*gains); g++) {
+#if !ARCH_AARCH64
                 if (pattern >= 2 && pattern <= 4 && g) continue;
+#endif
                 const double gain = gains[g];
                 if (checkasm_check_func(get_decouple_s123(checkasm_get_cpu_flags()),
                                          "adm_decouple_s123_%dx%d_gain%g_pattern%d", w, h, gain, pattern))
