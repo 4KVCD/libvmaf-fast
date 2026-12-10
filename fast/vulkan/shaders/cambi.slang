@@ -380,11 +380,15 @@ void main(uint3 id : SV_DispatchThreadID)
 // it taken away. A workgroup takes a tile of S columns and a band of rows;
 // in shared memory it keeps, per column its windows reach, how many masked,
 // in-band pixels of each value the window's rows have there (a byte: at most
-// 2 * pad + 1 <= 65), and the same of every eight columns. A pixel's count of a
-// value is the sum over its window's 2 * pad + 1 columns: of the eights they are
-// in, less the columns of the first and the last eight outside it. (The bytes
-// alone, up to 16 words a count, made the pass 1.25 times as long with a
-// 3840x1608 picture's windows of 59 on an RTX 3070, as long with 1920x1080's of 33.)
+// 2 * pad + 1 <= 65). A pixel's count of a value is the sum over its window's
+// 2 * pad + 1 columns. With EIGHTS_KEPT the same counts are kept of every eight
+// columns too, and the sum is of the eights the window's columns are in, less the
+// columns of the first and the last eight outside it. The bytes alone, up to 16
+// words a count, make the pass 1.2 times as long with 1920x1080's windows of 33 on
+// an RTX 5090 and 1.6 times with HDR VMAF's of 41; on the Core Ultra 9 285K's GPU the
+// eights do, 1.9 and 1.5 times: they need more than 8 KB of shared memory, which
+// Intel's GPUs hand out in powers of two, so fewer workgroups run at once. Windows
+// of 59 need more either way, and the eights gain there too. (CambiFeature::bytesAlone)
 // The values are taken VALUES at a time (window k: from 56k - 4 to 56k + 59 above
 // the lowest of the tile's pixels, for those 56k .. 56k + 55 above it, which read
 // their value +- 4), only the windows the tile's pixels are in: mostly one where
@@ -405,14 +409,20 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
 #define COLS (S + 2 * MAX_PAD)  // the columns its windows reach: less shared memory, more workgroups at once
 #define WORDS (COLS / 4)
+#ifndef EIGHTS_KEPT
+#define EIGHTS_KEPT 1
+#endif
 #define EIGHTS (COLS / 16)  // the words of a value's eights of columns, two a word
 #define MAX_EIGHTS ((2 * MAX_PAD - 1) / 16 + 2)  // those that a window's 2 * pad + 1 columns are in, at most
 #define VALUES 64        // a window of values
 #define CORE 56          // VALUES - 2 * NUM_DIFFS
-#define MAX_ROWS 128     // rows per workgroup, at most
+#define MAX_ROWS 32      // rows per workgroup, at most
 
-groupshared uint gCounts[VALUES * WORDS];  // [value - the window's first][column], a byte each
+// [value - the window's first][column], a byte each (+ 1: window_count)
+groupshared uint gCounts[VALUES * WORDS + 1];
+#if EIGHTS_KEPT
 groupshared uint gEights[VALUES * EIGHTS + 1];  // [value - the window's first][eight columns], 16 bits each (+ 1: window_count)
+#endif
 groupshared uint gLowest;                  // the lowest value of the tile's pixels
 groupshared uint gWindows;                 // the windows the tile's pixels are in (bits)
 groupshared uint gRowWindows[MAX_ROWS];   // and each row's
@@ -447,20 +457,25 @@ int pixel_at(int x, int y)
 void count_pixels(int4 compact, uint j, int first, bool remove)
 {
     const uint4 local = uint4(compact - first);  // (NONE and values below the window: past VALUES too)
+#if EIGHTS_KEPT
     const uint eight = 1u << ((j & 2u) * 8u);
+#endif
     [unroll] for (uint i = 0; i < 4; ++i) {
         const uint one = 1u << (i * 8u);
         // (local below 64: masked so, the compiler multiplies in 24 bits)
         if (local[i] < VALUES) {
             InterlockedAdd(gCounts[(local[i] & 63u) * WORDS + j], remove ? 0u - one : one);
+#if EIGHTS_KEPT
             InterlockedAdd(gEights[(local[i] & 63u) * EIGHTS + (j >> 2)], remove ? 0u - eight : eight);
+#endif
         }
     }
 }
 
 // The pixels of value first + local in the window that starts at local column
-// t: a fixed number of words read (those of eights past the window's last, inside
-// gEights, left out), so that their reads are made together.
+// t: a fixed number of words read (those past the window's last, inside the array,
+// left out), so that their reads are made together.
+#if EIGHTS_KEPT
 uint window_count(int local, uint t, int pad)
 {
     const uint value = uint(local) & 63u, last = t + uint(2 * pad);  // (local 0 .. 63: in 24 bits)
@@ -488,6 +503,30 @@ uint window_count(int local, uint t, int pad)
                        + (right & 0x00FF00FFu) + ((right >> 8) & 0x00FF00FFu);
     return (sum & 0xFFFFu) + (sum >> 16) - (outside & 0xFFFFu) - (outside >> 16);
 }
+#else
+#define MAX_WORDS ((2 * MAX_PAD + 3) / 4 + 1)  // the words a window's 2 * pad + 1 columns are in, at most
+
+// (A byte is at most 49, 2 * pad + 1 rows, so three words add up bytewise without
+// a carry before they are split into 16-bit halves.)
+uint window_count(int local, uint t, int pad)
+{
+    const uint base = (uint(local) & 63u) * WORDS + (t >> 2), last = t + uint(2 * pad);  // (local 0 .. 63: in 24 bits)
+    const uint words = (last >> 2) - (t >> 2);  // the last's, from the first
+    uint sum = 0, bytewise = 0;
+    [unroll] for (uint k = 0; k < MAX_WORDS; ++k) {
+        uint bytes = gCounts[base + k];  // (inside gCounts also past the window: no branch)
+        if (k > words) bytes = 0;
+        if (k == 0) bytes &= 0xFFFFFFFFu << ((t & 3u) * 8u);
+        if (k == words) bytes &= 0xFFFFFFFFu >> ((3u - (last & 3u)) * 8u);
+        bytewise += bytes;
+        if (k % 3u == 2u || k == MAX_WORDS - 1) {
+            sum += (bytewise & 0x00FF00FFu) + ((bytewise >> 8) & 0x00FF00FFu);
+            bytewise = 0;
+        }
+    }
+    return (sum & 0xFFFFu) + (sum >> 16);
+}
+#endif
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -559,7 +598,9 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
         const int from = int(gFirst[k] + uint(margin - pad)) >> 2;
         const int across = (int(gLast[k] + uint(margin + pad)) >> 2) - from + 1;
         for (uint i = t; i < VALUES * WORDS; i += 64) gCounts[i] = 0;
+#if EIGHTS_KEPT
         for (uint i = t; i < VALUES * EIGHTS; i += 64) gEights[i] = 0;
+#endif
         GroupMemoryBarrierWithGroupSync();
         // The window of row ys, word by word, four loads at a time.
         const int words = 2 * pad * across;

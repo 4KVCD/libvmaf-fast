@@ -173,9 +173,9 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
             // VMAF's 5158x2160 pictures (a letterboxed 4K film scaled to the
             // model's 2160 rows) have pad 20.
             const int slideShader = lanes ? (pad <= 16 ? kShader_cambi_cvalues_lanes_16 : kShader_cambi_cvalues_lanes)
-                                    : pad <= 8 ? kShader_cambi_cvalues_slide_8
-                                    : pad <= 16 ? kShader_cambi_cvalues_slide_16
-                                    : pad <= 24 ? kShader_cambi_cvalues_slide_24
+                                    : pad <= 8 ? (bytesAlone ? kShader_cambi_cvalues_bytes_8 : kShader_cambi_cvalues_slide_8)
+                                    : pad <= 16 ? (bytesAlone ? kShader_cambi_cvalues_bytes_16 : kShader_cambi_cvalues_slide_16)
+                                    : pad <= 24 ? (bytesAlone ? kShader_cambi_cvalues_bytes_24 : kShader_cambi_cvalues_slide_24)
                                                 : kShader_cambi_cvalues_slide;
             error = slide ? builder.add(cvalues, slideShader, { &cambiFiltered[scale], &cambiC[scale], &cambiReciprocal },
                                         constants, sizeof constants, groups(sw, lanes ? kLanes : 64), groups(sh, (int)rows))

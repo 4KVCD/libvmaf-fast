@@ -99,6 +99,7 @@ vv::Tuning vv::Tuning::read()
     on("VV_RESIZE_2D", t.resize2d);
     on("VV_COLOUR_ACROSS", t.colourAcross);
     on("VV_NARROW_SCRATCH", t.narrowScratch);
+    on("VV_CAMBI_BYTES", t.cambiBytes);
     if (const char *text = getenv("VV_COPY_THREADS"))
         t.copyThreads = (unsigned)std::clamp(atoi(text), 1, 16);
     if (const char *text = getenv("VV_SUBGROUP"))
@@ -212,7 +213,8 @@ void vv_context::choose_subgroup_sizes(const Tuning &tuning)
 {
     if (gpu.narrowSubgroup) {
         for (int shader : { kShader_cambi_cvalues_slide_8, kShader_cambi_cvalues_slide_16,
-                            kShader_cambi_cvalues_slide_24,
+                            kShader_cambi_cvalues_slide_24, kShader_cambi_cvalues_bytes_8,
+                            kShader_cambi_cvalues_bytes_16, kShader_cambi_cvalues_bytes_24,
                             kShader_cambi_cvalues_slide, kShader_adm_fused_0_8,
                             kShader_adm_fused_0_16, kShader_adm_fused, kShader_adm_fused_0_8_img,
                             kShader_adm_fused_0_16_img, kShader_adm_fused_0_8_skip, kShader_adm_fused_0_16_skip,
@@ -317,6 +319,9 @@ void vv_context::choose_routes(const CreateFlags &f, const Tuning &tuning)
     // And scratch that holds only 16-bit samples kept two a word: the one
     // place to keep a word each.
     narrowScratch = tuning.narrowScratch;
+    // CAMBI's window counts from the bytes alone on Intel's GPUs (shaders/cambi.slang's EIGHTS_KEPT): the one
+    // place to choose. Not timed on AMD's.
+    cambi.bytesAlone = gpu.properties.vendorID == 0x8086 || tuning.cambiBytes;
     // vif_fused adds up its group's sums with subgroup arithmetic (Vulkan
     // 1.1's, optional): without it, VIF's two passes.
     vmaf.choose_routes(tuning, gpu.subgroupSums, f.decoupleVariant, passLimit, v1);

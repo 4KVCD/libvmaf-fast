@@ -206,6 +206,7 @@ struct CambiFeature {
     bool on = false;
     bool cambiPoolOnCpu = false;  // every scale pooled by v1_host (the tests of that)
     bool cambiBruteForce = false; // the c-values counted pixel by pixel (CVALUES), to test CVALUES_SLIDE and _LANES
+    bool bytesAlone = false;      // CVALUES_SLIDE without the counts of eight columns, up to pad 24 (choose_routes)
     Buffer cambiArgs;             // the KEEP passes' dispatch sizes
     VkDeviceSize cambiKeepOffset[V1_CAMBI_SCALES] = {};  // each scale's place in a slot's cambiKeep (words)
     V1CambiOptions cambiOptions = {};

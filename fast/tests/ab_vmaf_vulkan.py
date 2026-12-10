@@ -186,6 +186,10 @@ for knob in ("VV_VIF_FUSED", "VV_ADM_FUSED", "VV_ADM_BOTH", "VV_SAMPLES16", "VV_
                       ciede=knob == "VV_SUBGROUP_SUM64"))
 # (VIF's two passes of VMAF on planes beside CAMBI's: both write their own slots of the sums)
 CASES.append(case("knob_VV_VIF_FUSED_0_planes_cambi", v1=True, flags=ALONE, vmaf=7, cambi=0, env={"VV_VIF_FUSED": "0"}))
+# (the form of CAMBI's window counts that Intel's GPUs take by themselves, at each of its windows' sizes)
+for size in ((641, 361), (1920, 1080), (2560, 1440)):
+    CASES.append(case(f"knob_VV_CAMBI_BYTES_1_{size[1]}", v1=True, w=size[0], h=size[1], frames=3, flags=ALONE, cambi=0,
+                      env={"VV_CAMBI_BYTES": "1"}))
 CASES.append(case("knob_VV_COPY_THREADS_1", bits=10, env={"VV_COPY_THREADS": "1"}))
 CASES.append(case("knob_VV_COPY_THREADS_1_v1", v1=True, speed=True, ciede=True, env={"VV_COPY_THREADS": "1"}))
 
