@@ -120,6 +120,8 @@ struct VulkanDevice {
     // Memory::upload in the GPU's own memory where the CPU can map it: on an integrated GPU, and on a discrete one
     // with Resizable BAR (vv_context::barFrames). Set by the context before it makes such buffers.
     bool uploadsInDeviceMemory = false;
+    // How many buffers create_buffer was asked for (vv_context::made).
+    unsigned buffersMade = 0;
 
 private:
     // The queue is used from two threads once a context's submit thread runs: vkQueueSubmit and

@@ -298,10 +298,11 @@ class VulkanScorer:
     def sums(self, frame: int) -> np.ndarray:
         """A frame's raw sums, for tests: the engine keeps them for the
         first 256 frames only."""
-        out = np.zeros(128, dtype=np.uint64)
-        count = self._lib.vv_sums(self._context, frame, out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)), 128)
+        count = self._lib.vv_sums(self._context, frame, None, 0)  # how many the engine keeps a frame
         _check(self._lib, count, f"Reading frame {frame}")
-        return out[:count]
+        out = np.zeros(count, dtype=np.uint64)
+        self._lib.vv_sums(self._context, frame, out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)), count)
+        return out
 
     def finish(self) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         """As GpuScorer.finish: the frame numbers scored and each model's

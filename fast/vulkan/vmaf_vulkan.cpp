@@ -547,8 +547,8 @@ int vv_context::enable_convert(const uint32_t *const plans[2], const size_t word
                         "or, made with flag bit 1, a decoder's copies into its shared buffers");
     if (frames || conversion.on)
         return fail(-3, "the conversion is set once, before the first frame");
-    if (ciede.on)  // whose pass reads the slots' planes, which the conversion leaves unused
-        return fail(-3, "the conversion is set before CIEDE2000 (which then runs on the CPU)");
+    if (ciede.on || msSsim.planes)  // whose passes read the slots' planes, which the conversion leaves unused
+        return fail(-3, "the conversion is set before CIEDE2000 and MS-SSIM (which then run on the CPU)");
     return conversion.enable(build_env(), plans, words, speed);
 }
 
@@ -556,6 +556,8 @@ int vv_context::enable_convert(const uint32_t *const plans[2], const size_t word
 int vv_context::test_convert(int side, const uint16_t *const planes[3], const ptrdiff_t strides[3],
                              uint16_t *const out[3], const ptrdiff_t outStrides[3])
 {
+    if (int error = ended())
+        return error;
     const DeviceApi &vk = gpu.vk;
     if (!conversion.on || side < 0 || side > 1)
         return fail(-3, "no conversion on this side (vv_v1_convert)");
@@ -618,6 +620,8 @@ int vv_context::test_convert(int side, const uint16_t *const planes[3], const pt
 int vv_context::set_pictures(HANDLE reference, uint32_t referenceW, uint32_t referenceH, int referenceX, int referenceY,
                              HANDLE distorted, uint32_t distortedW, uint32_t distortedH, int distortedX, int distortedY)
 {
+    if (int error = ended())
+        return error;
     if (!pictures)
         return fail(-3, "this context does not take a decoder's textures");
     if (!pending)
@@ -864,9 +868,16 @@ VV_EXPORT int vv_flush(vv_context *context) { return context->flush(); }
 // not exact in a double), 2 counts the c-values pixel by pixel (CVALUES, not
 // CVALUES_SLIDE): nine doubles. -4 for options it does
 // not calculate (max_log_contrast other than 2).
+// This and the context's other starts (vv_v1_speed, vv_v1_convert,
+// vv_v1_ciede, vv_v1_ms_ssim): one that fails while it makes its part (a
+// shader the driver does not compile, no memory left) ends the context:
+// vv_error says why, every later start and frame is refused (with the same
+// error, unless a check of the call's own arguments or order comes first),
+// and only vv_destroy is left to call. One refused for its options, the
+// pictures' size or the order of the calls leaves the context as it was.
 VV_EXPORT int vv_v1_cambi(vv_context *context, const double *options)
 {
-    return context->enable_cambi(options);
+    return context->start_feature([&] { return context->enable_cambi(options); });
 }
 // Every frame's CAMBI score (cambi.c's, with cambi_max_val), after vv_flush;
 // NaN for a frame that was not scored. Returns the number of frames, or -5
@@ -895,7 +906,7 @@ VV_EXPORT int vv_test_fill_slot(vv_context *context, int slot, const uint8_t *re
 // bit depth picture_copy reads as 8 bits).
 VV_EXPORT int vv_v1_speed(vv_context *context, const double *options)
 {
-    return context->enable_speed(options);
+    return context->start_feature([&] { return context->enable_speed(options); });
 }
 
 // The next frame pair, with its chroma: `planes` and `strides` of the
@@ -913,11 +924,12 @@ VV_EXPORT int vv_submit_v1(vv_context *context, const uint8_t *const *planes, co
 // vmaf_picture_convert_gpu_plan gives them (words[i] 32-bit words each).
 // Its frames then go in with vv_submit_v1 as the source pictures (4:2:0,
 // more than 8 bits), or, in a context made with flag bits 19 and 1, a
-// decoder copies them into the shared buffers (vv_convert_source). -4 for a plan it
+// decoder copies them into the shared buffers (vv_convert_source). Not after
+// CIEDE2000 or MS-SSIM (-3). -4 for a plan it
 // does not run (the caller then converts on the CPU).
 VV_EXPORT int vv_v1_convert(vv_context *context, const uint32_t *const *plans, const size_t *words)
 {
-    return context->enable_convert(plans, words);
+    return context->start_feature([&] { return context->enable_convert(plans, words); });
 }
 
 // To check the conversion against libvmaf's (VideoMetricsLab does on a run's
@@ -995,7 +1007,10 @@ VV_EXPORT int vv_v1_speed_scores(vv_context *context, double *out, unsigned fram
 // (no motion, no ADM). The score is ciede.c's within about 1e-5 (float
 // arithmetic, shaders/ciede.slang). -4 for a context whose frames come from
 // a decoder or are converted (the caller scores those on the CPU).
-VV_EXPORT int vv_v1_ciede(vv_context *context) { return context->enable_ciede(); }
+VV_EXPORT int vv_v1_ciede(vv_context *context)
+{
+    return context->start_feature([&] { return context->enable_ciede(); });
+}
 
 // Every frame's CIEDE2000 score, after vv_flush; NaN for a frame that was
 // not scored, +inf for identical pictures (as ciede.c). Returns the number
@@ -1016,7 +1031,10 @@ VV_EXPORT int vv_v1_ciede_scores(vv_context *context, double *out, unsigned fram
 // shaders/ms_ssim.slang). -4 for a context whose frames come from a decoder
 // or are converted (the caller scores those on the CPU); -3 for pictures
 // (or, with 3, chroma planes) too small for the five scales.
-VV_EXPORT int vv_v1_ms_ssim(vv_context *context, int planes) { return context->enable_ms_ssim(planes); }
+VV_EXPORT int vv_v1_ms_ssim(vv_context *context, int planes)
+{
+    return context->start_feature([&] { return context->enable_ms_ssim(planes); });
+}
 
 // Every frame's MS-SSIM of a plane (0 Y, 1 Cb, 2 Cr), after vv_flush, as
 // float_ms_ssim's (not in dB); NaN for a frame that was not scored. Returns
