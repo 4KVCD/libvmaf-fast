@@ -15,6 +15,7 @@
 #include "profiler.h"
 #include "submitter.h"
 #include "vmaf_features.h"
+#include "vmaf_planes.h"
 #include "vmaf_v1_features.h"
 #include "speed_feature.h"
 #include "cambi_feature.h"
@@ -103,12 +104,15 @@ struct vv_context {
     ChromaCopies chroma;
     CiedeFeature ciede;
     MsSsimFeature msSsim;
+    VmafPlanes vmafPlanes;  // VMAF v0.6.1's and NEG's features of Y, Cb, Cr (vv_v1_vmaf)
     int enable_cambi(const double *values);
     int enable_speed(const double *values);
     int enable_ciede();
     int make_chroma_copies();
     int enable_ms_ssim(int planes);
-    bool chroma_copied() const { return ciede.on || msSsim.planes == 3; }
+    int enable_vmaf(unsigned planes);
+    // The pair's chroma copied into `chroma` (a scored pair's; VMAF on Cb or Cr: the reference's every frame)
+    bool chroma_copied() const { return ciede.on || msSsim.planes == 3 || vmafPlanes.reads_chroma(); }
     // A shared context whose staging holds all four chroma planes where
     // CIEDE2000 and MS-SSIM YUV read them (sharedChroma): not split (two
     // buffers), not pictures (no staging), not converting (the conversion
@@ -132,7 +136,7 @@ struct vv_context {
     bool pictures_copied() const
     {
         return !(v1 && (skip & 5) == 5 && !cambi.on && !speed.on
-                 && (!(ciede.on || msSsim.planes) || luma_from_staging()));
+                 && (!(ciede.on || msSsim.planes || (vmafPlanes.mask & 1)) || luma_from_staging()));
     }
     // Whether a pass reads the reference picture. VMAF v1 without motion and
     // ADM (flag bits 16 and 18), SpEED, CIEDE2000 and MS-SSIM -- a context for
@@ -142,7 +146,7 @@ struct vv_context {
     bool reference_read() const
     {
         return !(v1 && !direct && !shared && !conversion.on && (skip & 5) == 5 && !speed.on && !ciede.on
-                 && !msSsim.planes);
+                 && !msSsim.planes && !(vmafPlanes.mask & 1));  // (VMAF on Cb and Cr: the chroma's copies)
     }
 
     // The HDR models' picture conversion on the GPU (vv_v1_convert): the
@@ -196,6 +200,7 @@ struct vv_context {
     int shared_device(uint8_t *deviceUuid, uint8_t *driverUuid, uint32_t *memoryType);  // vv_shared_device
     int cambi_scores(double *out, unsigned frames);  // vv_v1_cambi_scores
     int test_fill_slot(int slot, const uint8_t *reference, const uint8_t *distorted);  // vv_test_fill_slot
+    int test_fill_chroma(int slot, const uint8_t *chroma);                             // vv_test_fill_chroma
     int convert_source(int side, int plane, uint64_t *offset, uint32_t *width, uint32_t *height);  // vv_convert_source
     int chroma_staging(uint8_t **planes, uint32_t *stride);  // vv_chroma_staging
     int shared_host_plane(int which, uint8_t **plane, uint32_t *stride);  // vv_shared_host_plane
@@ -210,6 +215,7 @@ struct vv_context {
     const char *device_name();  // vv_device_name
     int read_buffer(int which, void *out, uint64_t bytes);  // vv_read_buffer
     int features_v1(double *out, unsigned frames);  // vv_features_v1
+    int vmaf_features(int plane, unsigned index, double *out);  // vv_v1_vmaf_features
     // The context made (vv_create), in steps: the GPU chosen and its device
     // made, the routes chosen, the buffers and slots made, the tables, the
     // passes built and compiled.
@@ -220,6 +226,7 @@ struct vv_context {
     void choose_routes(const CreateFlags &flags, const Tuning &tuning);
     VkDeviceSize lay_out_staging();
     int create_buffers();
+    VmafFeatures::Shared vmaf_shared();  // the context's buffers VMAF's features share
     int make_slots(const CreateFlags &flags, VkDeviceSize stagingBytes);
     int upload_tables();
     int clear_buffers();
@@ -255,7 +262,7 @@ struct vv_context {
     Buffer &dis_buffer(Slot &slot) { return split ? slot.stagingDis : slot.staging; }
     Bound slot_ref(Slot &slot) { return Bound(&slot.staging, 0, planeBytes); }
     Bound slot_dis(Slot &slot) { return Bound(&dis_buffer(slot), disOffset, planeBytes); }
-    int upload(Buffer &target, const void *data, size_t bytes);
+    int upload(Buffer &target, const void *data, size_t bytes, VkDeviceSize at = 0);
     int build_passes();
     int submit(const uint8_t *ref, ptrdiff_t refStride, const uint8_t *dis, ptrdiff_t disStride, bool score);
     int submit_v1(const uint8_t *const planes[6], const ptrdiff_t strides[6], bool score);
@@ -283,8 +290,8 @@ struct vv_context {
     Slot *pending = nullptr;
     int collect(Slot &slot);
     int wait_frame(Slot &slot);
-    void read_sums(const Slot &slot, uint64_t sums[kSlots]);
-    unsigned hand_off_cambi(const Slot &slot, const uint64_t sums[kSlots]);
-    void score_frame(const Slot &slot, const uint64_t sums[kSlots], unsigned cambiPooledScales);
+    void read_sums(const Slot &slot, uint64_t sums[kSlotsMax]);
+    unsigned hand_off_cambi(const Slot &slot, const uint64_t sums[kSlotsMax]);
+    void score_frame(const Slot &slot, const uint64_t sums[kSlotsMax], unsigned cambiPooledScales);
     int flush();
 };

@@ -130,13 +130,17 @@ public:
     // The buffers whose sharing orders no passes (shares): the pictures and
     // the division and logarithm tables, which passes only read, and acc,
     // which they only add to atomically (acc_add64).
-    const Buffer *unordered[5] = {};
-    // VMAF v0.6.1's passes that read the frames where they read them from the
-    // frame slots' staging buffers (vv_context::direct): the pictures' buffers
-    // (picRef, picDis) and, a pair a slot, what that slot's set binds in their
-    // place. Empty: no such sets.
-    const Buffer *pictures[2] = {};
-    std::vector<std::pair<Bound, Bound>> slotPictures;
+    std::vector<const Buffer *> unordered;
+    // Passes that read a slot's own planes: a buffer that stands for them
+    // (VMAF v0.6.1's picRef and picDis where it reads the frames in the slots'
+    // staging, vv_context::direct; a plane's in VMAF on Y, U or V, VmafPlanes)
+    // and what each slot's set binds in its place. A pass that binds one gets
+    // a set a slot.
+    struct Stand {
+        const Buffer *buffer;
+        std::vector<Bound> slots;
+    };
+    std::vector<Stand> stands;
 
 private:
     bool shares(const Pass &a, const Pass &b) const;

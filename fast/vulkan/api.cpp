@@ -116,6 +116,21 @@ int vv_context::test_fill_slot(int slot, const uint8_t *reference, const uint8_t
     return upload(slots[(size_t)slot].staging, planes.data(), planes.size());
 }
 
+int vv_context::test_fill_chroma(int slot, const uint8_t *chroma)
+{
+    if (int error = ended())
+        return error;
+    if (!chroma_in_staging())  // (all four planes in the slot's one staging buffer)
+        return fail(-3, "no chroma in the shared buffers");
+    uint64_t offset;
+    uint32_t spacing, stride;
+    if (int error = shared_chroma(&offset, &spacing, &stride))
+        return error;
+    if (slot < 0 || slot >= (int)slots.size())
+        return fail(-3, "no such shared buffer");
+    return upload(slots[(size_t)slot].staging, chroma, 4 * (size_t)spacing, offset);
+}
+
 int vv_context::convert_source(int side, int plane, uint64_t *offset, uint32_t *width, uint32_t *height)
 {
     if (!shared || !conversion.on)
@@ -137,6 +152,8 @@ int vv_context::chroma_staging(uint8_t **planes, uint32_t *stride)
         return fail(-3, "SpEED is not calculated in this context");
     if (!pending)
         return fail(-3, "no frame was started");
+    if (shared && vmafPlanes.reads_chroma())  // (its passes read the chroma in the shared buffers, every frame)
+        return fail(-3, "VMAF on Cb and Cr reads this context's chroma in the shared buffers (vv_shared_chroma)");
     if (pictures)
         return fail(-3, "this context reads the pictures where a decoder left them (vv_pictures)");
     if (conversion.on || convertsShared)
@@ -315,4 +332,12 @@ int vv_context::read_buffer(int which, void *out, uint64_t bytes)
 int vv_context::features_v1(double *out, unsigned frames)
 {
     return vmafV1.features(records, (unsigned)w, (unsigned)h, out, frames);
+}
+
+int vv_context::vmaf_features(int plane, unsigned index, double *out)
+{
+    if (plane < 0 || plane > 2 || !(vmafPlanes.mask & (1u << plane)))
+        return fail(-3, "VMAF of this plane is not calculated in this context (vv_v1_vmaf)");
+    const VmafPlanes::Plane &p = vmafPlanes.planes[plane];
+    return VmafFeatures::features(p.records, index, (unsigned)p.w, (unsigned)p.h, out);
 }

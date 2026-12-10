@@ -41,6 +41,9 @@ enum {
     kSlotCambiLanes = kSlotMsSsim + 3 * 5 * 3,
     kSlots = kSlotCambiLanes + V1_CAMBI_SCALES * 8
 };
+// VMAF v0.6.1's and NEG's sums (motion's SAD, VIF's, ADM's) are the first kVmafSlots. VMAF on a picture's planes
+// (vv_v1_vmaf: VmafPlanes) adds a block of them a plane after kSlots, laid out alike: at most kSlotsMax in all.
+enum { kVmafSlots = kSlotCambi, kSlotsMax = kSlots + 3 * kVmafSlots };
 enum { kMsSsimScales = 5 };
 
 // What vv_features returns per frame.
@@ -61,15 +64,18 @@ enum {
 // about 1.4 KB) need not be kept: only the first kRawFrames frames' are, for
 // vv_sums. Motion stays as its SAD sum: a frame's motion2 needs the next
 // frame's.
-struct FrameRecord {
+// VMAF v0.6.1's and NEG's of a frame (VmafFeatures::score), the context's and each plane's (VmafPlanes).
+struct VmafRecord {
     uint64_t sad = 0;
     float vif[2][kScales] = {};  // VIF per scale, gain limit 100 and 1: vif_scores' quotients are floats
     double adm[2] = {};          // ADM2, gain limit 100 and 1
+    uint8_t scored = 0;
+};
+struct FrameRecord : VmafRecord {
     double v1Adm[3] = {};        // VMAF v1's adm3, aim and adm2 (v1_adm)
     double cambi = 0.0;          // VMAF v1's CAMBI
     double ciede = 0.0;          // CIEDE2000 (vv_v1_ciede)
     double msSsim[3] = {};       // MS-SSIM of Y, Cb, Cr (vv_v1_ms_ssim)
-    uint8_t scored = 0;
     int8_t cambiError = 0;       // -5 or -6: vv_v1_cambi_scores fails at this frame
 };
 enum { kRawFrames = 256 };

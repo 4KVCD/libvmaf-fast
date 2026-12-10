@@ -51,15 +51,18 @@ int ChromaCopies::make(const BuildEnv &env, bool inStaging)
     }
     const uint32_t chromaWidth = (uint32_t)(w + 1) / 2, chromaHeight = (uint32_t)(h + 1) / 2;
     const uint32_t stride = (chromaWidth * (bpc > 8 ? 2 : 1) + 3) & ~3u;
+    // Each plane at a multiple of 256, which any storage buffer offset alignment divides (VMAF on a plane binds
+    // its plane there).
+    const uint32_t planeBytes = (stride * chromaHeight + 255) & ~255u;
     ciedeChroma.resize(env.slots.size());
     for (Buffer &slotChroma : ciedeChroma) {
-        if (int error = env.gpu.create_buffer(slotChroma, (VkDeviceSize)stride * chromaHeight * 4, Memory::upload))
+        if (int error = env.gpu.create_buffer(slotChroma, (VkDeviceSize)planeBytes * 4, Memory::upload))
             return error;
     }
     ciedeW = chromaWidth;
     ciedeH = chromaHeight;
     ciedeStrideBytes = stride;
-    ciedePlaneBytes = stride * chromaHeight;
+    ciedePlaneBytes = planeBytes;
     return 0;
 }
 

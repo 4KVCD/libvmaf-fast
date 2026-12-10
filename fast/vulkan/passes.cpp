@@ -293,14 +293,16 @@ PassBuilder::~PassBuilder()
 }
 
 // A set a pass, and one a frame slot more for each pass that reads the
-// frames: VMAF v1 with CAMBI and SpEED about 150 passes and 7 a slot (up
-// to 16 slots); VMAF v0.6.1 fewer.
+// frames: at 16 slots, VMAF v1 with CAMBI and SpEED about 150 passes and 7
+// a slot, CIEDE2000 16, MS-SSIM YUV 27 a slot, VMAF on three planes in
+// place about 80 and 12 a slot: about 1000 sets together; 2048 for room
+// (a few hundred KB of descriptors). VMAF v0.6.1 fewer.
 int PassBuilder::create_pool()
 {
-    const VkDescriptorPoolSize poolSizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 * kMaxBindings },
+    const VkDescriptorPoolSize poolSizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048 * kMaxBindings },
                                                 { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256 } };  // (vv_pictures')
     VkDescriptorPoolCreateInfo descriptorInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    descriptorInfo.maxSets = 512;
+    descriptorInfo.maxSets = 2048;
     descriptorInfo.poolSizeCount = 2;
     descriptorInfo.pPoolSizes = poolSizes;
     if (gpu.vk.vkCreateDescriptorPool(gpu.device, &descriptorInfo, nullptr, &pool) != VK_SUCCESS)
@@ -359,22 +361,23 @@ int PassBuilder::add(std::vector<Pass> &list, int shader, std::initializer_list<
     pass.set = descriptor_set(shader, std::vector<Bound>(bound));
     if (!pass.set)
         return fail(-1, "vkAllocateDescriptorSets failed");
-    // VMAF v0.6.1's passes that read the frames, where they read them from
-    // the frame slots' staging buffers (slotPictures): a set for each slot.
-    // (VMAF v1's give theirs with per_slot.)
-    bool perSlot = false;
+    // Passes that read a slot's own planes through a stand-in (stands): a set
+    // for each slot. (VMAF v1's give theirs with per_slot.)
+    auto stand_of = [&](const Bound &entry) -> const Stand * {
+        for (const Stand &stand : stands)
+            if (entry.buffer && entry.buffer == stand.buffer)
+                return &stand;
+        return nullptr;
+    };
+    size_t slotCount = 0;
     for (const Bound &entry : bound)
-        perSlot = perSlot || (!slotPictures.empty() && entry.buffer
-                              && (entry.buffer == pictures[0] || entry.buffer == pictures[1]));
-    for (size_t i = 0; perSlot && i < slotPictures.size(); ++i) {
+        if (const Stand *stand = stand_of(entry))
+            slotCount = stand->slots.size();
+    for (size_t i = 0; i < slotCount; ++i) {
         std::vector<Bound> slotBound;
         for (const Bound &entry : bound) {
-            if (entry.buffer == pictures[0])
-                slotBound.push_back(slotPictures[i].first);
-            else if (entry.buffer == pictures[1])
-                slotBound.push_back(slotPictures[i].second);
-            else
-                slotBound.push_back(entry);
+            const Stand *stand = stand_of(entry);
+            slotBound.push_back(stand ? stand->slots[i] : entry);
         }
         const VkDescriptorSet set = descriptor_set(shader, slotBound);
         if (!set)
@@ -433,6 +436,10 @@ int vv_context::compile_pipelines()
                                      &conversion.convertSides[1].passes })
         for (Pass &pass : *list)
             passes.push_back(&pass);
+    for (VmafPlanes::Plane &plane : vmafPlanes.planes)  // VMAF on planes' (none until vv_v1_vmaf)
+        for (std::vector<Pass> *list : { &plane.motion[0], &plane.motion[1], &plane.scored })
+            for (Pass &pass : *list)
+                passes.push_back(&pass);
     // VMAF v1's per slot (CAMBI's kept c-values, SpEED, CIEDE2000, MS-SSIM),
     // slot by slot; a feature's lists exist once it is started.
     for (size_t i = 0; i < slots.size(); ++i) {
