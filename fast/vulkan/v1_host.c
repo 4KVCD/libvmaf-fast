@@ -274,6 +274,47 @@ static double spatial_pooling(float *c_values, double topk, unsigned width, unsi
     return average_topk_elements(c_values, topk_num_elements);
 }
 
+/* Top-k pooling fast path for mostly-zero c-values (little or no banding).
+ *
+ * If every c-value is non-negative and at most k of them are non-zero, the k largest
+ * values are all the non-zero values plus zeros, so their sum is the sum of the whole
+ * array and no selection is needed. Returns false without touching *result when that
+ * does not hold (any negative or NaN value, or more than k non-zero values); the caller
+ * then falls back to spatial_pooling(). Eight independent accumulators let the loop
+ * vectorize; the summation order differs from quick_select's partition order, which can
+ * change the last bits of the double. */
+static bool spatial_pooling_sparse(const float *c_values, double topk, unsigned width,
+                                   unsigned height, double *result) {
+    int num_elements = height * width;
+    int topk_num_elements = clip(topk * num_elements, 1, num_elements);
+
+    double acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    unsigned nz[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    unsigned bad = 0;
+    int i = 0;
+    for (; i + 8 <= num_elements; i += 8) {
+        for (int l = 0; l < 8; l++) {
+            float v = c_values[i + l];
+            acc[l] += v;
+            nz[l] += (v != 0.0f);
+            bad |= !(v >= 0.0f);
+        }
+    }
+    for (; i < num_elements; i++) {
+        float v = c_values[i];
+        acc[0] += v;
+        nz[0] += (v != 0.0f);
+        bad |= !(v >= 0.0f);
+    }
+
+    unsigned nonzero = nz[0] + nz[1] + nz[2] + nz[3] + nz[4] + nz[5] + nz[6] + nz[7];
+    if (bad || nonzero > (unsigned)topk_num_elements) return false;
+
+    double sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    *result = sum / topk_num_elements;
+    return true;
+}
+
 static inline uint16_t get_pixels_in_window(uint16_t window_length) {
     uint16_t odd_length = 2 * (window_length >> 1) + 1;
     return odd_length * odd_length;
@@ -358,6 +399,9 @@ int v1_cambi_constants(const V1CambiOptions *o, unsigned w, unsigned h, V1CambiC
 
 double v1_cambi_pool(float *c_values, double topk, unsigned width, unsigned height)
 {
+    double pooled;  // (cambi_score: the sparse sum first)
+    if (spatial_pooling_sparse(c_values, topk, width, height, &pooled))
+        return pooled;
     return spatial_pooling(c_values, topk, width, height);
 }
 

@@ -45,13 +45,8 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     if (c.window_size * c.window_size >= CAMBI_RECIPROCAL_LUT_SIZE)
         return fail(-3, "CAMBI: the window is larger than the reciprocal table");
 
-    const VkDeviceSize pixels = (VkDeviceSize)w * h;
     const int histWords = V1_CAMBI_SCALES * 3 * 4096;
-    // The full picture's mask only where scale 0 is the full picture (no
-    // speedup): FRONT writes scale 0's decimated one otherwise.
-    const VkDeviceSize full = c.speedup ? 1 : pixels;
     struct { Buffer *buffer; VkDeviceSize bytes; } sized[] = {
-        { &cambiMaskFull, full * 4 },
         { &cambiReciprocal, sizeof kCambiReciprocal }, { &cambiHist, (VkDeviceSize)histWords * 4 },
         { &cambiState, 36 * 4 },  // shaders/cambi.slang's state (STATE_*)
     };
@@ -61,19 +56,20 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     }
     for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
         const VkDeviceSize n = (VkDeviceSize)c.scale_w[scale] * c.scale_h[scale];
-        const bool decimated = scale > 0 || c.speedup;
         if (int error = gpu.create_buffer(cambiFiltered[scale], n * 4, Memory::device))
             return error;
         if (int error = gpu.create_buffer(cambiC[scale], n * 4, Memory::device))
             return error;
-        if (decimated) {
-            if (int error = gpu.create_buffer(cambiMask[scale], n * 4, Memory::device))
-                return error;
-        }
     }
     if (int error = env.upload(cambiReciprocal, kCambiReciprocal, sizeof kCambiReciprocal))
         return error;
-    {   // level 0's sums start at 0 (SELECT puts them back to 0 for the next frame)
+    {   // the bins start at 0 (SELECT puts a level's back to 0 for the next frame)
+        const std::vector<uint32_t> zeros((size_t)histWords, 0u);
+        if (int error = env.upload(cambiHist, zeros.data(), zeros.size() * 4))
+            return error;
+    }
+    {   // the radix select's state starts at 0 (shaders/cambi.slang's: per scale the prefix
+        // and k's rest, the zeros, STATE_INEXACT, STATE_DONE; SELECT leaves them ready for the next frame)
         const uint32_t zeros[36] = {};
         if (int error = env.upload(cambiState, zeros, sizeof zeros))
             return error;
@@ -93,12 +89,8 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
 
     int error = 0;
     {
-        const uint32_t constants[] = { (uint32_t)histWords };
-        error = builder.add(scored, kShader_cambi_clear, { &cambiHist }, constants, sizeof constants,
-                            groups(histWords, 256), 1);
-    }
-    if (!error) {
-        // PRE, DERIV and MASK, and scale 0's DECIMATE with the speedup: FRONT.
+        // The preprocessing, derivative and mask, and scale 0's decimation with
+        // the speedup: FRONT.
         const uint32_t step = c.speedup ? 2 : 1;
         const uint32_t outW = c.speedup ? (uint32_t)c.scale_w[0] : (uint32_t)w;
         const uint32_t outH = c.speedup ? (uint32_t)c.scale_h[0] : (uint32_t)h;
@@ -114,22 +106,20 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
         uint32_t pushed[kPushBytes / 4] = {};
         memcpy(pushed, constants, sizeof constants);
         error = builder.add(scored, front,
-                            { pictures ? kPictureBinding : Bound(&picDis), &cambiFiltered[0],
-                              c.speedup ? &cambiMask[0] : &cambiMaskFull, &acc },
+                            { pictures ? kPictureBinding : Bound(&picDis), &cambiFiltered[0], &acc },
                             pushed, pictures ? kPushBytes : (uint32_t)sizeof constants, groups((int)outW, 16),
                             groups((int)outH, 16));
         if (!error && direct)
             error = builder.per_slot(scored, slots, [&](Slot &slot) {
                 return std::vector<Bound>{ pictures ? kPictureBinding : env.slot_dis(slot), Bound(&cambiFiltered[0]),
-                                           Bound(c.speedup ? &cambiMask[0] : &cambiMaskFull), Bound(&acc) };
+                                           Bound(&acc) };
             });
         if (!error && pictures)
             scored.back().pictureRole = kPictureCambi;
     }
-    // Each scale's image is the one before's filtered one decimated, its mask
-    // the one before's decimated: MODE reads them every other pixel and row.
+    // Each scale's image is the one before's filtered one decimated, with its
+    // mask bit (each word holds both): MODE reads it every other pixel and row.
     Buffer *image = &cambiFiltered[0];  // (FRONT's)
-    Buffer *mask = c.speedup ? &cambiMask[0] : &cambiMaskFull;
     int inW = c.scale_w[0];
     // The scales' c-values (each from its filtered image and mask) after all
     // of those, together: the small scales' few workgroups, one row after
@@ -138,11 +128,8 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     for (int scale = 0; scale < V1_CAMBI_SCALES && !error; ++scale) {
         const int sw = c.scale_w[scale], sh = c.scale_h[scale];
         if (scale > 0) {  // (scale 0's: FRONT's)
-            Buffer *const maskIn = mask;
-            if (scale > 0)
-                mask = &cambiMask[scale];  // MODE decimates it
-            const uint32_t constants[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)inW, scale > 0 ? 2u : 1u };
-            error = builder.add(scored, kShader_cambi_mode, { image, &cambiFiltered[scale], maskIn, mask },
+            const uint32_t constants[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)inW, 2u };
+            error = builder.add(scored, kShader_cambi_mode, { image, &cambiFiltered[scale] },
                                 constants, sizeof constants, groups(sw, 16), groups(sh, 16));
         }
         if (!error) {
@@ -170,10 +157,10 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
             const int slideShader = pad <= 16   ? kShader_cambi_cvalues_slide_16
                                     : pad <= 24 ? kShader_cambi_cvalues_slide_24
                                                 : kShader_cambi_cvalues_slide;
-            error = slide ? builder.add(cvalues, slideShader, { &cambiFiltered[scale], mask, &cambiC[scale],
-                                        &cambiReciprocal }, constants, sizeof constants, groups(sw, 64), groups(sh, (int)rows))
+            error = slide ? builder.add(cvalues, slideShader, { &cambiFiltered[scale], &cambiC[scale], &cambiReciprocal },
+                                        constants, sizeof constants, groups(sw, 64), groups(sh, (int)rows))
                           : builder.add(cvalues, kShader_cambi_cvalues,
-                                        { &cambiFiltered[scale], mask, &cambiC[scale], &cambiReciprocal }, constants,
+                                        { &cambiFiltered[scale], &cambiC[scale], &cambiReciprocal }, constants,
                                         sizeof constants, groups(sw, 16), groups(sh, 16));
         }
         image = &cambiFiltered[scale];
@@ -194,15 +181,17 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     }
     for (uint32_t level = 0; level < 3 && !error; ++level) {
         sizes[0] = level;
+        sizes[11] = (uint32_t)kSlotCambiLanes;  // (level 0's lanes)
         error = builder.add(scored, kShader_cambi_hist, { &cambiC[0], &cambiC[1], &cambiC[2], &cambiC[3], &cambiC[4],
-                            &cambiHist, &cambiState }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
+                            &cambiHist, &cambiState, &acc }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
         if (!error) {
-            uint32_t select[12] = { level };
+            uint32_t select[13] = { level };
             for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
                 select[1 + scale] = (uint32_t)c.topk_elements[scale];
                 select[7 + scale] = sizes[1 + scale];  // the scale's c-values
             }
             select[6] = (uint32_t)kSlotCambi;
+            select[12] = (uint32_t)kSlotCambiLanes;
             error = builder.add(scored, kShader_cambi_select, { &cambiHist, &cambiState, &acc }, select, sizeof select,
                                 1, V1_CAMBI_SCALES);
         }
@@ -213,9 +202,10 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
                             &cambiState, &acc }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
     }
     if (!error) {
-        uint32_t constants[7] = { cambiPoolOnCpu ? 1u : 0u, (uint32_t)kSlotCambi };
+        uint32_t constants[8] = { cambiPoolOnCpu ? 1u : 0u, (uint32_t)kSlotCambi };
         for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale)
             constants[2 + scale] = groups(c.scale_w[scale] * c.scale_h[scale], 256);
+        constants[7] = (uint32_t)kSlotCambiLanes;
         error = builder.add(scored, kShader_cambi_args, { &acc, &cambiArgs }, constants, sizeof constants, 1, 1);
     }
     for (SlotPart &part : slotParts) {
@@ -254,6 +244,9 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
 
 namespace {
 
+// A scale's flags, its 4th slot (shaders/cambi.slang's FLAG_*).
+constexpr uint64_t kFlagInexact = 1, kFlagKeep = 2, kFlagLanes = 8;
+
 // A c-value's bits as units of 2^-24, false when it is not a whole number of them.
 bool cambi_units(uint32_t bits, uint64_t &units)
 {
@@ -279,8 +272,20 @@ int CambiFeature::score(const uint64_t *sums, const double *pooled, unsigned poo
             continue;
         }
         const uint64_t *s = &sums[kSlotCambi + scale * 4];
+        if (s[3] & kFlagLanes) {  // from its lanes: as spatial_pooling_sparse adds them
+            const uint64_t *lanes = &sums[kSlotCambiLanes + scale * 8];
+            double a[8];
+            for (int lane = 0; lane < 8; ++lane) {
+                if (lanes[lane] >= (1ull << 53))
+                    return -6;
+                a[lane] = (double)lanes[lane] * (1.0 / 16777216.0);  // (exact)
+            }
+            const double sum = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+            scores[scale] = sum / c.topk_elements[scale];
+            continue;
+        }
         uint64_t threshold;
-        const bool exact = (s[3] & 1) == 0 && cambi_units((uint32_t)s[1], threshold);
+        const bool exact = (s[3] & kFlagInexact) == 0 && cambi_units((uint32_t)s[1], threshold);
         const uint64_t total = exact ? s[0] + s[2] * threshold : 0;
         if (!exact || total >= (1ull << 53))
             return -6;
@@ -295,7 +300,7 @@ unsigned CambiFeature::pooled_scales(const uint64_t *sums) const
 {
     unsigned scales = 0;
     for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
-        if (sums[kSlotCambi + scale * 4 + 3] & 2)
+        if (sums[kSlotCambi + scale * 4 + 3] & kFlagKeep)
             scales |= 1u << scale;
     }
     return scales;

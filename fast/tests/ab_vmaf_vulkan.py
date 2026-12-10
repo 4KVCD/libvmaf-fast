@@ -34,13 +34,18 @@ SHARED = 1 << 19
 
 def case(name, w=641, h=361, bits=8, frames=7, flags=0, env=None, v1=False, route="submit", step=1, options=None,
          cambi=None, speed=False, ciede=False, ms_ssim=0, convert=False, profile=False, read_buffers=False,
-         evidence=False, expect_fail=False):
+         evidence=False, expect_fail=False, banded=False, on_off=False, k_edges=False, lanes=0):
     """One case: a context, how its frames go in (route) and what it calculates. `route`: submit (vv_submit, or
     vv_submit_v1 where chroma is needed), staging (vv_staging + vv_commit), shared (flag bit 19: vv_shared_next +
     vv_test_fill_slot), host_plane (shared, the distorted luma by vv_shared_host_plane), split (flag bits 19 and 3:
     the reference by vv_test_fill_slot, the distorted into its own buffer by vv_shared_host_plane). `step`: every
     step-th frame scored. `cambi`: vv_v1_cambi's test flags. `evidence`: a small profiled context too, whose shader
-    names show which passes the knobs chose."""
+    names show which passes the knobs chose. `banded`: the distorted picture banded all over (frames()), or "right"
+    its right part only. `on_off`: the CAMBI scores the same with every scale pooled on the CPU (cambi flag 1)
+    toggled. `k_edges`: CAMBI's first frame with k (scale 0's) at the nonzero c-values' count less one, the
+    count, and one more, as the threshold slot finds it (cambi_edges); scale 0 pooled from its lanes (FLAG_LANES) at
+    the count and one more, not one less. `lanes`: the scales (bits) every frame must pool from their lanes. Every
+    CAMBI case also checks the last frame's lane slots against its c-values (read_lanes)."""
     spec = dict(locals())  # (the arguments)
     spec["env"] = env or {}
     return spec
@@ -76,9 +81,17 @@ CASES = [
     case("v1_shared_10", v1=True, bits=10, route="shared", flags=SHARED),
     case("v1_shared_five", v1=True, route="shared", flags=SHARED, options=V1_OPTIONS[:7] + [1.0, 0.0]),
     case("v1_cambi", v1=True, bits=10, cambi=0),
-    case("v1_cambi_pool_on_cpu", v1=True, cambi=1),
+    case("v1_cambi_pool_on_cpu", v1=True, cambi=1, on_off=True),
     case("v1_cambi_brute_force", v1=True, cambi=2),
-    case("v1_cambi_alone_4k", v1=True, w=3840, h=2160, bits=10, frames=4, flags=(1 << 16) | (1 << 18), cambi=0),
+    case("v1_cambi_alone_4k", v1=True, w=3840, h=2160, bits=10, frames=4, flags=(1 << 16) | (1 << 18), cambi=0,
+         on_off=True),
+    case("v1_cambi_pool_on_cpu_4k_banded", v1=True, w=3840, h=2160, bits=10, frames=3, flags=(1 << 16) | (1 << 18),
+         cambi=1, banded=True),
+    # CAMBI's lanes: an odd count of c-values, the last nonzero, fewer than k nonzero but adding up to 2^53 units or
+    # more (pooled from the lanes, not on the CPU); k at the nonzero count's edges
+    case("v1_cambi_lanes_odd_4k", v1=True, w=3839, h=2169, bits=10, frames=3, flags=(1 << 16) | (1 << 18), cambi=0,
+         banded="right", on_off=True, lanes=0b11111),
+    case("v1_cambi_k_edges", v1=True, bits=10, cambi=0, frames=1, banded="right", k_edges=True),
     case("v1_speed_8", v1=True, speed=True),
     case("v1_speed_10", v1=True, bits=10, speed=True, cambi=0),
     case("v1_speed_shared", v1=True, bits=10, route="shared", flags=SHARED, speed=True),
@@ -163,9 +176,10 @@ def device_index(lib, wanted: str) -> int:
     raise SystemExit(f"no Vulkan device named like {wanted!r}")
 
 
-def frames(w, h, bits, count, seed):
+def frames(w, h, bits, count, seed, banded=False):
     """`count` deterministic pairs of 4:2:0 pictures (Y, U, V each), the reference moving a pixel a frame (motion), the
-    distorted noisy and banded (VIF, ADM, CAMBI)."""
+    distorted noisy and banded (VIF, ADM, CAMBI). `banded`: the distorted instead mid-grey steps of one code value
+    every 16 columns, all over (nearly every CAMBI c-value nonzero: KEEP's most)."""
     rng = np.random.default_rng(seed)
     top = (1 << bits) - 1
     canvas = rng.random((h + count + 8, w + 2 * count + 8))
@@ -177,6 +191,11 @@ def frames(w, h, bits, count, seed):
         ref = np.clip(np.rint(luma * top), 0, top)
         dis = np.clip(ref + rng.normal(0.0, 0.01 * top, ref.shape), 0, top)
         dis[:, : w // 3] = np.floor(dis[:, : w // 3] / max(1, top // 64)) * max(1, top // 64)  # bands
+        if banded:
+            steps = (np.arange(w)[None, :] // 16 + np.arange(h)[:, None] // 16 + f) % 32
+            dis = ((top + 1) // 2 + steps).astype(np.float64)
+            if banded == "right":  # flat on the left: fewer than k c-values nonzero, the last ones among them
+                dis[:, : w * 5 // 8] = (top + 1) // 2
         planes = []
         for picture in (ref, dis):
             chroma = picture[::2, ::2][: (h + 1) // 2, : (w + 1) // 2]
@@ -253,8 +272,9 @@ class Run:
         self.stride = (c["w"] * sample + 3) & ~3
         self.plans = conversion_plans(dist, c) if c["convert"] else None
         source = (960, 540, 10) if c["convert"] else (c["w"], c["h"], c["bits"])
-        self.pairs = frames(*source, c["frames"], seed=zlib.crc32(c["name"].encode()))
-        self.device = device
+        self.pairs = frames(*source, c["frames"], seed=zlib.crc32(c["name"].encode()), banded=c["banded"])
+        self.device, self.dist = device, dist
+        self.topk = CAMBI_OPTIONS[3]  # (cambi_edges)
 
     def call(self, what, code):
         """A call's return code, kept with the error text of a failure."""
@@ -283,13 +303,58 @@ class Run:
             self.read()
         finally:
             lib.vv_destroy(self.context)
+        if c["on_off"]:
+            twin = Run(lib, self.device, self.dist, dict(c, cambi=c["cambi"] ^ 1, on_off=False, k_edges=False))
+            twin.run()
+            self.calls += ["on_off " + call for call in twin.calls]
+            self.out["cambi_on_off_same"] = np.array(self.out["cambi"].tobytes() == twin.out["cambi"].tobytes())
+        if c["k_edges"]:
+            self.cambi_edges()
+
+    def cambi_edges(self):
+        """Scale 0's nonzero c-values in the first frame counted (N: the most k whose k-th largest c-value is not 0,
+        a binary search on the threshold slot), then the frame with k at N - 1, N and N + 1, each pooled on the GPU
+        and on the CPU: the scores, the same both ways, and the scale's slots."""
+        n0 = self.c["w"] * self.c["h"]
+
+        def frame(k, cambi):
+            one = Run(self.lib, self.device, self.dist, dict(self.c, frames=1, cambi=cambi, on_off=False,
+                                                             k_edges=False))
+            one.topk = (k + 0.5) / n0  # (cambi.c's clip(topk * n) truncates: k)
+            one.run()
+            self.calls += [f"k={k} cambi={cambi} {call}" for call in one.calls]
+            return one.out
+
+        low, high = 1, n0  # threshold(low) != 0 (unless N is 0), threshold(high + 1) == 0
+        if frame(1, 0)["sums"][0, SLOT_CAMBI + 1] == 0:
+            self.out["edges_n"] = np.array(0)
+            return
+        while low < high:
+            middle = (low + high + 1) // 2
+            if frame(middle, 0)["sums"][0, SLOT_CAMBI + 1] != 0:
+                low = middle
+            else:
+                high = middle - 1
+        self.out["edges_n"] = np.array(low)
+        self.out["info_edges_n"] = np.array(low)
+        for k in (low - 1, low, low + 1):
+            if not 1 <= k <= n0:
+                continue
+            gpu, cpu = frame(k, 0), frame(k, 1)
+            self.out[f"edges_{k - low:+d}_cambi"] = gpu["cambi"]
+            self.out[f"edges_{k - low:+d}_same"] = np.array(gpu["cambi"].tobytes() == cpu["cambi"].tobytes())
+            self.out[f"edges_{k - low:+d}_sums"] = gpu["sums"]
+            self.out[f"info_edges_{k - low:+d}_flags"] = gpu["sums"][:, SLOT_CAMBI + 3]
+            if "info_cambi_lanes_same" in gpu:
+                self.out[f"info_edges_{k - low:+d}_lanes_same"] = gpu["info_cambi_lanes_same"]
 
     def enable(self):
         c, lib, ctx = self.c, self.lib, self.context
         if c["profile"]:
             self.call("profile", lib.vv_profile(ctx))
         if c["cambi"] is not None:
-            self.call("cambi", lib.vv_v1_cambi(ctx, (ctypes.c_double * 9)(*CAMBI_OPTIONS, float(c["cambi"]))))
+            options = CAMBI_OPTIONS[:3] + [self.topk] + CAMBI_OPTIONS[4:]
+            self.call("cambi", lib.vv_v1_cambi(ctx, (ctypes.c_double * 9)(*options, float(c["cambi"]))))
         if c["speed"]:
             self.call("speed", lib.vv_v1_speed(ctx, (ctypes.c_double * 7)(*SPEED_OPTIONS)))
         if c["convert"]:
@@ -346,10 +411,16 @@ class Run:
     def read(self):
         c, lib, ctx, n = self.c, self.lib, self.context, len(self.pairs)
         sums = np.zeros((n, 256), np.uint64)
+        slots = 0
         for frame in range(n):
-            self.call(f"sums {frame}", lib.vv_sums(ctx, frame, sums[frame].ctypes.data_as(
-                ctypes.POINTER(ctypes.c_uint64)), 256))
+            slots = lib.vv_sums(ctx, frame, sums[frame].ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)), 256)
+            self.call(f"sums {frame}", min(slots, 0))  # (the count of slots, kept apart: "slots")
         self.out["sums"] = sums
+        self.out["slots"] = np.array(slots)
+        if c["cambi"] is not None:  # how each frame's scales were pooled (flags_follow), shown
+            self.out["info_cambi_flags"] = sums[:, SLOT_CAMBI + 3:SLOT_CAMBI + 4 * CAMBI_SCALES:4]
+            if slots >= SLOT_LANES + 8 * CAMBI_SCALES and (n - 1) % c["step"] == 0:  # (the c-values: the last scored)
+                self.read_lanes(sums[n - 1])
         if c["v1"]:
             rows = np.zeros((n, 6))
             self.call("features_v1", lib.vv_features_v1(ctx, rows.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), n))
@@ -382,6 +453,29 @@ class Run:
                 self.out[f"buffer_{which}"] = buffer
         if c["profile"]:
             self.out["profile"] = profile_names(lib, ctx)
+
+    def read_lanes(self, row):
+        """The last frame's lane slots against its c-values (vv_read_buffer 17-21) added up by position as HIST adds
+        them, which spatial_pooling_sparse's order needs: in units of 2^-24, value i in lane i & 7 but the last n % 8
+        in lane 0, values not a whole number of units left out. A build without those buffers leaves it out
+        (check() then fails a build with the lanes)."""
+        w, h = self.c["w"], self.c["h"]  # (vv_v1_cambi's high_res_speedup 0: scale 0 at full size)
+        same = []
+        for scale in range(CAMBI_SCALES):
+            if scale:
+                w, h = (w + 1) >> 1, (h + 1) >> 1
+            bits = np.zeros(w * h, np.uint32)
+            if self.lib.vv_read_buffer(self.context, 17 + scale, bits.ctypes.data, bits.nbytes) < 0:
+                return
+            e = (bits >> 23).astype(np.int64)
+            whole_units = (bits != 0) & (e >= 126) & (e < 142)
+            units = ((bits & 0x7FFFFF) | 0x800000).astype(np.uint64) << np.clip(e - 126, 0, 15).astype(np.uint64)
+            units[~whole_units] = 0
+            whole = w * h & ~7
+            lanes = units[:whole].reshape(-1, 8).sum(axis=0, dtype=np.uint64)
+            lanes[0] += units[whole:].sum(dtype=np.uint64)
+            same.append(np.array_equal(lanes, row[SLOT_LANES + 8 * scale:SLOT_LANES + 8 * scale + 8]))
+        self.out["info_cambi_lanes_same"] = np.array(all(same))
 
     def read_conversion(self):
         w, h = self.c["w"], self.c["h"]
@@ -455,6 +549,76 @@ def gpu_time_names(path):
 
 # ------------------------------------------------------------- the comparison
 
+SLOT_CAMBI, CAMBI_SCALES = 73, 5  # frame_records.h's kSlotCambi (4 a scale: sum, threshold bits, remaining, flags)
+SLOT_LANES = 140                  # its kSlotCambiLanes (8 a scale)
+FLAG_LANES = 8                    # shaders/cambi.slang's: a scale pooled from its lanes
+SLOT_MS_SSIM = 95                 # its kSlotMsSsim ([plane][scale][l, c, s])
+# MS-SSIM's l sums of scales 0-3, which a build that leaves their l out (its alpha is 0) has at 0
+MS_SSIM_UNUSED_L = [SLOT_MS_SSIM + (plane * 5 + scale) * 3 for plane in range(3) for scale in range(4)]
+
+
+def old_inexact(row):
+    """A frame's sums (vv_sums) from a build without CAMBI's lanes: whether a scale's top-k sum was not exact in a
+    double (a value not a whole number of 2^-24, or 2^53 units or more), spatial_pooling's order then deciding the
+    rounding: where the lanes' order (spatial_pooling_sparse's) may round otherwise."""
+    for scale in range(CAMBI_SCALES):
+        total, bits, remaining, flags = (int(v) for v in row[SLOT_CAMBI + 4 * scale:SLOT_CAMBI + 4 * scale + 4])
+        threshold = float(np.array([bits & 0xFFFFFFFF], np.uint32).view(np.float32)[0]) * 16777216.0
+        if flags & 1 or not threshold >= 0 or threshold != int(threshold):
+            return True
+        if total + remaining * int(threshold) >= 1 << 53:
+            return True
+    return False
+
+
+def flags_follow(base, new):
+    """A scale's flags (shaders/cambi.slang's FLAG_*) in a build with the lanes (`new`) against one without: the
+    same, but that scales pooled on the CPU (KEEP, 2) may now be pooled from their lanes (LANES, 8; only where at most
+    k values are nonzero, SPARSE, 4), and a lane of 2^53 units or more marks a KEEP scale inexact (1)."""
+    if base >> 2 or new >> 4:
+        return False
+    if (new & 1) != (base & 1) and not (new & 1 and base & 2):
+        return False
+    if new & 2 and not base & 2 or base & 2 and not new & 2 and not new & 8:
+        return False
+    return not (new & 8 and (new & 2 or not new & 4))
+
+
+def matches(c, base, new, key):
+    """A result the same in both builds. Between a build without CAMBI's lanes (fewer slots) and one with them: the
+    sums in the old slots only, the CAMBI flags as flags_follow allows, and the CAMBI scores bit for bit but where
+    the old top-k sum was inexact (old_inexact), there within 1e-12 of the old. MS-SSIM's l sums of scales 0-3
+    (MS_SSIM_UNUSED_L) are left out where the new build has them all at 0."""
+    if "/info_" in key:
+        return True
+    if key not in base or key not in new:
+        return False
+    a, b = base[key], new[key]
+    prefix = key.rsplit("/", 1)[0] + "/"
+    lanes_new = int(base.get(prefix + "slots", 0)) < int(new.get(prefix + "slots", 0))
+    if key.endswith("/slots"):
+        return lanes_new or a.tobytes() == b.tobytes()
+    if key.endswith("sums") and a.ndim == 2:
+        used = min(int(base[prefix + "slots"]), int(new[prefix + "slots"]))
+        a, b = a[:, :used], b[:, :used]
+        if used > max(MS_SSIM_UNUSED_L) and not b[:, MS_SSIM_UNUSED_L].any():  # (the new build leaves them out)
+            a = a.copy()
+            a[:, MS_SSIM_UNUSED_L] = 0
+        if lanes_new:
+            flags = [SLOT_CAMBI + 4 * scale + 3 for scale in range(CAMBI_SCALES)]
+            if not all(flags_follow(int(x), int(y)) for x, y in zip(a[:, flags].ravel(), b[:, flags].ravel())):
+                return False
+            a, b = np.delete(a, flags, axis=1), np.delete(b, flags, axis=1)
+        return a.shape == b.shape and a.tobytes() == b.tobytes()
+    if lanes_new and key.endswith("cambi") and a.shape == b.shape:
+        sums = base[key[:-len("cambi")] + "sums"]
+        for frame, (x, y) in enumerate(zip(a, b)):
+            if x.tobytes() != y.tobytes() and not (old_inexact(sums[frame]) and x >= 0 and abs(y - x) <= 1e-12 * x):
+                return False
+        return True
+    return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
+
+
 def check(c, results):
     """A case's results are not empty: scored frames, sums not all zero (else it proves nothing)."""
     prefix = c["name"] + "/"
@@ -464,7 +628,26 @@ def check(c, results):
     if sums is None or not sums.any():
         return "no sums"
     failed = [call for call in results[prefix + "calls"] if re.search(r": -\d", call)]
-    return "a call failed: " + "; ".join(failed) if failed else None
+    if failed:
+        return "a call failed: " + "; ".join(failed)
+    differ = [k[len(prefix):] for k in results if k.startswith(prefix) and k.endswith("same") and not results[k]]
+    if differ:
+        return "not the same (the CPU's pooling, the lanes): " + ", ".join(differ)
+    if c["k_edges"] and int(results[prefix + "edges_n"]) < 2:
+        return "no nonzero c-values to count"
+    if c["cambi"] is not None and int(results.get(prefix + "slots", 0)) >= SLOT_LANES + 8 * CAMBI_SCALES:
+        missing = [k for k in ["info_cambi_lanes_same"] + [f"info_edges_{d}_lanes_same" for d in ("-1", "+0", "+1")
+                                                           if c["k_edges"]] if prefix + k not in results]
+        if missing:
+            return "lane slots not checked: " + ", ".join(missing)
+        flags = results[prefix + "info_cambi_flags"].astype(np.int64)
+        if c["lanes"] and not all((flags[:, s] & FLAG_LANES).all() for s in range(CAMBI_SCALES) if c["lanes"] >> s & 1):
+            return "not pooled from the lanes: flags " + str(flags.tolist())
+        if c["k_edges"]:
+            edges = {d: int(results[prefix + f"info_edges_{d}_flags"][0]) for d in ("-1", "+0", "+1")}
+            if edges["-1"] & FLAG_LANES or not edges["+0"] & FLAG_LANES or not edges["+1"] & FLAG_LANES:
+                return f"scale 0 not pooled from its lanes at k = N and N + 1 only: flags {edges}"
+    return None
 
 
 def main():
@@ -514,15 +697,16 @@ def main():
                     print(f"{c['name']:32} skipped (libvmaf makes no conversion plan here: -ENOTSUP)")
                     continue
                 keys = sorted(k for k in set(base) | set(new) if k.startswith(prefix))
-                different = [k[len(prefix):] for k in keys if k not in base or k not in new
-                             or base[k].dtype != new[k].dtype or base[k].shape != new[k].shape
-                             or base[k].tobytes() != new[k].tobytes()]
-                empty = check(c, base)
+                different = [k[len(prefix):] for k in keys if not matches(c, base, new, k)]
+                empty = check(c, base) or check(c, new)
+                info = [f"{k[len(prefix) + 5:]} {new[k].tolist()}" for k in keys if "/info_" in k and k in new]
                 values = sum(base[k].size for k in keys if k in base)
                 compared += values
                 failures += bool(different or empty)
                 status = "DIFFERENT: " + ", ".join(different) if different else "EMPTY: " + empty if empty else "same"
                 print(f"{c['name']:32} {status} ({values} values)")
+                for line in info:
+                    print("    " + line)
                 if c["evidence"]:
                     print("    shaders: " + " ".join(line.split()[1] for line in base[prefix + "evidence"]))
     print(f"{len(chosen)} cases, {compared} values compared, {failures} failing"

@@ -124,6 +124,16 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
     uint32_t constantBits[3];
     memcpy(constantBits, constants, sizeof constantBits);
     const bool wide = bpc > 8;
+    // NVIDIA's GPUs: the SSIM pass with tiles 16 x 32 (ms_ssim_tall_*: fewer
+    // rows filtered across a place). Not on Intel's iGPU (Core Ultra 9 285K:
+    // 47.4 against 46.1 pairs a second, not worth its shared memory). It needs
+    // 22,200 bytes of shared memory a group, past Vulkan's 16 KB minimum
+    // (every NVIDIA GPU has 48 KB).
+    const bool tall = env.gpu.properties.vendorID == 0x10DE
+                      && env.gpu.properties.limits.maxComputeSharedMemorySize >= 22200;
+    const auto ssimShader = tall ? (wide ? kShader_ms_ssim_tall_16 : kShader_ms_ssim_tall_8)
+                                : (wide ? kShader_ms_ssim_16 : kShader_ms_ssim_8);
+    const uint32_t ssimRows = tall ? 32 : 16;
     slotParts.resize(env.slots.size());
     for (size_t i = 0; i < env.slots.size(); ++i) {
         Slot &slot = env.slots[i];
@@ -149,10 +159,11 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
                 const uint32_t disAt = scale ? msSsimScaleAt[plane][scale - 1][1] : 0;
                 const uint32_t ssim[] = { sw, sh, scale ? 1u : 0u, stride, refFirst, disFirst, (uint32_t)bpc, refAt, disAt,
                                           (uint32_t)(kSlotMsSsim + (plane * kMsSsimScales + scale) * 3),
-                                          constantBits[0], constantBits[1], constantBits[2] };
-                if (int error = env.builder.add(part.passes, wide ? kShader_ms_ssim_16 : kShader_ms_ssim_8,
+                                          constantBits[0], constantBits[1], constantBits[2],
+                                          scale + 1 == kMsSsimScales ? 1u : 0u };  // (l: the last scale's only)
+                if (int error = env.builder.add(part.passes, ssimShader,
                                             { ref, dis, &part.msSsimScales, &env.acc }, ssim, sizeof ssim,
-                                            groups(sw - 10, 16), groups(sh - 10, 16)))
+                                            groups(sw - 10, 16), groups(sh - 10, ssimRows)))
                     return error;
                 part.passes.back().overlapNext = true;
                 if (scale + 1 == kMsSsimScales)
@@ -177,7 +188,8 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
 
 // A frame's MS-SSIM of a plane from its sums, as ms_ssim.c's ms_ssim_of: each
 // scale's l, c and s the float of the mean, the score the product of their
-// powers.
+// powers. Scales 0-3's l sums are 0 (the GPU leaves them out: their alpha is
+// 0, and pow(x, 0) is 1 for every x, 0 included).
 double ms_ssim_score(const uint64_t *sums, int plane, const uint32_t size[kMsSsimScales][2])
 {
     static const float alphas[kMsSsimScales] = { 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.1333f };

@@ -1078,6 +1078,7 @@ VV_EXPORT const char *vv_device_name(vv_context *context) { return context->devi
 // 0 admR, 1 admA, 2 admF, 3 bandsRef[0], 4 bandsDis[0], 5 bandsRef[1], 6 bandsDis[1], 7 vifTmp,
 // 8 the division table, 9 the logarithm table (two entries a word), 10 admRB, 11 admAB, 12 admFB (VMAF NEG's, BOTH),
 // 13 bandsARef[0], 14 bandsADis[0], 15 bandsARef[1], 16 bandsADis[1]. 3-6 hold h, v, d (adm_hvd).
+// 17-21: CAMBI's c-values of scale 0-4 (the last frame's, float bits), with vv_v1_cambi.
 VV_EXPORT int vv_read_buffer(vv_context *context, int which, void *out, uint64_t bytes)
 {
     return context->read_buffer(which, out, bytes);

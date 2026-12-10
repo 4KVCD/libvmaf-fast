@@ -331,8 +331,8 @@ void calculate_c_values_row_neon(
 }
 
 /* cambi.c's preprocessing rows (the same-size conversions to 10 bits, the
- * validation's maximum, the anti-dithering filter) and the top-k sum, 8
- * samples at a time with the scalar code's values (x86/cambi_avx2.c's rows). */
+ * validation's maximum, the anti-dithering filter), 8 samples at a time with
+ * the scalar code's values (x86/cambi_avx2.c's rows). */
 
 /* src << shift, 8-bit samples to 16. */
 void cambi_u8_to_10b_row_neon(const uint8_t *src, uint16_t *dst, int width, int shift)
@@ -411,31 +411,4 @@ void cambi_anti_dither_row_neon(uint16_t *row, const uint16_t *below, int width)
     }
     for (; j < width - 1; j++)
         row[j] = (row[j] + row[j + 1] + below[j] + below[j + 1]) >> 2;
-}
-
-/* The double sum of arr[0..n) in order, as the scalar loop adds it, skipping
- * runs of 16 values that are all +0 or -0 (most c-values are 0): sum + 0.0
- * is sum for every sum this loop can hold (it starts at +0 and never becomes
- * -0, as only -0 terms could make it), so the other runs are added whole. A
- * float is +-0 exactly when its bits without the sign are 0; NaN is not. */
-double cambi_sum_nonzero_neon(const float *arr, int n)
-{
-    double sum = 0;
-    int i = 0;
-    for (; i + 16 <= n; i += 16) {
-        const float32x4_t v0 = vld1q_f32(arr + i);
-        const float32x4_t v1 = vld1q_f32(arr + i + 4);
-        const float32x4_t v2 = vld1q_f32(arr + i + 8);
-        const float32x4_t v3 = vld1q_f32(arr + i + 12);
-        const uint32x4_t bits01 = vorrq_u32(vreinterpretq_u32_f32(v0), vreinterpretq_u32_f32(v1));
-        const uint32x4_t bits23 = vorrq_u32(vreinterpretq_u32_f32(v2), vreinterpretq_u32_f32(v3));
-        const uint32x4_t bits = vorrq_u32(bits01, bits23);
-        if (vmaxvq_u32(vshlq_n_u32(bits, 1)) == 0)
-            continue;
-        for (int k = i; k < i + 16; k++)
-            sum += arr[k];
-    }
-    for (; i < n; i++)
-        sum += arr[i];
-    return sum;
 }

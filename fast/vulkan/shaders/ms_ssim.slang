@@ -23,10 +23,11 @@
 //  - The next scale (ceil(w / 2) x ceil(h / 2)): a 9x9 low-pass filter, not
 //    separable, centred on every second sample, mirrored at the edges
 //    (KBND_SYMMETRIC), the taps added as above.
-// Each place's l, c and s is added as a whole number of 2^-32 (round to
-// nearest; s may be negative: the 64-bit sums wrap as two's complement), so
-// the frame's sums are the same in any order; collect() makes the scale's
-// means and the score from them as ms_ssim.c does.
+// Each place's l (the last scale's only: the score uses no other scale's), c
+// and s is added as a whole number of 2^-32 (round to nearest; s may be
+// negative: the 64-bit sums wrap as two's complement), so the frame's sums
+// are the same in any order; collect() makes the scale's means and the score
+// from them as ms_ssim.c does.
 //
 // Built with NO_CONTRACTION (every float multiply and add rounded on its
 // own), which the two-sums need, except on MoltenVK
@@ -41,8 +42,10 @@
 // and 1; 6 the bit depth; 7-8 the reference's and the distorted's first
 // float in the scales buffer (pc[2] 1).
 // STAGE 1: 9 the l sum's slot (c's and s's follow); 10-12 C1, C2, C3 (float
-// bits, ssim_default_constants'). STAGE 2: 9-10 the next scale's reference
-// and distorted first floats.
+// bits, ssim_default_constants'); 13 1 if the score uses this scale's l (the
+// last scale: ms_ssim.c's alphas are 0 for the others, and pow(x, 0) is 1
+// whatever x is, so their l is neither worked out nor added, its sum left 0).
+// STAGE 2: 9-10 the next scale's reference and distorted first floats.
 [[vk::binding(0, 0)]] StructuredBuffer<uint> refPlane;
 [[vk::binding(1, 0)]] StructuredBuffer<uint> disPlane;
 [[vk::binding(2, 0)]] RWStructuredBuffer<float> scales;
@@ -75,7 +78,8 @@ float sample(bool reference, int x, int y)
 }
 
 // A sum of float products kept as the rounded sum and the error of its
-// additions (Knuth's two-sum), added back when it is read.
+// additions (Knuth's two-sum), added back when it is read. It starts from its
+// first term (start()): from 0, that first addition is exact, its error 0.
 struct Sum {
     float sum, error;
     [mutating] void add(float term)
@@ -88,6 +92,14 @@ struct Sum {
     float value() { return sum + error; }
 };
 
+Sum start(float term)
+{
+    Sum s;
+    s.sum = term;
+    s.error = 0.0;
+    return s;
+}
+
 #if STAGE == 1
 
 // g_gaussian_window_h (= _v)
@@ -95,19 +107,28 @@ static const float kGaussian[11] = { 0.001028, 0.007599, 0.036001, 0.109361, 0.2
                                      0.213006, 0.109361, 0.036001, 0.007599, 0.001028 };
 
 #define TILE 16
-#define SPAN (TILE + 10)  // the input rows and columns a tile's outputs read
+// Places per thread, TILE rows apart: a tile is TILE wide and TILE * PLACES
+// tall. 2 (ms_ssim_tall_*) filters fewer rows across per place (42 for 32
+// rows instead of 26 for 16: 1.31 outputs a place, not 1.63), for 22 KB of
+// shared memory a group.
+#ifndef PLACES
+#define PLACES 1
+#endif
+#define ROWS (TILE * PLACES)
+#define SPAN (TILE + 10)       // the input columns a tile's outputs read
+#define SPAN_ROWS (ROWS + 10)  // and rows
 
-groupshared float gRef[SPAN * SPAN], gDis[SPAN * SPAN];
-// Across: the tile's columns of the five maps for all SPAN rows.
-groupshared float gAcross[5][SPAN * TILE];
+groupshared float gRef[SPAN_ROWS * SPAN], gDis[SPAN_ROWS * SPAN];
+// Across: the tile's columns of the five maps for all SPAN_ROWS rows.
+groupshared float gAcross[5][SPAN_ROWS * TILE];
 // The tile's l, c and s sums: of the low parts (0-2), then of the high parts
 // (3-5, two's complement), each exact in 32 bits (below).
 groupshared uint gSums[6];
 
 // A place's l, c or s as a whole number of 2^-32 (exact for |v| >= 2^-8),
 // split into its high part (whole 2^16 units, floor) and low 16 bits, so a
-// tile's 256 places add up exactly in 32 bits: low sums < 2^24, high sums
-// within +-2^26 even for |s| up to 4 (float error can take s past 1). Every
+// tile's 512 places at most add up exactly in 32 bits: low sums < 2^25, high
+// sums within +-2^27 even for |s| up to 4 (float error can take s past 1). Every
 // step is exact: t is a whole number below 2^34 in a float, so is h, and
 // t - 65536 h is a whole number below 2^16. The tile's total, high * 65536
 // + low, is the sum of the places' 64-bit units in any order.
@@ -124,10 +145,10 @@ void units(float v, out int high, out uint low)
 void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local : SV_GroupIndex)
 {
     const int w = int(pc[0]), h = int(pc[1]);
-    const int x0 = int(group.x) * TILE, y0 = int(group.y) * TILE;
+    const int x0 = int(group.x) * TILE, y0 = int(group.y) * ROWS;
     // The tile's inputs (past the picture's edge: its last sample, read only
     // by outputs that are not counted).
-    for (uint i = local; i < SPAN * SPAN; i += TILE * TILE) {
+    for (uint i = local; i < SPAN_ROWS * SPAN; i += TILE * TILE) {
         const int x = min(x0 + int(i % SPAN), w - 1), y = min(y0 + int(i / SPAN), h - 1);
         gRef[i] = sample(true, x, y);
         gDis[i] = sample(false, x, y);
@@ -135,10 +156,13 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
     if (local < 6)
         gSums[local] = 0;
     GroupMemoryBarrierWithGroupSync();
-    for (uint i = local; i < SPAN * TILE; i += TILE * TILE) {
+    for (uint i = local; i < SPAN_ROWS * TILE; i += TILE * TILE) {
         const uint row = i / TILE, column = i % TILE;
-        Sum muRef = {}, muDis = {}, refSq = {}, disSq = {}, both = {};
-        for (uint u = 0; u < 11; ++u) {
+        const float r0 = gRef[row * SPAN + column], d0 = gDis[row * SPAN + column];
+        const float g0 = kGaussian[0];
+        Sum muRef = start(r0 * g0), muDis = start(d0 * g0), refSq = start((r0 * r0) * g0),
+            disSq = start((d0 * d0) * g0), both = start((r0 * d0) * g0);
+        for (uint u = 1; u < 11; ++u) {
             const float r = gRef[row * SPAN + column + u], d = gDis[row * SPAN + column + u];
             const float g = kGaussian[u];
             muRef.add(r * g);
@@ -154,35 +178,47 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
         gAcross[4][i] = both.value();
     }
     GroupMemoryBarrierWithGroupSync();
-    float maps[5];
-    for (uint m = 0; m < 5; ++m) {
-        Sum down = {};
-        for (uint v = 0; v < 11; ++v)
-            down.add(gAcross[m][(inGroup.y + v) * TILE + inGroup.x] * kGaussian[v]);
-        maps[m] = down.value();
-    }
+    // The thread's places' units, added (whole numbers: exact in any order).
     int high[3] = { 0, 0, 0 };
     uint low[3] = { 0, 0, 0 };
-    if (x0 + int(inGroup.x) < w - 10 && y0 + int(inGroup.y) < h - 10) {
-        const float C1 = asfloat(pc[10]), C2 = asfloat(pc[11]), C3 = asfloat(pc[12]);
-        const float muRef = maps[0], muDis = maps[1];
-        // ssim_maps' sigmas, then _iqa_ssim_terms' l, c and s
-        const float sigmaRef = max(0.0, maps[2] - muRef * muRef);
-        const float sigmaDis = max(0.0, maps[3] - muDis * muDis);
-        const float sigmaBoth = maps[4] - muRef * muDis;
-        const float rootProduct = sqrt(sigmaRef * sigmaDis);
-        const float l = (2.0 * muRef * muDis + C1) / (muRef * muRef + muDis * muDis + C1);
-        const float c = (2.0 * rootProduct + C2) / (sigmaRef + sigmaDis + C2);
-        const float clamped = (sigmaBoth < 0.0 && rootProduct <= 0.0) ? 0.0 : sigmaBoth;
-        const float s = (clamped + C3) / (rootProduct + C3);
-        units(l, high[0], low[0]);
-        units(c, high[1], low[1]);
-        units(s, high[2], low[2]);
+    [unroll] for (uint p = 0; p < PLACES; ++p) {
+        const uint row = inGroup.y + p * TILE;
+        float maps[5];
+        for (uint m = 0; m < 5; ++m) {
+            Sum down = start(gAcross[m][row * TILE + inGroup.x] * kGaussian[0]);
+            for (uint v = 1; v < 11; ++v)
+                down.add(gAcross[m][(row + v) * TILE + inGroup.x] * kGaussian[v]);
+            maps[m] = down.value();
+        }
+        if (x0 + int(inGroup.x) < w - 10 && y0 + int(row) < h - 10) {
+            int placeHigh[3] = { 0, 0, 0 };
+            uint placeLow[3] = { 0, 0, 0 };
+            const float C1 = asfloat(pc[10]), C2 = asfloat(pc[11]), C3 = asfloat(pc[12]);
+            const float muRef = maps[0], muDis = maps[1];
+            // ssim_maps' sigmas, then _iqa_ssim_terms' l, c and s
+            const float sigmaRef = max(0.0, maps[2] - muRef * muRef);
+            const float sigmaDis = max(0.0, maps[3] - muDis * muDis);
+            const float sigmaBoth = maps[4] - muRef * muDis;
+            const float rootProduct = sqrt(sigmaRef * sigmaDis);
+            if (pc[13] != 0) {
+                const float l = (2.0 * muRef * muDis + C1) / (muRef * muRef + muDis * muDis + C1);
+                units(l, placeHigh[0], placeLow[0]);
+            }
+            const float c = (2.0 * rootProduct + C2) / (sigmaRef + sigmaDis + C2);
+            const float clamped = (sigmaBoth < 0.0 && rootProduct <= 0.0) ? 0.0 : sigmaBoth;
+            const float s = (clamped + C3) / (rootProduct + C3);
+            units(c, placeHigh[1], placeLow[1]);
+            units(s, placeHigh[2], placeLow[2]);
+            for (uint t = 0; t < 3; ++t) {
+                high[t] += placeHigh[t];
+                low[t] += placeLow[t];
+            }
+        }
     }
     // 32-bit shared-memory adds: no 64-bit arithmetic, which Intel's GPUs
     // emulate (4K 10-bit luma on a Core Ultra 9 285K: 33.0 -> 46.3 pairs a
     // second), and no subgroup operations (any GPU, MoltenVK included).
-    for (uint t = 0; t < 3; ++t) {
+    for (uint t = pc[13] != 0 ? 0 : 1; t < 3; ++t) {
         InterlockedAdd(gSums[t], low[t]);
         InterlockedAdd(gSums[3 + t], uint(high[t]));
     }
@@ -238,10 +274,15 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
     const int x = x0 + int(inGroup.x), y = y0 + int(inGroup.y);
     if (x >= nw || y >= nh)
         return;
-    Sum ref = {}, dis = {};
-    for (uint v = 0; v < 9; ++v) {
+    const uint corner = 2 * inGroup.y * SPAN + 2 * inGroup.x;
+    Sum ref = start(gRef[corner] * kLowPass[0]), dis = start(gDis[corner] * kLowPass[0]);
+    for (uint u = 1; u < 9; ++u) {  // the first row's other taps
+        ref.add(gRef[corner + u] * kLowPass[u]);
+        dis.add(gDis[corner + u] * kLowPass[u]);
+    }
+    for (uint v = 1; v < 9; ++v) {
         for (uint u = 0; u < 9; ++u) {
-            const uint at = (2 * inGroup.y + v) * SPAN + 2 * inGroup.x + u;
+            const uint at = corner + v * SPAN + u;
             ref.add(gRef[at] * kLowPass[v * 9 + u]);
             dis.add(gDis[at] * kLowPass[v * 9 + u]);
         }

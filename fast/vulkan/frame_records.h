@@ -27,14 +27,19 @@ enum {
     kSlotCm = kSlotCsfDen + kScales * 3,         // [limit][scale][band]
     // VMAF v1's CAMBI (vv_v1_cambi), per scale: the top k's sum above its
     // k-th largest value (units of 2^-24), that value's bits, how many of it
-    // are in the top k, and whether a value was not a whole number of units.
+    // are in the top k, and the flags of how the scale is pooled
+    // (shaders/cambi.slang's FLAG_*: INEXACT, KEEP, SPARSE, LANES).
     kSlotCambi = kSlotCm + 2 * kScales * 3,
     kSlotCambiInvalid = kSlotCambi + V1_CAMBI_SCALES * 4,  // a sample above its bit depth's largest
     kSlotCiede = kSlotCambiInvalid + 1,  // CIEDE2000 (vv_v1_ciede): the pixels' dE00 in units of 2^-20
     // MS-SSIM (vv_v1_ms_ssim), [plane][scale][l, c, s]: the places' terms in
-    // units of 2^-32, signed (s may be negative: two's complement)
+    // units of 2^-32, signed (s may be negative: two's complement); l is the
+    // last scale's only, else 0 (its alpha is 0 at scales 0-3)
     kSlotMsSsim = kSlotCiede + 1,
-    kSlots = kSlotMsSsim + 3 * 5 * 3
+    // CAMBI's, per scale: its c-values in units of 2^-24 added up by position
+    // (8 lanes), as cambi.c's spatial_pooling_sparse adds them
+    kSlotCambiLanes = kSlotMsSsim + 3 * 5 * 3,
+    kSlots = kSlotCambiLanes + V1_CAMBI_SCALES * 8
 };
 enum { kMsSsimScales = 5 };
 
@@ -52,8 +57,8 @@ enum {
 // What the API reads of a frame (vv_features, vv_features_v1,
 // vv_v1_cambi_scores, vv_v1_ciede_scores, vv_v1_ms_ssim_scores), made from its sums when the GPU is
 // done with it (collect), by the same functions on the same sums as when they
-// were read later, so the sums themselves (kSlots 64-bit values, about 1.1
-// KB) need not be kept: only the first kRawFrames frames' are, for
+// were read later, so the sums themselves (kSlots 64-bit values, 180 of them,
+// about 1.4 KB) need not be kept: only the first kRawFrames frames' are, for
 // vv_sums. Motion stays as its SAD sum: a frame's motion2 needs the next
 // frame's.
 struct FrameRecord {

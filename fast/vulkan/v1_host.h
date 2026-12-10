@@ -6,8 +6,9 @@
 // The CPU side of VMAF v1's CAMBI in the Vulkan engine (v1_host.c): libvmaf's
 // own functions, copied as written and compiled as C, for what CAMBI
 // calculates once per video (its thresholds, from CRT pow) and what the GPU
-// cannot do bit for bit (its top-k average when the sum is not exact in a
-// double, quick_select's order then deciding the rounding).
+// cannot do bit for bit (its top-k average when neither the eight lanes of
+// spatial_pooling_sparse nor the sum is exact in a double, the order of the
+// additions then deciding the rounding).
 
 #pragma once
 
@@ -49,7 +50,9 @@ typedef struct V1CambiConstants {
 // negative error as init returns it.
 int v1_cambi_constants(const V1CambiOptions *options, unsigned w, unsigned h, V1CambiConstants *out);
 
-// cambi.c's spatial_pooling of a scale's c-values (reordered in place).
+// cambi.c's pooling of a scale's c-values, as cambi_score does it:
+// spatial_pooling_sparse where it applies, else spatial_pooling (reordered in
+// place).
 double v1_cambi_pool(float *c_values, double topk, unsigned width, unsigned height);
 
 // cambi.c's weight_scores_per_scale and extract's MIN with cambi_max_val.

@@ -26,10 +26,13 @@
 namespace vv {
 
 // VMAF v1's CAMBI: spatial pooling of the scales whose top k the GPU cannot
-// sum exactly in a double (scale 0 of most 4K frames), on worker threads, a
-// frame a job, from a copy of those scales' c-values. It is cambi.c's
-// quick-select and serial double sum, about 18 ms a 4K frame, which the
-// thread that submits the frames would otherwise spend while the GPU waits.
+// sum exactly in a double nor add up from its lanes (KEEP: a value not a
+// whole number of 2^-24, or more than k nonzero with the top k's sum past
+// 2^53 units, or a lane past 2^53; rare since the lanes), on worker threads, a frame a job, from a
+// copy of those scales' c-values. It is v1_cambi_pool: cambi.c's
+// spatial_pooling_sparse, else its quick-select and serial double sum (about
+// 18 ms a 4K scale 0), which the thread that submits the frames would
+// otherwise spend while the GPU waits.
 // The same code on the same values whichever thread runs it, so the scores
 // are identical. The threads start with the first job: contexts whose top k
 // is always exact (most below 4K) start none.
@@ -207,8 +210,9 @@ struct CambiFeature {
     VkDeviceSize cambiKeepOffset[V1_CAMBI_SCALES] = {};  // each scale's place in a slot's cambiKeep (words)
     V1CambiOptions cambiOptions = {};
     V1CambiConstants cambiConst = {};
-    Buffer cambiMaskFull, cambiReciprocal, cambiHist, cambiState;
-    Buffer cambiFiltered[V1_CAMBI_SCALES], cambiMask[V1_CAMBI_SCALES], cambiC[V1_CAMBI_SCALES];
+    Buffer cambiReciprocal, cambiHist, cambiState;
+    // A scale's filtered image, with its mask in bit 31 of each word (MASKED in shaders/cambi.slang).
+    Buffer cambiFiltered[V1_CAMBI_SCALES], cambiC[V1_CAMBI_SCALES];
     // Each slot's: the c-values of the scales the CPU pools (host-visible),
     // and the passes copying them there.
     struct SlotPart {

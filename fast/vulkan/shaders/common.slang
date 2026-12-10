@@ -30,6 +30,17 @@ void acc_add64(RWStructuredBuffer<uint> acc, uint slot, uint64_t value)
         InterlockedAdd(acc[2 * slot + 1], high);
 }
 
+// The same for a value kept as its two words (low, high), for shaders that
+// keep 64-bit arithmetic out (Intel's GPUs emulate it).
+void acc_add64(RWStructuredBuffer<uint> acc, uint slot, uint2 value)
+{
+    uint old;
+    InterlockedAdd(acc[2 * slot], value.x, old);
+    uint high = value.y + ((old > ~value.x) ? 1u : 0u);
+    if (high != 0)
+        InterlockedAdd(acc[2 * slot + 1], high);
+}
+
 // A subgroup's sum of 64-bit integers. Metal has no 64-bit subgroup
 // arithmetic (Vulkan needs shaderSubgroupExtendedTypes for it), so for
 // MoltenVK (WAVE_INT64=0, build_vmaf_vulkan_macos.sh) it is three 32-bit
