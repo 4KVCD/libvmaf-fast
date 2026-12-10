@@ -45,13 +45,8 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     if (c.window_size * c.window_size >= CAMBI_RECIPROCAL_LUT_SIZE)
         return fail(-3, "CAMBI: the window is larger than the reciprocal table");
 
-    const VkDeviceSize pixels = (VkDeviceSize)w * h;
     const int histWords = V1_CAMBI_SCALES * 3 * 4096;
-    // The full picture's mask only where scale 0 is the full picture (no
-    // speedup): FRONT writes scale 0's decimated one otherwise.
-    const VkDeviceSize full = c.speedup ? 1 : pixels;
     struct { Buffer *buffer; VkDeviceSize bytes; } sized[] = {
-        { &cambiMaskFull, full * 4 },
         { &cambiReciprocal, sizeof kCambiReciprocal }, { &cambiHist, (VkDeviceSize)histWords * 4 },
         { &cambiState, 36 * 4 },  // shaders/cambi.slang's state (STATE_*)
     };
@@ -61,18 +56,18 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     }
     for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
         const VkDeviceSize n = (VkDeviceSize)c.scale_w[scale] * c.scale_h[scale];
-        const bool decimated = scale > 0 || c.speedup;
         if (int error = gpu.create_buffer(cambiFiltered[scale], n * 4, Memory::device))
             return error;
         if (int error = gpu.create_buffer(cambiC[scale], n * 4, Memory::device))
             return error;
-        if (decimated) {
-            if (int error = gpu.create_buffer(cambiMask[scale], n * 4, Memory::device))
-                return error;
-        }
     }
     if (int error = env.upload(cambiReciprocal, kCambiReciprocal, sizeof kCambiReciprocal))
         return error;
+    {   // the bins start at 0 (SELECT puts a level's back to 0 for the next frame)
+        const std::vector<uint32_t> zeros((size_t)histWords, 0u);
+        if (int error = env.upload(cambiHist, zeros.data(), zeros.size() * 4))
+            return error;
+    }
     {   // level 0's sums start at 0 (SELECT puts them back to 0 for the next frame)
         const uint32_t zeros[36] = {};
         if (int error = env.upload(cambiState, zeros, sizeof zeros))
@@ -93,12 +88,8 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
 
     int error = 0;
     {
-        const uint32_t constants[] = { (uint32_t)histWords };
-        error = builder.add(scored, kShader_cambi_clear, { &cambiHist }, constants, sizeof constants,
-                            groups(histWords, 256), 1);
-    }
-    if (!error) {
-        // PRE, DERIV and MASK, and scale 0's DECIMATE with the speedup: FRONT.
+        // The preprocessing, derivative and mask, and scale 0's decimation with
+        // the speedup: FRONT.
         const uint32_t step = c.speedup ? 2 : 1;
         const uint32_t outW = c.speedup ? (uint32_t)c.scale_w[0] : (uint32_t)w;
         const uint32_t outH = c.speedup ? (uint32_t)c.scale_h[0] : (uint32_t)h;
@@ -114,22 +105,20 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
         uint32_t pushed[kPushBytes / 4] = {};
         memcpy(pushed, constants, sizeof constants);
         error = builder.add(scored, front,
-                            { pictures ? kPictureBinding : Bound(&picDis), &cambiFiltered[0],
-                              c.speedup ? &cambiMask[0] : &cambiMaskFull, &acc },
+                            { pictures ? kPictureBinding : Bound(&picDis), &cambiFiltered[0], &acc },
                             pushed, pictures ? kPushBytes : (uint32_t)sizeof constants, groups((int)outW, 16),
                             groups((int)outH, 16));
         if (!error && direct)
             error = builder.per_slot(scored, slots, [&](Slot &slot) {
                 return std::vector<Bound>{ pictures ? kPictureBinding : env.slot_dis(slot), Bound(&cambiFiltered[0]),
-                                           Bound(c.speedup ? &cambiMask[0] : &cambiMaskFull), Bound(&acc) };
+                                           Bound(&acc) };
             });
         if (!error && pictures)
             scored.back().pictureRole = kPictureCambi;
     }
-    // Each scale's image is the one before's filtered one decimated, its mask
-    // the one before's decimated: MODE reads them every other pixel and row.
+    // Each scale's image is the one before's filtered one decimated, with its
+    // mask bit (each word holds both): MODE reads it every other pixel and row.
     Buffer *image = &cambiFiltered[0];  // (FRONT's)
-    Buffer *mask = c.speedup ? &cambiMask[0] : &cambiMaskFull;
     int inW = c.scale_w[0];
     // The scales' c-values (each from its filtered image and mask) after all
     // of those, together: the small scales' few workgroups, one row after
@@ -138,11 +127,8 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     for (int scale = 0; scale < V1_CAMBI_SCALES && !error; ++scale) {
         const int sw = c.scale_w[scale], sh = c.scale_h[scale];
         if (scale > 0) {  // (scale 0's: FRONT's)
-            Buffer *const maskIn = mask;
-            if (scale > 0)
-                mask = &cambiMask[scale];  // MODE decimates it
-            const uint32_t constants[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)inW, scale > 0 ? 2u : 1u };
-            error = builder.add(scored, kShader_cambi_mode, { image, &cambiFiltered[scale], maskIn, mask },
+            const uint32_t constants[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)inW, 2u };
+            error = builder.add(scored, kShader_cambi_mode, { image, &cambiFiltered[scale] },
                                 constants, sizeof constants, groups(sw, 16), groups(sh, 16));
         }
         if (!error) {
@@ -170,10 +156,10 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
             const int slideShader = pad <= 16   ? kShader_cambi_cvalues_slide_16
                                     : pad <= 24 ? kShader_cambi_cvalues_slide_24
                                                 : kShader_cambi_cvalues_slide;
-            error = slide ? builder.add(cvalues, slideShader, { &cambiFiltered[scale], mask, &cambiC[scale],
-                                        &cambiReciprocal }, constants, sizeof constants, groups(sw, 64), groups(sh, (int)rows))
+            error = slide ? builder.add(cvalues, slideShader, { &cambiFiltered[scale], &cambiC[scale], &cambiReciprocal },
+                                        constants, sizeof constants, groups(sw, 64), groups(sh, (int)rows))
                           : builder.add(cvalues, kShader_cambi_cvalues,
-                                        { &cambiFiltered[scale], mask, &cambiC[scale], &cambiReciprocal }, constants,
+                                        { &cambiFiltered[scale], &cambiC[scale], &cambiReciprocal }, constants,
                                         sizeof constants, groups(sw, 16), groups(sh, 16));
         }
         image = &cambiFiltered[scale];

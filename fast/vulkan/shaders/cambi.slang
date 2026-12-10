@@ -5,24 +5,24 @@
 //
 // CAMBI (VMAF v1's banding feature) of the distorted picture, as libvmaf's CPU
 // code calculates it, bit for bit. One file, one step per STAGE:
-//   PRE       the picture to 10 bits (cambi_preprocessing; anti-dithering
-//             below 10 bits), and the 9..15-bit validation
-//   DERIV     zero derivative: equal to its right and lower neighbours
-//   MASK      the spatial mask: more than mask_index zero derivatives in
-//             the 7x7 square around (zeros outside the picture)
+//   FRONT     the picture to 10 bits (cambi_preprocessing; anti-dithering
+//             below 10 bits) and the 9..15-bit validation; the zero
+//             derivatives (equal to the right and lower neighbours); the
+//             spatial mask (more than mask_index zero derivatives in the 7x7
+//             square around, zeros outside the picture); scale 0's MODE
 //   MODE      filter_mode: the mode of 3, across then down; the first and
 //             last rows as they were -- of the scale before's filtered
-//             picture decimated (every other row and column, as is its
-//             mask, which it writes too)
+//             picture decimated (every other row and column, its mask too)
 //   CVALUES   calculate_c_values: each masked pixel's histogram of its
 //             (window x window) square counted directly -- what the CPU's
 //             sliding histograms hold for it -- and c_value_pixel, with the
 //             CPU's reciprocal table (its entries as written, not 1.0f/i)
-//   CLEAR     zeros
+//   CVALUES_SLIDE  the same, the counts kept as the CPU keeps them
 //   HIST      a level of the radix select of spatial_pooling's top k: the
 //             c-values' bits are ordered as the floats are (all >= 0); the
 //             five scales in one dispatch (as SELECT and SUM)
-//   SELECT    the bin the k-th largest value is in, at that level
+//   SELECT    the bin the k-th largest value is in, at that level (and the
+//             level's bins back to 0 for the next frame)
 //   SUM       the values above the k-th largest, exactly: each nonzero
 //             c-value is at least 0.5, a multiple of 2^-24 -- an integer in
 //             units of 2^-24 -- so their sum is exact in 64 bits, as the
@@ -43,6 +43,19 @@
 #define STATE_INEXACT 26
 #define STATE_DONE 31
 
+// A scale's filtered image (FRONT, MODE; CVALUES read it) holds a word a
+// pixel: its value (10 bits; up to 17 from invalid 16-bit samples, whose
+// frame fails) and, in bit 31, whether the pixel is masked.
+#define MASKED 0x80000000u
+
+// Whether a pixel of the filtered image is counted (calculate_c_values: masked
+// and in the band): its word less MASKED and the band's base, below the band's
+// size (an unmasked word wraps to above it).
+bool counted(uint word, uint bandBase, uint bandSize)
+{
+    return word - MASKED - bandBase < bandSize;
+}
+
 // filter_mode's mode of 3 (the smallest when all differ).
 uint min3(uint a, uint b, uint c)
 {
@@ -58,59 +71,21 @@ uint mode3(uint a, uint b, uint c)
     return min3(a, b, c);
 }
 
-#if STAGE == 1  // PRE
-[[vk::binding(0, 0)]] StructuredBuffer<uint> picture;
-[[vk::binding(1, 0)]] RWStructuredBuffer<uint> image;
-[[vk::binding(2, 0)]] RWStructuredBuffer<uint> acc;
-// pc: w, h, strideWords, bpc, antiDither, errorSlot
-
-uint to10(int x, int y)
-{
-    const uint bpc = pc[3];
-    uint v = pixel(picture, x, y, int(pc[2]));
-    if (bpc <= 8) return v << (10 - bpc);
-    if (bpc == 9) return v << 1;
-    if (bpc == 10) return v;
-    const uint shift = bpc - 10;
-    return (v + (1u << (shift - 1))) >> shift;
-}
-
-[shader("compute")]
-[numthreads(16, 16, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    const int w = int(pc[0]), h = int(pc[1]), x = int(id.x), y = int(id.y);
-    if (x >= w || y >= h) return;
-    const uint bpc = pc[3];
-    if (bpc > 8 && bpc < 16 && pixel(picture, x, y, int(pc[2])) > (1u << bpc) - 1u)
-        InterlockedOr(acc[2 * pc[5]], 1u);
-    uint v = to10(x, y);
-    if (pc[4] != 0) {  // anti_dithering_filter: of the converted picture, which it reads ahead of what it wrote
-        if (x < w - 1 && y < h - 1)
-            v = (v + to10(x + 1, y) + to10(x, y + 1) + to10(x + 1, y + 1)) >> 2;
-        else if (y < h - 1)
-            v = (v + to10(x, y + 1)) >> 1;
-        else if (x < w - 1)
-            v = (v + to10(x + 1, y)) >> 1;
-    }
-    image[y * w + x] = v;
-}
-
-#elif STAGE == 14  // FRONT
-// PRE, DERIV, MASK and scale 0's MODE in one pass, and DECIMATE's choice of pixels (STEP 2:
-// every other row and column, for cambi_high_res_speedup; 1: all): a
-// workgroup takes 16 x 16 of the outputs, their 16 STEP x 16 STEP pixels of
-// the picture, and works in shared memory on those and the 3 + 1 + 1 pixels
-// around them that the mask's window, the derivative and the anti-dithering
-// read. Each picture pixel of the tile is checked against the bit depth once.
+#if STAGE == 14  // FRONT
+// The pre-processing, the zero derivatives, the mask and scale 0's MODE in
+// one pass, and DECIMATE's choice of pixels (STEP 2: every other row and
+// column, for cambi_high_res_speedup; 1: all): a workgroup takes 16 x 16 of
+// the outputs, their 16 STEP x 16 STEP pixels of the picture, and works in
+// shared memory on those and the 3 + 1 + 1 pixels around them that the
+// mask's window, the derivative and the anti-dithering read. Each picture
+// pixel of the tile is checked against the bit depth once.
 #if FROM_IMAGE
 [[vk::binding(0, 0)]] Texture2D<uint> picture;  // the distorted picture
 #else
 [[vk::binding(0, 0)]] StructuredBuffer<uint> picture;
 #endif
-[[vk::binding(1, 0)]] RWStructuredBuffer<uint> imageOut;
-[[vk::binding(2, 0)]] RWStructuredBuffer<uint> maskOut;
-[[vk::binding(3, 0)]] RWStructuredBuffer<uint> acc;
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> imageOut;  // scale 0's filtered image and mask (MASKED)
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> acc;
 // pc: w, h, strideWords, bpc, antiDither, errorSlot, maskIndex, step, outW, outH
 #define TILE 16
 #define MAX_SPAN (TILE * 2 + 8)  // the pixels a tile reads across, at STEP 2
@@ -264,61 +239,28 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     uint across[3];
     [unroll] for (int dy = 0; dy < 3; ++dy)
         across[dy] = outX == 0 || outX == outW - 1 ? pre[dy][1] : mode3(pre[dy][0], pre[dy][1], pre[dy][2]);
-    imageOut[at] = outY == 0 || outY == outH - 1 ? pre[1][1] : mode3(across[0], across[1], across[2]);
-    maskOut[at] = sum > pc[6] ? 1u : 0u;
-}
-
-#elif STAGE == 2  // DERIV
-[[vk::binding(0, 0)]] StructuredBuffer<uint> image;
-[[vk::binding(1, 0)]] RWStructuredBuffer<uint> zero;
-// pc: w, h
-
-[shader("compute")]
-[numthreads(16, 16, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    const int w = int(pc[0]), h = int(pc[1]), x = int(id.x), y = int(id.y);
-    if (x >= w || y >= h) return;
-    const uint v = image[y * w + x];
-    const bool across = x == w - 1 || v == image[y * w + x + 1];
-    const bool down = y == h - 1 || v == image[(y + 1) * w + x];
-    zero[y * w + x] = (across && down) ? 1u : 0u;
-}
-
-#elif STAGE == 3  // MASK
-[[vk::binding(0, 0)]] StructuredBuffer<uint> zero;
-[[vk::binding(1, 0)]] RWStructuredBuffer<uint> mask;
-// pc: w, h, maskIndex
-
-[shader("compute")]
-[numthreads(16, 16, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    const int w = int(pc[0]), h = int(pc[1]), x = int(id.x), y = int(id.y);
-    if (x >= w || y >= h) return;
-    uint sum = 0;
-    for (int r = max(y - 3, 0); r <= min(y + 3, h - 1); ++r)
-        for (int c = max(x - 3, 0); c <= min(x + 3, w - 1); ++c)
-            sum += zero[r * w + c];
-    mask[y * w + x] = sum > pc[2] ? 1u : 0u;
+    const uint filtered = outY == 0 || outY == outH - 1 ? pre[1][1] : mode3(across[0], across[1], across[2]);
+    imageOut[at] = filtered | (sum > pc[6] ? MASKED : 0u);
 }
 
 #elif STAGE == 5  // MODE, and DECIMATE
 // A scale's image and mask are the scale before's filtered image and mask
 // DECIMATEd (the pixel at twice its coordinates): read here every `step`-th
-// pixel of every step-th row (step 2; 1 at scale 0, whose image and mask
-// FRONT wrote), and the mode filter done in shared memory on a 16 x 16 tile
-// and the pixel around it; the scale's mask is written too (step > 1).
-[[vk::binding(0, 0)]] StructuredBuffer<uint> imageIn;   // the scale before's, filtered (scale 0: its own)
-[[vk::binding(1, 0)]] RWStructuredBuffer<uint> imageOut;  // the scale's, filtered
-[[vk::binding(2, 0)]] StructuredBuffer<uint> maskIn;    // the scale before's (scale 0: its own)
-[[vk::binding(3, 0)]] RWStructuredBuffer<uint> maskOut;   // the scale's (step > 1)
+// pixel of every step-th row (step 2), the mode filter of its values, and
+// its mask as it was.
+[[vk::binding(0, 0)]] StructuredBuffer<uint> imageIn;   // the scale before's, filtered (MASKED)
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> imageOut;  // the scale's, filtered (MASKED)
 // pc: w, h (the scale's), imageIn's width, step
 
-// The scale's pixel (x, y): imageIn's at every step-th column and row.
-uint at(int x, int y)
+// The scale's pixel (x, y): imageIn's at every step-th column and row (its word).
+uint word_at(int x, int y)
 {
     return imageIn[(y * int(pc[3])) * int(pc[2]) + x * int(pc[3])];
+}
+
+uint at(int x, int y)
+{
+    return word_at(x, y) & ~MASKED;
 }
 
 uint across(int x, int y, int w)
@@ -333,20 +275,16 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     const int w = int(pc[0]), h = int(pc[1]), x = int(id.x), y = int(id.y);
     if (x >= w || y >= h) return;
-    const int step = int(pc[3]);
-    if (step > 1)
-        maskOut[y * w + x] = maskIn[(y * step) * int(pc[2]) + x * step];
-    if (y == 0 || y == h - 1)
-        imageOut[y * w + x] = at(x, y);
-    else
-        imageOut[y * w + x] = mode3(across(x, y - 1, w), across(x, y, w), across(x, y + 1, w));
+    const uint own = word_at(x, y);
+    const uint filtered = y == 0 || y == h - 1
+        ? own & ~MASKED : mode3(across(x, y - 1, w), across(x, y, w), across(x, y + 1, w));
+    imageOut[y * w + x] = filtered | (own & MASKED);
 }
 
 #elif STAGE == 6  // CVALUES
-[[vk::binding(0, 0)]] StructuredBuffer<uint> image;
-[[vk::binding(1, 0)]] StructuredBuffer<uint> mask;
-[[vk::binding(2, 0)]] RWStructuredBuffer<uint> cValues;
-[[vk::binding(3, 0)]] StructuredBuffer<float> reciprocal;
+[[vk::binding(0, 0)]] StructuredBuffer<uint> image;  // filtered (MASKED)
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> cValues;
+[[vk::binding(2, 0)]] StructuredBuffer<float> reciprocal;
 // pc: w, h, pad, vltLuma, bandBase, bandSize, tvi[0..3] (+ num_diffs), weights[0..3]
 #define NUM_DIFFS 4
 
@@ -357,20 +295,20 @@ void main(uint3 id : SV_DispatchThreadID)
     const int w = int(pc[0]), h = int(pc[1]), x = int(id.x), y = int(id.y);
     if (x >= w || y >= h) return;
     float c = 0.0;
-    const int I = int(image[y * w + x]);
+    const uint word = image[y * w + x];
+    const int I = int(word & ~MASKED);
     const int bandBase = int(pc[4]), bandSize = int(pc[5]);
     const int compact = I - bandBase;
-    if (mask[y * w + x] != 0 && compact >= 0 && compact < bandSize) {
-        // The masked, in-band pixels of the clipped square, by value - I.
+    if (counted(word, pc[4], pc[5])) {
+        // The counted (masked, in-band) pixels of the clipped square, by value - I.
         uint counts[2 * NUM_DIFFS + 1];
         for (int i = 0; i < 2 * NUM_DIFFS + 1; ++i) counts[i] = 0;
         const int pad = int(pc[2]);
         for (int r = max(y - pad, 0); r <= min(y + pad, h - 1); ++r) {
             for (int col = max(x - pad, 0); col <= min(x + pad, w - 1); ++col) {
-                const int v = int(image[r * w + col]);
-                const int delta = v - I;
-                if (delta >= -NUM_DIFFS && delta <= NUM_DIFFS && mask[r * w + col] != 0
-                    && v - bandBase >= 0 && v - bandBase < bandSize)
+                const uint other = image[r * w + col];
+                const int delta = int(other & ~MASKED) - I;
+                if (delta >= -NUM_DIFFS && delta <= NUM_DIFFS && counted(other, pc[4], pc[5]))
                     counts[delta + NUM_DIFFS] += 1;
             }
         }
@@ -402,13 +340,12 @@ void main(uint3 id : SV_DispatchThreadID)
 // 56k .. 56k + 55, which read their value +- 4), only the windows the tile's
 // pixels are in: one or two where the picture is flat, which is where pixels
 // are masked. For pads up to 32 (CVALUES otherwise).
-[[vk::binding(0, 0)]] StructuredBuffer<uint> image;
-[[vk::binding(1, 0)]] StructuredBuffer<uint> mask;
-[[vk::binding(2, 0)]] RWStructuredBuffer<uint> cValues;
-[[vk::binding(3, 0)]] StructuredBuffer<float> reciprocal;
+[[vk::binding(0, 0)]] StructuredBuffer<uint> image;  // filtered (MASKED)
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> cValues;
+[[vk::binding(2, 0)]] StructuredBuffer<float> reciprocal;
 // pc: w, h, pad, vltLuma, bandBase, bandSize, tvi[0..3] (+ num_diffs), weights[0..3], rows per workgroup
 #define NUM_DIFFS 4
-#define S 64             // the tile's columns: a thread each
+#define S 64            // the tile's columns: a thread each
 #ifndef MAX_PAD
 #define MAX_PAD 32       // the pads (window_size / 2) this variant takes
 #endif
@@ -433,8 +370,8 @@ int pixel_compact(int r, int x0, int pad, uint lc)
     const int w = int(pc[0]), h = int(pc[1]);
     const int col = x0 - pad + int(lc);
     if (r < 0 || r >= h || col < 0 || col >= w || int(lc) >= S + 2 * pad) return NONE;
-    const int compact = int(image[r * w + col]) - int(pc[4]);
-    return mask[r * w + col] != 0 && compact >= 0 && compact < int(pc[5]) ? compact : NONE;
+    const uint compact = image[r * w + col] - MASKED - pc[4];  // (counted(): below the band's size)
+    return compact < pc[5] ? int(compact) : NONE;
 }
 
 // A counted pixel of local column lc added (or taken away), if its value is
@@ -486,9 +423,9 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
     uint windows = 0;
     for (int y = y0; y < y1; ++y) {
         if (x >= w) break;
-        const int compact = int(image[y * w + x]) - bandBase;
-        if (mask[y * w + x] != 0 && compact >= 0 && compact < bandSize) {
-            const uint bit = 1u << uint(compact / CORE);
+        const uint compact = image[y * w + x] - MASKED - uint(bandBase);
+        if (compact < uint(bandSize)) {  // (counted())
+            const uint bit = 1u << (compact / CORE);
             windows |= bit;
             InterlockedOr(gRowWindows[y - y0], bit);
         } else {
@@ -573,17 +510,6 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
         }
         GroupMemoryBarrierWithGroupSync();
     }
-}
-
-#elif STAGE == 7  // CLEAR
-[[vk::binding(0, 0)]] RWStructuredBuffer<uint> target;
-// pc: count
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x < pc[0]) target[id.x] = 0;
 }
 
 #elif STAGE == 8 || STAGE == 10  // HIST, SUM
@@ -711,8 +637,9 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
 // the top reaches what is left of k (as a loop from the top would find it;
 // with none, the bottom bin and k less every count). 256 threads sum 16 bins
 // each (1 at the last level), the sums are scanned, and the thread whose
-// bins hold it finds the bin.
-[[vk::binding(0, 0)]] StructuredBuffer<uint> hist;
+// bins hold it finds the bin. Each thread then zeroes its bins for the next
+// frame's HIST (a level SELECT skips, HIST skipped too: its bins are 0).
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint> hist;
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> state;   // prefix, remaining
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> acc;
 // pc: level, k[5], the first scale's slot (sum, threshold, remaining,
@@ -808,6 +735,8 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
             acc[2 * (slot + 2)] = left;  // how many of it are in the top k
         }
     }
+    for (uint i = 0; i < per; ++i)  // (the thread's own bins: only it read them)
+        hist[offset + top - i] = 0;
 }
 #endif
 

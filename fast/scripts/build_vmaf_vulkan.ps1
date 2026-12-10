@@ -89,13 +89,8 @@ $shaders = [ordered]@{
     'adm_dcm'           = 'adm_dcm', 'SCALE0=0'
     'adm_rows'          = 'adm_rows', 'ROWS=1'
     # VMAF v1's CAMBI (shaders/cambi.slang), a step per STAGE.
-    'cambi_pre_8'       = 'cambi', 'STAGE=1', 'BPC16=0'
-    'cambi_pre_16'      = 'cambi', 'STAGE=1', 'BPC16=1'
-    'cambi_deriv'       = 'cambi', 'STAGE=2', 'BPC16=0'
-    'cambi_mask'        = 'cambi', 'STAGE=3', 'BPC16=0'
     'cambi_mode'        = 'cambi', 'STAGE=5', 'BPC16=0'
     'cambi_cvalues'     = 'cambi', 'STAGE=6', 'BPC16=0'
-    'cambi_clear'       = 'cambi', 'STAGE=7', 'BPC16=0'
     'cambi_hist'        = 'cambi', 'STAGE=8', 'BPC16=0'
     'cambi_select'      = 'cambi', 'STAGE=9', 'BPC16=0'
     'cambi_sum'         = 'cambi', 'STAGE=10', 'BPC16=0'

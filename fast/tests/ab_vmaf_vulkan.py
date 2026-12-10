@@ -32,13 +32,13 @@ SHARED = 1 << 19
 
 def case(name, w=641, h=361, bits=8, frames=7, flags=0, env=None, v1=False, route="submit", step=1, options=None,
          cambi=None, speed=False, ciede=False, ms_ssim=0, convert=False, profile=False, read_buffers=False,
-         evidence=False, expect_fail=False):
+         evidence=False, expect_fail=False, banded=False):
     """One case: a context, how its frames go in (route) and what it calculates. `route`: submit (vv_submit, or
     vv_submit_v1 where chroma is needed), staging (vv_staging + vv_commit), shared (flag bit 19: vv_shared_next +
     vv_test_fill_slot), host_plane (shared, the distorted luma by vv_shared_host_plane), split (flag bits 19 and 3:
     the reference by vv_test_fill_slot, the distorted into its own buffer by vv_shared_host_plane). `step`: every
     step-th frame scored. `cambi`: vv_v1_cambi's test flags. `evidence`: a small profiled context too, whose shader
-    names show which passes the knobs chose."""
+    names show which passes the knobs chose. `banded`: the distorted picture banded all over (frames())."""
     spec = dict(locals())  # (the arguments)
     spec["env"] = env or {}
     return spec
@@ -77,6 +77,8 @@ CASES = [
     case("v1_cambi_pool_on_cpu", v1=True, cambi=1),
     case("v1_cambi_brute_force", v1=True, cambi=2),
     case("v1_cambi_alone_4k", v1=True, w=3840, h=2160, bits=10, frames=4, flags=(1 << 16) | (1 << 18), cambi=0),
+    case("v1_cambi_pool_on_cpu_4k_banded", v1=True, w=3840, h=2160, bits=10, frames=3, flags=(1 << 16) | (1 << 18),
+         cambi=1, banded=True),
     case("v1_speed_8", v1=True, speed=True),
     case("v1_speed_10", v1=True, bits=10, speed=True, cambi=0),
     case("v1_speed_shared", v1=True, bits=10, route="shared", flags=SHARED, speed=True),
@@ -161,9 +163,10 @@ def device_index(lib, wanted: str) -> int:
     raise SystemExit(f"no Vulkan device named like {wanted!r}")
 
 
-def frames(w, h, bits, count, seed):
+def frames(w, h, bits, count, seed, banded=False):
     """`count` deterministic pairs of 4:2:0 pictures (Y, U, V each), the reference moving a pixel a frame (motion), the
-    distorted noisy and banded (VIF, ADM, CAMBI)."""
+    distorted noisy and banded (VIF, ADM, CAMBI). `banded`: the distorted instead mid-grey steps of one code value
+    every 16 columns, all over (nearly every CAMBI c-value nonzero: KEEP's most)."""
     rng = np.random.default_rng(seed)
     top = (1 << bits) - 1
     canvas = rng.random((h + count + 8, w + 2 * count + 8))
@@ -175,6 +178,9 @@ def frames(w, h, bits, count, seed):
         ref = np.clip(np.rint(luma * top), 0, top)
         dis = np.clip(ref + rng.normal(0.0, 0.01 * top, ref.shape), 0, top)
         dis[:, : w // 3] = np.floor(dis[:, : w // 3] / max(1, top // 64)) * max(1, top // 64)  # bands
+        if banded:
+            steps = (np.arange(w)[None, :] // 16 + np.arange(h)[:, None] // 16 + f) % 32
+            dis = ((top + 1) // 2 + steps).astype(np.float64)
         planes = []
         for picture in (ref, dis):
             chroma = picture[::2, ::2][: (h + 1) // 2, : (w + 1) // 2]
@@ -244,7 +250,7 @@ class Run:
         self.stride = (c["w"] * sample + 3) & ~3
         self.plans = conversion_plans(dist, c) if c["convert"] else None
         source = (960, 540, 10) if c["convert"] else (c["w"], c["h"], c["bits"])
-        self.pairs = frames(*source, c["frames"], seed=zlib.crc32(c["name"].encode()))
+        self.pairs = frames(*source, c["frames"], seed=zlib.crc32(c["name"].encode()), banded=c["banded"])
         self.device = device
 
     def call(self, what, code):

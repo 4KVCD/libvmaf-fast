@@ -207,8 +207,9 @@ struct CambiFeature {
     VkDeviceSize cambiKeepOffset[V1_CAMBI_SCALES] = {};  // each scale's place in a slot's cambiKeep (words)
     V1CambiOptions cambiOptions = {};
     V1CambiConstants cambiConst = {};
-    Buffer cambiMaskFull, cambiReciprocal, cambiHist, cambiState;
-    Buffer cambiFiltered[V1_CAMBI_SCALES], cambiMask[V1_CAMBI_SCALES], cambiC[V1_CAMBI_SCALES];
+    Buffer cambiReciprocal, cambiHist, cambiState;
+    // A scale's filtered image, with its mask in bit 31 of each word (MASKED in shaders/cambi.slang).
+    Buffer cambiFiltered[V1_CAMBI_SCALES], cambiC[V1_CAMBI_SCALES];
     // Each slot's: the c-values of the scales the CPU pools (host-visible),
     // and the passes copying them there.
     struct SlotPart {
