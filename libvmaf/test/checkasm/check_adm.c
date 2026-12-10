@@ -154,6 +154,8 @@ static adm_csf_fn get_csf(unsigned cpu_flags)
         fn = adm_csf_avx512;
 #endif
     return fn;
+#elif ARCH_AARCH64
+    return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) ? adm_csf_neon : adm_csf;
 #else
     (void) cpu_flags;
     return 0;
@@ -265,6 +267,8 @@ static i4_adm_csf_fn get_i4_csf(unsigned cpu_flags)
         fn = i4_adm_csf_avx512;
 #endif
     return fn;
+#elif ARCH_AARCH64
+    return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) ? i4_adm_csf_neon : i4_adm_csf;
 #else
     (void) cpu_flags;
     return 0;

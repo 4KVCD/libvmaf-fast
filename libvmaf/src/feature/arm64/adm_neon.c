@@ -441,6 +441,141 @@ float adm_csf_den_scale_neon(const adm_dwt_band_t *src, int w, int h, int src_st
     return den;
 }
 
+// The part of a w x h band that the contrast masking reads: without the borders
+// the score leaves out, but for the one coefficient its filter reaches.
+static void adm_csf_region(int w, int h, int *left, int *top, int *right, int *bottom)
+{
+    *left = w * ADM_BORDER_FACTOR - 0.5 - 1;
+    *top = h * ADM_BORDER_FACTOR - 0.5 - 1;
+    *right = w - *left + 2;
+    *bottom = h - *top + 2;
+    *left = *left < 0 ? 0 : *left;
+    *top = *top < 0 ? 0 : *top;
+    *right = *right > w ? w : *right;
+    *bottom = *bottom > h ? h : *bottom;
+}
+
+// src * factor / 2^15, rounded, for a factor of 16 bits. vqrdmulh takes those
+// below 2^15, and 2^15 itself gives src.
+static inline int16x8_t adm_csf_straight(int16x8_t x, uint16_t factor)
+{
+    const int16x8_t whole = vdupq_n_s16(factor >> 15 ? -1 : 0);
+    return vaddq_s16(vandq_s16(x, whole), vqrdmulhq_n_s16(x, factor & 0x7fff));
+}
+
+// (src * factor + 65535) / 2^17: the diagonal band's, with the C code's rounding.
+static inline int16x8_t adm_csf_diagonal(int16x8_t x, uint16_t factor)
+{
+    const int32x4_t round = vdupq_n_s32(65535);
+    const int32x4x2_t sum = { {
+        vshrq_n_s32(vmlaq_n_s32(round, vmovl_s16(vget_low_s16(x)), factor), 1),
+        vshrq_n_s32(vmlaq_n_s32(round, vmovl_high_s16(x), factor), 1),
+    } };
+    return adm_high_halves(sum);
+}
+
+// dst = src weighted, flt = |dst| / 30 in its own fixed point: |dst| * 4369 / 2^12,
+// rounded, which is |dst| + |dst| * 2184 / 2^15. (The absolute difference from 0
+// is for |dst| = 2^15, negative as a signed number.)
+static inline void adm_csf_row(const int16_t *src, int16_t *dst, int16_t *flt, int left, int right,
+                               uint16_t factor, bool diagonal)
+{
+    for (int j = left; ; j += 8) {
+        if (j > right - 8) j = right - 8;
+        const int16x8_t x = vld1q_s16(src + j);
+        const int16x8_t y = diagonal ? adm_csf_diagonal(x, factor) : adm_csf_straight(x, factor);
+        vst1q_s16(dst + j, y);
+        const int16x8_t a = vabsq_s16(y);
+        vst1q_s16(flt + j, vabaq_s16(a, vqrdmulhq_n_s16(a, 2184), vdupq_n_s16(0)));
+        if (j == right - 8) break;
+    }
+}
+
+void adm_csf_neon(AdmBuffer *buf, int w, int h, int stride, double adm_norm_view_dist,
+                  int adm_ref_display_height, int adm_csf_mode, double adm_csf_scale,
+                  double adm_csf_diag_scale, bool measure_aim)
+{
+    int left, top, right, bottom;
+    adm_csf_region(w, h, &left, &top, &right, &bottom);
+    // The factors times 2^21 and 2^23, and the C code's constants for the default ones.
+    double fixed[2] = { 36453, 49417 };
+    if (adm_csf_mode != ADM_CSF_MODE_WATSON97 ||
+        fabs(adm_norm_view_dist * adm_ref_display_height - DEFAULT_ADM_NORM_VIEW_DIST * DEFAULT_ADM_REF_DISPLAY_HEIGHT) >= 1.0e-8) {
+        float factor[2];
+        adm_csf_factors(0, adm_norm_view_dist, adm_ref_display_height, adm_csf_mode,
+                        adm_csf_scale, adm_csf_diag_scale, factor);
+        fixed[0] = factor[0] * pow(2, 21);
+        fixed[1] = factor[1] * pow(2, 23);
+    }
+    // To the C code: a region narrower than a vector, and factors it has no 16 bits
+    // for either: too large (adm_csf_mode 1 without a small adm_csf_scale) or
+    // negative (modes 2 and 3 at a distance they have no table for).
+    if (right - left < 8 || !(fixed[0] >= 0 && fixed[0] < 65536 && fixed[1] >= 0 && fixed[1] < 65536)) {
+        adm_csf(buf, w, h, stride, adm_norm_view_dist, adm_ref_display_height, adm_csf_mode,
+                adm_csf_scale, adm_csf_diag_scale, measure_aim);
+        return;
+    }
+    const uint16_t straight = fixed[0], diagonal = fixed[1];
+
+    const adm_dwt_band_t *const src = measure_aim ? &buf->decouple_r : &buf->decouple_a;
+    const adm_dwt_band_t *const dst = measure_aim ? &buf->csf_f : &buf->csf_a;
+    const adm_dwt_band_t *const flt = measure_aim ? &buf->csf_a : &buf->csf_f;
+    for (int i = top; i < bottom; ++i) {
+        const ptrdiff_t row = (ptrdiff_t) i * stride;
+        adm_csf_row(src->band_h + row, dst->band_h + row, flt->band_h + row, left, right, straight, false);
+        adm_csf_row(src->band_v + row, dst->band_v + row, flt->band_v + row, left, right, straight, false);
+        adm_csf_row(src->band_d + row, dst->band_d + row, flt->band_d + row, left, right, diagonal, true);
+    }
+}
+
+// dst = src * factor / 2^28, rounded: vqrdmulh takes the factor's lower 28 bits
+// times 8, and each 2^28 gives src. flt = |dst| / 30 in its own fixed point, with
+// the C code's rounding term, which is negative.
+static inline void i4_adm_csf_row(const int32_t *src, int32_t *dst, int32_t *flt,
+                                  int left, int right, uint32_t factor)
+{
+    const int32_t whole = factor >> 28, part = (factor << 3) & INT32_MAX;
+    const int64x2_t start = vdupq_n_s64(INT32_MIN);
+    for (int j = left; ; j += 4) {
+        if (j > right - 4) j = right - 4;
+        const int32x4_t x = vld1q_s32(src + j);
+        const int32x4_t y = vmlaq_n_s32(vqrdmulhq_n_s32(x, part), x, whole);
+        vst1q_s32(dst + j, y);
+        const int32x4_t a = vabsq_s32(y);
+        const int64x2_t lo = vmlal_n_s32(start, vget_low_s32(a), 143165577);
+        const int64x2_t hi = vmlal_high_n_s32(start, a, 143165577);
+        vst1q_s32(flt + j, vuzp2q_s32(vreinterpretq_s32_s64(lo), vreinterpretq_s32_s64(hi)));
+        if (j == right - 4) break;
+    }
+}
+
+void i4_adm_csf_neon(AdmBuffer *buf, int scale, int w, int h, int stride, double adm_norm_view_dist,
+                     int adm_ref_display_height, int adm_csf_mode, double adm_csf_scale,
+                     double adm_csf_diag_scale, bool measure_aim)
+{
+    int left, top, right, bottom;
+    adm_csf_region(w, h, &left, &top, &right, &bottom);
+    if (right - left < 4) {
+        i4_adm_csf(buf, scale, w, h, stride, adm_norm_view_dist, adm_ref_display_height, adm_csf_mode,
+                   adm_csf_scale, adm_csf_diag_scale, measure_aim);
+        return;
+    }
+    float factor[2];
+    adm_csf_factors(scale, adm_norm_view_dist, adm_ref_display_height, adm_csf_mode,
+                    adm_csf_scale, adm_csf_diag_scale, factor);
+    const uint32_t fixed[2] = { (uint32_t) (factor[0] * pow(2, 32)), (uint32_t) (factor[1] * pow(2, 32)) };
+
+    const i4_adm_dwt_band_t *const src = measure_aim ? &buf->i4_decouple_r : &buf->i4_decouple_a;
+    const i4_adm_dwt_band_t *const dst = measure_aim ? &buf->i4_csf_f : &buf->i4_csf_a;
+    const i4_adm_dwt_band_t *const flt = measure_aim ? &buf->i4_csf_a : &buf->i4_csf_f;
+    for (int i = top; i < bottom; ++i) {
+        const ptrdiff_t row = (ptrdiff_t) i * stride;
+        i4_adm_csf_row(src->band_h + row, dst->band_h + row, flt->band_h + row, left, right, fixed[0]);
+        i4_adm_csf_row(src->band_v + row, dst->band_v + row, flt->band_v + row, left, right, fixed[0]);
+        i4_adm_csf_row(src->band_d + row, dst->band_d + row, flt->band_d + row, left, right, fixed[1]);
+    }
+}
+
 static void adm_cm_sum_row(const adm_dwt_band_t *f, int row, int stride,
                            int left, int right, int32_t *sum)
 {
