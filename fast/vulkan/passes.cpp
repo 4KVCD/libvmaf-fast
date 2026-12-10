@@ -117,7 +117,7 @@ int Pipelines::compile(const std::vector<Pass *> &passes)
         Pipeline &pipeline = items[job.shader];
         if (job.result != VK_SUCCESS) {
             if (!error)
-                error = fail(-1, std::string("the GPU driver could not compile the shader ") + kShaders[job.shader].name);
+                error = fail(-1, std::string("the GPU driver could not compile the shader ") + kShaders[pipeline.code].name);
             continue;
         }
         if (pipeline.specialized)
@@ -125,11 +125,30 @@ int Pipelines::compile(const std::vector<Pass *> &passes)
         else
             pipeline.pipeline = job.made;
         if (!gpu.statsFile.empty())
-            write_stats(kShaders[job.shader].name, job.made);
+            write_stats(kShaders[pipeline.code].name, job.made);
     }
     for (Pass *pass : passes)
         pass->pipeline = find(pass->shader, words_of(*pass));
     return error;
+}
+
+// The shader whose code is taken for `shader` where the GPU sums 64-bit
+// integers over a subgroup itself: ADM's fused passes (8 to 10 % slower on an
+// RTX 5090 with sums of 32 bits) and CIEDE2000's with such sums, the others
+// themselves.
+static int with_sum64(int shader)
+{
+    switch (shader) {
+    case kShader_adm_fused_0_8: return kShader_adm_fused_0_8_sum64;
+    case kShader_adm_fused_0_16: return kShader_adm_fused_0_16_sum64;
+    case kShader_adm_fused_0_8_img: return kShader_adm_fused_0_8_img_sum64;
+    case kShader_adm_fused_0_16_img: return kShader_adm_fused_0_16_img_sum64;
+    case kShader_adm_fused: return kShader_adm_fused_sum64;
+    case kShader_adm_fused_next: return kShader_adm_fused_next_sum64;
+    case kShader_ciede_8: return kShader_ciede_8_sum64;
+    case kShader_ciede_16: return kShader_ciede_16_sum64;
+    default: return shader;
+    }
 }
 
 // The shader's module and layouts, and whether it has specialization
@@ -142,10 +161,12 @@ int Pipelines::make_layouts(int shader, uint32_t bindings)
     pipeline.bindings = bindings;
     // And the bindings it only reads: variables decorated NonWritable (24)
     // and Binding (33), by their ids.
-    const uint32_t *code = kShaders[shader].code;
+    pipeline.code = gpu.subgroupSum64 ? with_sum64(shader) : shader;
+    const auto &spirv = kShaders[pipeline.code];
+    const uint32_t *code = spirv.code;
     std::vector<std::pair<uint32_t, uint32_t>> bindingOf;  // id, binding
     std::vector<uint32_t> nonWritable;
-    for (size_t at = 5; at < kShaders[shader].bytes / 4;) {
+    for (size_t at = 5; at < spirv.bytes / 4;) {
         const uint32_t length = code[at] >> 16, opcode = code[at] & 0xFFFF;
         if (opcode == 71 && length == 4 && code[at + 2] == 1) {
             pipeline.specialized = true;
@@ -162,10 +183,10 @@ int Pipelines::make_layouts(int shader, uint32_t bindings)
         if (binding < 32 && std::find(nonWritable.begin(), nonWritable.end(), id) != nonWritable.end())
             pipeline.readOnly |= 1u << binding;
     VkShaderModuleCreateInfo module = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-    module.codeSize = kShaders[shader].bytes;
-    module.pCode = kShaders[shader].code;
+    module.codeSize = spirv.bytes;
+    module.pCode = spirv.code;
     if (vk.vkCreateShaderModule(gpu.device, &module, nullptr, &pipeline.module) != VK_SUCCESS)
-        return fail(-1, std::string("vkCreateShaderModule failed for ") + kShaders[shader].name);
+        return fail(-1, std::string("vkCreateShaderModule failed for ") + spirv.name);
     VkDescriptorSetLayoutBinding layoutBindings[kMaxBindings] = {};
     // vv_pictures' shaders: the pictures' textures (the bindings in `images`).
     uint32_t images = 0;

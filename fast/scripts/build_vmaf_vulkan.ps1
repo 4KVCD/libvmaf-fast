@@ -126,6 +126,14 @@ $shaders = [ordered]@{
     'adm_fused_0_16_img_skip' = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=1', 'SLIDE=1', 'FROM_IMAGE=1', 'SKIP_SCALE0=1'
     'adm_fused'         = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'SLIDE=1', 'BAND=8'
     'adm_fused_next'    = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'SLIDE=1', 'BAND=8', 'NEXT_SCALE=1'
+    # ... with the GPU's own 64-bit subgroup sums, in their place where it has them (passes.cpp's with_sum64; so
+    # ciede_*_sum64)
+    'adm_fused_0_8_sum64'      = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=0', 'SLIDE=1', 'WAVE_INT64=1'
+    'adm_fused_0_16_sum64'     = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=1', 'SLIDE=1', 'WAVE_INT64=1'
+    'adm_fused_0_8_img_sum64'  = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=0', 'SLIDE=1', 'FROM_IMAGE=1', 'WAVE_INT64=1'
+    'adm_fused_0_16_img_sum64' = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=1', 'SLIDE=1', 'FROM_IMAGE=1', 'WAVE_INT64=1'
+    'adm_fused_sum64'          = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'SLIDE=1', 'BAND=8', 'WAVE_INT64=1'
+    'adm_fused_next_sum64'     = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'SLIDE=1', 'BAND=8', 'NEXT_SCALE=1', 'WAVE_INT64=1'
     'adm_rowsum'        = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'ROWSUM=1'
     # VMAF v1's SpEED chroma (shaders/speed.slang): float sums in libvmaf's
     # order, each multiply and add rounded (NO_CONTRACTION: see Add-NoContraction).
@@ -144,7 +152,9 @@ $shaders = [ordered]@{
     'convert_resize2d_int16' = 'convert', 'STEP=5', 'FLOATS=0', 'NO_CONTRACTION=1'
     # CIEDE2000 (shaders/ciede.slang), in float.
     'ciede_8'           = 'ciede', 'BPC16=0'
+    'ciede_8_sum64'           = 'ciede', 'BPC16=0', 'WAVE_INT64=1'
     'ciede_16'          = 'ciede', 'BPC16=1'
+    'ciede_16_sum64'          = 'ciede', 'BPC16=1', 'WAVE_INT64=1'
     # MS-SSIM (shaders/ms_ssim.slang): a scale's SSIM terms (STAGE 1) and the
     # next scale (STAGE 2), each multiply and add rounded (its two-sums need it).
     'ms_ssim_8'         = 'ms_ssim', 'STAGE=1', 'BPC16=0', 'NO_CONTRACTION=1'
@@ -237,12 +247,15 @@ $header = [System.Text.StringBuilder]::new()
 [void]$header.AppendLine("#include `"shaders_enum.h`"`n")
 # A slangc for each shader, as many at a time as the CPU has threads (one
 # after the other, they took most of the build); each one's output is
-# printed when it is collected, in the shaders' order.
+# printed when it is collected, in the shaders' order. The images without a
+# format: a decoder's pictures are views of 8 and 16 bits, not the 32 Slang
+# would declare, and reading them as those is undefined.
 $compiles = [ordered]@{}
 foreach ($name in $shaders.Keys) {
     $file, $definitions = $shaders[$name]
     $arguments = @((Join-Path $source "shaders/$file.slang"), '-target', 'spirv', '-profile', 'spirv_1_3', '-entry', 'main',
-                   '-stage', 'compute', '-O2', '-o', (Join-Path $build "$name.spv")) + @($definitions | ForEach-Object { "-D$_" })
+                   '-stage', 'compute', '-O2', '-default-image-format-unknown', '-o',
+                   (Join-Path $build "$name.spv")) + @($definitions | ForEach-Object { "-D$_" })
     $running = @($compiles.Values | Where-Object { -not $_.HasExited })
     if ($running.Count -ge [Environment]::ProcessorCount) { $running[0].WaitForExit() }
     $process = Start-Process -FilePath $slangc -ArgumentList ($arguments | ForEach-Object { "`"$_`"" }) -NoNewWindow -PassThru `

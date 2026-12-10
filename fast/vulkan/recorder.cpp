@@ -46,7 +46,8 @@ int vv_context::commit(bool score)
     barrier(vk, r.cb, kCompute | kTransfer, kTransfer);
     record_inputs(r);
     clear_sums(r);
-    barrier(vk, r.cb, kTransfer, kCompute | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+    // (kTransfer: a frame without passes -- not scored, no motion -- has only its sums, cleared above, read back)
+    barrier(vk, r.cb, kTransfer, kCompute | kTransfer | kIndirect);
     if (pictures)
         pictureImport.barriers(r.cb, slot, true);
     profiler.stamp(r.cb, slotIndex, Profiler::kUpload);
@@ -211,7 +212,7 @@ void vv_context::record_turns(const Recording &r, const std::vector<Pass> *const
             }
         }
         if (recorded)
-            barrier(r.vk, r.cb, kCompute, kCompute | kTransfer | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+            barrier(r.vk, r.cb, kCompute, kCompute | kTransfer | kIndirect);
     }
 }
 
@@ -249,7 +250,7 @@ void vv_context::record_serial(const Recording &r, const std::vector<Pass> *cons
             if (!pass.groups[0] || !pass.groups[1])
                 continue;
             record_pass(r, pass);
-            barrier(r.vk, r.cb, kCompute, kCompute | kTransfer | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+            barrier(r.vk, r.cb, kCompute, kCompute | kTransfer | kIndirect);
             profiler.stamp(r.cb, r.slotIndex, pass.shader);
         }
     }

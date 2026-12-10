@@ -95,6 +95,7 @@ vv::Tuning vv::Tuning::read()
     on("VV_COMPUTE_QUEUE", t.computeOnlyQueue);
     on("VV_SAMPLES16", t.samples16);
     on("VV_SAMPLES8", t.samples8);
+    on("VV_SUBGROUP_SUM64", t.subgroupSum64);
     on("VV_RESIZE_2D", t.resize2d);
     if (const char *text = getenv("VV_COPY_THREADS"))
         t.copyThreads = (unsigned)std::clamp(atoi(text), 1, 16);
@@ -137,6 +138,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     request.computeOnlyQueue = tuning.computeOnlyQueue;
     request.samples16 = tuning.samples16;
     request.samples8 = tuning.samples8;
+    request.subgroupSum64 = tuning.subgroupSum64;
     request.pipelineStats = tuning.pipelineStats;
     if (int error = gpu.open(request))
         return error;

@@ -158,11 +158,15 @@ int VulkanDevice::open(const DeviceRequest &request)
         query.pNext = &storage16;
         api->vkGetPhysicalDeviceFeatures2(physical, &query);
     }
-    samples16 = storage16.storageBuffer16BitAccess && features.shaderInt16;
+    // Both storage features, here and for 8 bits: Slang's shaders declare the
+    // wider one, uniformAndStorageBuffer*, for their storage buffers.
+    samples16 = storage16.storageBuffer16BitAccess && storage16.uniformAndStorageBuffer16BitAccess
+                && features.shaderInt16;
     samples16 = samples16 && request.samples16;
     enabled.shaderInt16 = samples16 ? VK_TRUE : VK_FALSE;
     storage16 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
     storage16.storageBuffer16BitAccess = samples16 ? VK_TRUE : VK_FALSE;
+    storage16.uniformAndStorageBuffer16BitAccess = samples16 ? VK_TRUE : VK_FALSE;
     enabled.shaderFloat64 = nativeDouble ? VK_TRUE : VK_FALSE;
     VkPhysicalDevice8BitStorageFeaturesKHR storage8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR };
     VkPhysicalDeviceShaderFloat16Int8FeaturesKHR int8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR };
@@ -173,16 +177,30 @@ int VulkanDevice::open(const DeviceRequest &request)
         query.pNext = &storage8;
         api->vkGetPhysicalDeviceFeatures2(physical, &query);
     }
-    samples8 = storage8.storageBuffer8BitAccess && int8.shaderInt8;
+    samples8 = storage8.storageBuffer8BitAccess && storage8.uniformAndStorageBuffer8BitAccess && int8.shaderInt8;
     samples8 = samples8 && request.samples8;
     storage8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR };
     storage8.storageBuffer8BitAccess = VK_TRUE;
+    storage8.uniformAndStorageBuffer8BitAccess = VK_TRUE;
     int8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR };
     int8.shaderInt8 = VK_TRUE;
     if (samples8) {
         extensions.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
         extensions.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
     }
+    VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures extendedTypes = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES };
+#ifndef __APPLE__  // (Metal has no 64-bit subgroup sum, whatever MoltenVK says of the feature)
+    if (request.subgroupSum64 && has(VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME)
+        && api->vkGetPhysicalDeviceFeatures2) {
+        VkPhysicalDeviceFeatures2 query = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+        query.pNext = &extendedTypes;
+        api->vkGetPhysicalDeviceFeatures2(physical, &query);
+    }
+#endif
+    subgroupSum64 = extendedTypes.shaderSubgroupExtendedTypes == VK_TRUE;
+    if (subgroupSum64)
+        extensions.push_back(VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME);
     // Experiments (VV_PIPELINE_STATS=<file>): what the driver's compiler made
     // of each shader, appended to the file as its pipeline is made.
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executables = {
@@ -206,6 +224,10 @@ int VulkanDevice::open(const DeviceRequest &request)
         int8.pNext = (void *)deviceInfo.pNext;
         storage8.pNext = &int8;
         deviceInfo.pNext = &storage8;
+    }
+    if (subgroupSum64) {
+        extendedTypes.pNext = (void *)deviceInfo.pNext;
+        deviceInfo.pNext = &extendedTypes;
     }
     VkPhysicalDeviceTimelineSemaphoreFeatures timelineFeature = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES };
@@ -280,6 +302,8 @@ int VulkanDevice::allocate(Buffer &buffer, VkDeviceSize size, Memory memory)
     info.size = buffer.size;
     info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                  VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (memory == Memory::device)  // (CAMBI's dispatches read their size from one)
+        info.usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vk.vkCreateBuffer(device, &info, nullptr, &buffer.buffer) != VK_SUCCESS)
         return fail(-1, "vkCreateBuffer failed");

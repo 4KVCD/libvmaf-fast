@@ -46,11 +46,9 @@ git -c advice.detachedHead=false clone --quiet --filter=blob:none --no-checkout 
     https://github.com/KhronosGroup/Vulkan-Headers.git "$work/Vulkan-Headers"
 git -C "$work/Vulkan-Headers" -c advice.detachedHead=false checkout --quiet --force "$vulkan_headers_commit"
 
-# Metal has no 64-bit subgroup arithmetic: those sums in 32-bit pieces
-# (shaders/common.slang's wave_sum_u64), the same bits. --moltenvk: MS-SSIM's
-# and SpEED's shaders without NoContraction (build_vmaf_vulkan_shaders.py's
+# --moltenvk: MS-SSIM's and SpEED's shaders without NoContraction (build_vmaf_vulkan_shaders.py's
 # MOLTENVK_CONTRACTED). FUSED: SpEED's sums as libvmaf's arm64 code rounds them.
-python3 "$repository/fast/scripts/build_vmaf_vulkan_shaders.py" --moltenvk "$work/slang/bin/slangc" "$work/build" WAVE_INT64=0 FUSED=1
+python3 "$repository/fast/scripts/build_vmaf_vulkan_shaders.py" --moltenvk "$work/slang/bin/slangc" "$work/build" FUSED=1
 
 # The commit it is built from, which vv_version() reports.
 commit="$(git -C "$repository" rev-parse --short=8 HEAD)"

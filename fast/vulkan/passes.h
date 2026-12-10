@@ -19,6 +19,7 @@ namespace vv {
 
 struct Pipeline {
     VkShaderModule module = VK_NULL_HANDLE;
+    int code = 0;  // the shader whose SPIR-V the module holds: this one, or its *_sum64 (passes.cpp's with_sum64)
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;  // a shader without specialization constants
@@ -157,17 +158,27 @@ template <typename Slots, typename F> int PassBuilder::per_slot(std::vector<Pass
     return 0;
 }
 
+const VkPipelineStageFlags kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+const VkPipelineStageFlags kTransfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+const VkPipelineStageFlags kIndirect = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;  // (a dispatch's arguments too)
+
+// What the stages before the barrier wrote, for every access of the stages
+// after it: only accesses those stages can make, as Vulkan allows no others.
 inline void barrier(const DeviceApi &vk, VkCommandBuffer commands, VkPipelineStageFlags from, VkPipelineStageFlags to)
 {
     VkMemoryBarrier memory = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    memory.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    memory.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
-                           VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    if (from & kCompute)
+        memory.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
+    if (from & kTransfer)
+        memory.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (to & kCompute)
+        memory.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    if (to & kTransfer)
+        memory.dstAccessMask |= VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (to & kIndirect)
+        memory.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     vk.vkCmdPipelineBarrier(commands, from, to, 0, 1, &memory, 0, nullptr, 0, nullptr);
 }
-
-const VkPipelineStageFlags kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-const VkPipelineStageFlags kTransfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
 
 inline uint32_t groups(int count, int size) { return (uint32_t)((count + size - 1) / size); }
 

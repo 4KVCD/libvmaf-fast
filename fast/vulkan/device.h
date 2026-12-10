@@ -39,9 +39,9 @@ enum class Memory {
 struct DeviceRequest {
     bool shared = false;        // its frames from a decoder on this GPU (vv_create's flag bit 19)
     bool nativeDouble = false;  // the GPU's double where it has one (flag bit 0)
-    // The knobs (Tuning) of the device's choices: a compute queue without graphics, 16- and 8-bit samples in the
-    // shaders where the GPU has them, and VV_PIPELINE_STATS' file.
-    bool computeOnlyQueue = true, samples16 = true, samples8 = true;
+    // The knobs (Tuning) of the device's choices: a compute queue without graphics, 16- and 8-bit samples and
+    // 64-bit subgroup sums in the shaders where the GPU has them, and VV_PIPELINE_STATS' file.
+    bool computeOnlyQueue = true, samples16 = true, samples8 = true, subgroupSum64 = true;
     std::string pipelineStats;
 };
 
@@ -108,13 +108,16 @@ struct VulkanDevice {
     // An Apple GPU with its subgroups of 32 lanes: CAMBI's passes made of them
     // (shaders/cambi.slang's FRONT_LANES, CVALUES_LANES).
     bool appleLanes = false;
-    // The GPU reads 16-bit integers from storage buffers (storageBuffer16BitAccess and shaderInt16, both
-    // enabled): VIF scale 0 reads 16-bit samples so (vif_fused_0_16s; Core Ultra 9 285K's iGPU, 4K: 7.63 -> 7.46
-    // ms), and ADM scale 0's transform stores a so (adm_dwt_0_8a, _16a). VV_SAMPLES16=0 not to.
+    // The GPU reads 16-bit integers from storage buffers (VK_KHR_16bit_storage's two buffer features and
+    // shaderInt16, enabled): VIF scale 0 reads 16-bit samples so (vif_fused_0_16s; Core Ultra 9 285K's iGPU,
+    // 4K: 7.63 -> 7.46 ms), and ADM scale 0's transform stores a so (adm_dwt_0_8a, _16a). VV_SAMPLES16=0 not to.
     bool samples16 = false;
-    // And 8-bit integers (VK_KHR_8bit_storage's storageBuffer8BitAccess, VK_KHR_shader_float16_int8's
+    // And 8-bit integers (VK_KHR_8bit_storage's two buffer features, VK_KHR_shader_float16_int8's
     // shaderInt8): VIF scale 0 reads 8-bit samples so (vif_fused_0_8s). VV_SAMPLES8=0 not to.
     bool samples8 = false;
+    // Its subgroup sums take 64-bit integers (VK_KHR_shader_subgroup_extended_types): ADM's fused passes and
+    // CIEDE2000's use them (passes.cpp's with_sum64). VV_SUBGROUP_SUM64=0 not to.
+    bool subgroupSum64 = false;
     // The shaders' double (request.nativeDouble, where the GPU has it).
     bool nativeDouble = false;
     // Experiments (VV_PIPELINE_STATS=<file>): the device made to report what the driver's compiler made of each

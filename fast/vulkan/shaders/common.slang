@@ -41,14 +41,10 @@ void acc_add64(RWStructuredBuffer<uint> acc, uint slot, uint2 value)
         InterlockedAdd(acc[2 * slot + 1], high);
 }
 
-// A subgroup's sum of 64-bit integers. Metal has no 64-bit subgroup
-// arithmetic (Vulkan needs shaderSubgroupExtendedTypes for it), so for
-// MoltenVK (WAVE_INT64=0, build_vmaf_vulkan_macos.sh) it is three 32-bit
-// sums of 24-, 24- and 16-bit pieces -- below 2^31 for up to 128 lanes --
-// put together modulo 2^64: the same bits as the 64-bit sum.
-#ifndef WAVE_INT64
-#define WAVE_INT64 1
-#endif
+// A subgroup's sum of 64-bit integers: the GPU's own (WAVE_INT64=1, the *_sum64
+// shaders) where it has one (VulkanDevice::subgroupSum64), else three 32-bit
+// sums of 24-, 24- and 16-bit pieces -- below 2^31 for up to 128 lanes -- put
+// together modulo 2^64: the same bits.
 uint64_t wave_sum_u64(uint64_t v)
 {
 #if WAVE_INT64

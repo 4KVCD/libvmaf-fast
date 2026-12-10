@@ -106,6 +106,7 @@ CASES = [
     case("v1_speed_shared", v1=True, bits=10, route="shared", flags=SHARED, speed=True),
     case("v1_ciede", v1=True, ciede=True),
     case("v1_ciede_alone", v1=True, bits=10, flags=(1 << 16) | (1 << 18), ciede=True),
+    case("v1_ciede_alone_step2", v1=True, w=320, h=192, flags=(1 << 16) | (1 << 18), ciede=True, step=2),
     case("v1_ms_ssim_1", v1=True, ms_ssim=1),
     case("v1_ms_ssim_3", v1=True, bits=10, ms_ssim=3, ciede=True),
     case("v1_ms_ssim_alone", v1=True, flags=(1 << 16) | (1 << 18), ms_ssim=1),
@@ -133,9 +134,10 @@ CASES = [
 ]
 # Each knob off, the cases of a knob in a process of their own (the environment the DLL was loaded with)
 for knob in ("VV_VIF_FUSED", "VV_ADM_FUSED", "VV_ADM_BOTH", "VV_SAMPLES16", "VV_SAMPLES8", "VV_DIRECT_FRAMES",
-             "VV_BAR_FRAMES", "VV_COMPUTE_QUEUE"):
+             "VV_BAR_FRAMES", "VV_COMPUTE_QUEUE", "VV_SUBGROUP_SUM64"):
     CASES.append(case(f"knob_{knob}_0", bits=10, env={knob: "0"}, evidence=True))
-    CASES.append(case(f"knob_{knob}_0_v1", v1=True, cambi=0, speed=True, env={knob: "0"}))
+    CASES.append(case(f"knob_{knob}_0_v1", v1=True, cambi=0, speed=True, env={knob: "0"},
+                      ciede=knob == "VV_SUBGROUP_SUM64"))
 CASES.append(case("knob_VV_COPY_THREADS_1", bits=10, env={"VV_COPY_THREADS": "1"}))
 CASES.append(case("knob_VV_COPY_THREADS_1_v1", v1=True, speed=True, ciede=True, env={"VV_COPY_THREADS": "1"}))
 

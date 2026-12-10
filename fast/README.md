@@ -52,11 +52,7 @@ on Metal) through Khronos' loader, which it loads as `@rpath/libvulkan.1.dylib`
 the caller points the loader at MoltenVK (`VK_DRIVER_FILES`, or MoltenVK
 installed). The instance asks for portability drivers, as MoltenVK is one.
 The shaders are build_vmaf_vulkan.ps1's, compiled by
-`build_vmaf_vulkan_shaders.py` from that script's list, with one
-difference: Metal has no 64-bit subgroup arithmetic, so those sums
-(`wave_sum_u64` in `shaders/common.slang`) are three 32-bit sums of 24-, 24-
-and 16-bit pieces (`WAVE_INT64=0`), which add up to the same bits. Windows'
-SPIR-V is unchanged by this (`WAVE_INT64=1`, the default). The engine is
+`build_vmaf_vulkan_shaders.py` from that script's list. The engine is
 compiled as libvmaf is on the Mac, with clang's own floating-point settings
 (which fuse multiplies and adds on Apple's chips): its conversion of the sums
 into features is libvmaf's expressions, and built without that, VMAF v1's
@@ -71,7 +67,7 @@ and VMAF v1's ADM3, motion3, CAMBI and SpEED chroma are libvmaf's CPU values
 on the same machine bit for bit. SpEED's differ from an x86 CPU's, as
 libvmaf's own do: on arm64 it fuses each multiply and add
 (`libvmaf/src/feature/mul_add.h`). The shaders do the same there (`FUSED=1`
-in `shaders/speed.slang`; Windows' SPIR-V is unchanged by this too), and what
+in `shaders/speed.slang`; Windows' SPIR-V is unchanged by this), and what
 is left for the CPU is libvmaf's own `speed.c`, which `v1_speed.c` includes.
 
 ## Testing

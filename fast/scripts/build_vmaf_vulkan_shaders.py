@@ -10,7 +10,7 @@ NoContraction decorations are added as its Add-NoContraction adds them.
     python3 build_vmaf_vulkan_shaders.py [--moltenvk] SLANGC OUTPUT_FOLDER [DEFINITION ...]
 
 The definitions after the folder are given to every shader (the macOS
-build's WAVE_INT64=0 and FUSED=1). --moltenvk (the macOS build) leaves the
+build's FUSED=1). --moltenvk (the macOS build) leaves the
 MOLTENVK_CONTRACTED shaders without NoContraction.
 """
 from __future__ import annotations
@@ -99,7 +99,8 @@ def main() -> int:
     for name, file, definitions in table:
         spirv = output / f"{name}.spv"
         subprocess.run([str(slangc), str(SOURCE / "shaders" / f"{file}.slang"), "-target", "spirv", "-profile",
-                        "spirv_1_3", "-entry", "main", "-stage", "compute", "-O2", "-o", str(spirv)]
+                        "spirv_1_3", "-entry", "main", "-stage", "compute", "-O2",
+                        "-default-image-format-unknown", "-o", str(spirv)]
                        + [f"-D{definition}" for definition in definitions + common], check=True)
         data = spirv.read_bytes()
         if "NO_CONTRACTION=1" in definitions and not (moltenvk and name in MOLTENVK_CONTRACTED):

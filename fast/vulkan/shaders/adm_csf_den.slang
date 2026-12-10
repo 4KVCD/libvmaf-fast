@@ -21,7 +21,7 @@ struct Params {
     int stride;
     uint shiftSq, addSq;
     uint shiftCub, addCub;
-    uint shiftAccum, addAccum;
+    uint shiftAccum, addAccum;  // (addAccum: ADD_ACCUM below; here for the places of the others)
     uint slot;
 };
 [[vk::push_constant]] Params pc;
@@ -47,8 +47,6 @@ struct Params {
 #define P_addCub kSpec_addCub
 [vk::constant_id(8)] const uint kSpec_shiftAccum = 0;
 #define P_shiftAccum kSpec_shiftAccum
-[vk::constant_id(9)] const uint kSpec_addAccum = 0;
-#define P_addAccum kSpec_addAccum
 [vk::constant_id(10)] const uint kSpec_slot = 0;
 #define P_slot kSpec_slot
 #else
@@ -61,11 +59,15 @@ struct Params {
 #define P_shiftCub pc.shiftCub
 #define P_addCub pc.addCub
 #define P_shiftAccum pc.shiftAccum
-#define P_addAccum pc.addAccum
 #define P_slot pc.slot
 #endif
 [[vk::binding(0, 0)]] StructuredBuffer<uint> refBands;
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> acc;
+
+// addAccum, half of the last shift's divisor (0 for no shift), in 64 bits. Not
+// uint64_t(P_addAccum): widening a specialization constant is an operation
+// SPIR-V has for shaders only from version 1.4 on.
+#define ADD_ACCUM ((uint64_t(1) << P_shiftAccum) >> 1)
 
 groupshared uint64_t gSums[128 * 3];
 #if !ROWWISE
@@ -114,7 +116,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
             uint64_t sum = 0;
             for (uint t = 0; t < 128; t += 16)
                 sum += gSums[t * 3 + b];
-            sum = (sum + P_addAccum) >> P_shiftAccum;
+            sum = (sum + ADD_ACCUM) >> P_shiftAccum;
             if (sum != 0)
                 acc_add64(acc, P_slot + uint(b), sum);
         }
@@ -164,7 +166,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         uint64_t sum = 0;
         for (uint part = 0; part < 8; ++part)
             sum += gParts[(warp * 3 + lane) * 8 + part];
-        sum = (sum + P_addAccum) >> P_shiftAccum;
+        sum = (sum + ADD_ACCUM) >> P_shiftAccum;
         if (sum != 0)
             acc_add64(acc, P_slot + lane, sum);
     }
