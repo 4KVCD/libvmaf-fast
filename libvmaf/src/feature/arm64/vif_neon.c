@@ -862,3 +862,15 @@ void vif_statistic_16_neon(VifPublicState *s, float *num, float *den, unsigned w
 {
     statistic_16(s, &s->vif_enhn_gain_limit, 1, num, den, w, h, bpc, scale);
 }
+
+void vif_statistic_8_two_limits_neon(VifPublicState *s, const double gain_limits[2], float num[2], float *den,
+                                     unsigned w, unsigned h)
+{
+    statistic(s, gain_limits, 2, num, den, w, h, 8, true, 0);
+}
+
+void vif_statistic_16_two_limits_neon(VifPublicState *s, const double gain_limits[2], float num[2], float *den,
+                                      unsigned w, unsigned h, int bpc, int scale)
+{
+    statistic_16(s, gain_limits, 2, num, den, w, h, bpc, scale);
+}

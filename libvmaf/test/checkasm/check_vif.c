@@ -116,6 +116,18 @@ static void vif_two_limits_avx2(struct VifPublicState *s,
         vif_statistic_16_two_limits_avx2(s, gain_limits, num, den, w, h, bpc,
                                          scale);
 }
+#elif ARCH_AARCH64
+static void vif_two_limits_neon(struct VifPublicState *s,
+                                const double gain_limits[2], float num[2],
+                                float *den, unsigned w, unsigned h, int bpc,
+                                int scale)
+{
+    if (bpc == 8 && !scale)
+        vif_statistic_8_two_limits_neon(s, gain_limits, num, den, w, h);
+    else
+        vif_statistic_16_two_limits_neon(s, gain_limits, num, den, w, h, bpc,
+                                         scale);
+}
 #endif
 
 static vif_two_limits_fn get_vif_two_limits(unsigned cpu_flags)
@@ -123,6 +135,8 @@ static vif_two_limits_fn get_vif_two_limits(unsigned cpu_flags)
     (void) cpu_flags;
 #if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2) return vif_two_limits_avx2;
+#elif ARCH_AARCH64
+    if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) return vif_two_limits_neon;
 #endif
     return vif_two_limits;
 }

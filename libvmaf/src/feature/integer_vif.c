@@ -685,6 +685,8 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         s->subsample_rd_16 = vif_subsample_rd_16_neon;
         s->vif_statistic_8 = vif_statistic_8_neon;
         s->vif_statistic_16 = vif_statistic_16_neon;
+        s->vif_statistic_8_two_limits = vif_statistic_8_two_limits_neon;
+        s->vif_statistic_16_two_limits = vif_statistic_16_two_limits_neon;
     }
 #endif
 
