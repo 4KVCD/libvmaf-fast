@@ -104,6 +104,7 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
                                        bpc < 10 ? 1u : 0u, (uint32_t)kSlotCambiInvalid, (uint32_t)c.mask_index,
                                        step, outW, outH, (uint32_t)kLanesFrontRows };
         const bool lanes = gpu.appleLanes && !pictures;
+        const int tile = 32 / (int)step;  // FRONT's tile, in outputs
         // [from where][every pixel, or every other with the speedup][8 bits, or more]
         static const int kFront[3][2][2] = {
             { { kShader_cambi_front_8_1, kShader_cambi_front_16_1 }, { kShader_cambi_front_8, kShader_cambi_front_16 } },
@@ -119,8 +120,8 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
         error = builder.add(scored, front,
                             { pictures ? kPictureBinding : Bound(&picDis), &cambiFiltered[0], &acc },
                             pushed, pictures ? kPushBytes : (uint32_t)sizeof constants,
-                            lanes ? groups(w, kLanes) : groups((int)outW, 16),
-                            lanes ? groups(h, kLanesFrontRows) : groups((int)outH, 16));
+                            lanes ? groups(w, kLanes) : groups((int)outW, tile),
+                            lanes ? groups(h, kLanesFrontRows) : groups((int)outH, tile));
         if (!error && direct)
             error = builder.per_slot(scored, slots, [&](Slot &slot) {
                 return std::vector<Bound>{ pictures ? kPictureBinding : env.slot_dis(slot), Bound(&cambiFiltered[0]),

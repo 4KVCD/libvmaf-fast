@@ -95,11 +95,12 @@ uint mode3(uint a, uint b, uint c)
 #if STAGE == 14  // FRONT
 // The pre-processing, the zero derivatives, the mask and scale 0's MODE in
 // one pass, and DECIMATE's choice of pixels (STEP 2: every other row and
-// column, for cambi_high_res_speedup; 1: all): a workgroup takes 16 x 16 of
-// the outputs, their 16 STEP x 16 STEP pixels of the picture, and works in
-// shared memory on those and the 3 + 1 + 1 pixels around them that the
-// mask's window, the derivative and the anti-dithering read. Each picture
-// pixel of the tile is checked against the bit depth once.
+// column, for cambi_high_res_speedup; 1: all): a workgroup takes 32 x 32
+// pixels of the picture and the outputs in them, and works in shared memory on
+// those and the 3 + 1 + 1 pixels around them that the mask's window, the
+// derivative and the anti-dithering read (40 x 40 read for 32 x 32; at STEP 1,
+// tiles of 16 x 16 read 24 x 24 each, and took 1.6 times as long on an RTX
+// 3070). Each picture pixel of the tile is checked against the bit depth once.
 #if FROM_IMAGE
 [[vk::binding(0, 0)]] Texture2D<uint> picture;  // the distorted picture
 #else
@@ -108,18 +109,20 @@ uint mode3(uint a, uint b, uint c)
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> imageOut;  // scale 0's filtered image and mask (MASKED)
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> acc;
 // pc: w, h, strideWords, bpc, antiDither, errorSlot, maskIndex, step, outW, outH
-#define TILE 16
-#define MAX_SPAN (TILE * 2 + 8)  // the pixels a tile reads across, at STEP 2
+#define CORE 32                    // a tile's pixels of the picture across and down
+#define SPAN (CORE + 8)            // and with those around them it reads
+#define TILE (CORE / STEP)         // its outputs across and down
+#define OUTS (TILE * TILE / 256)   // a thread's outputs, side by side
 #if BPC16
 #define PER_WORD 2
 #else
 #define PER_WORD 4
 #endif
-#define ROW_WORDS ((TILE * STEP + 8 + 1 + PER_WORD - 1) / PER_WORD)  // a row's words, from the sample before its first
-#define LOADS ((ROW_WORDS * (TILE * STEP + 8) + 255) / 256)  // each thread's words
+#define ROW_WORDS ((SPAN + 1 + PER_WORD - 1) / PER_WORD)  // a row's words, from the sample before its first
+#define LOADS ((ROW_WORDS * SPAN + 255) / 256)  // each thread's words
 
-groupshared uint gTen[MAX_SPAN * MAX_SPAN];   // to10 of the picture; outside it, unused
-groupshared uint gZeroWords[MAX_SPAN * 2];  // DERIV's flags, a bit per pixel, two words a row (0 outside the picture)
+groupshared uint gTen[SPAN * SPAN];   // to10 of the picture; outside it, unused
+groupshared uint gZeroWords[SPAN * 2];  // DERIV's flags, a bit per pixel, two words a row (0 outside the picture)
 
 // PRE (anti_dithering_filter, if pc[4]) at local (lx, ly), picture (x, y):
 // from its sample v and those right (r), below (d) and diagonally (rd).
@@ -127,8 +130,8 @@ groupshared uint gZeroWords[MAX_SPAN * 2];  // DERIV's flags, a bit per pixel, t
 uint pre_of(uint v, uint r, uint d, uint rd, int lx, int ly, int x, int y)
 {
     if (pc[4] == 0) return v;  // (no anti-dithering: the same for the whole dispatch)
-    const int w = int(pc[0]), h = int(pc[1]), span = TILE * STEP + 8;
-    const bool on = lx + 1 < span && ly + 1 < span && uint(x) < uint(w) && uint(y) < uint(h);
+    const int w = int(pc[0]), h = int(pc[1]);
+    const bool on = lx + 1 < SPAN && ly + 1 < SPAN && uint(x) < uint(w) && uint(y) < uint(h);
     const bool right = x < w - 1, down = y < h - 1;
     const uint both = (v + r + d + rd) >> 2, onlyDown = (v + d) >> 1, onlyRight = (v + r) >> 1;
     const uint filtered = right ? (down ? both : onlyRight) : (down ? onlyDown : v);
@@ -150,27 +153,26 @@ uint to10_of(uint v)
 void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
 {
     const int w = int(pc[0]), h = int(pc[1]), step = STEP;
-    const int core = TILE * step, span = core + 8;
     // The tile's picture pixels start at (u0, v0); shared memory at (u0 - 3, v0 - 3).
-    const int u0 = int(group.x) * core, v0 = int(group.y) * core;
+    const int u0 = int(group.x) * CORE, v0 = int(group.y) * CORE;
     const int ox = u0 - 3, oy = v0 - 3;
     const uint bpc = pc[3];
     // The samples a word (2 or 4) at a time, from ox - 1 (on a word: u0 is a
-    // multiple of 16): every load first, then their conversion, so the loads
-    // wait for memory together (STEP is fixed, so the loops unroll).
-    if (local < MAX_SPAN * 2) gZeroWords[local] = 0;
+    // multiple of 32): every load first, then their conversion, so the loads
+    // wait for memory together.
+    if (local < SPAN * 2) gZeroWords[local] = 0;
 #if FROM_IMAGE
     // A sample at a time from the texture.
-    for (int i = int(local); i < span * span; i += 256) {
-        const int lx = i % span, ly = i / span, x = ox + lx, y = oy + ly;
+    for (int i = int(local); i < SPAN * SPAN; i += 256) {
+        const int lx = i % SPAN, ly = i / SPAN, x = ox + lx, y = oy + ly;
         uint ten = 0;
         if (x >= 0 && x < w && y >= 0 && y < h) {
             const uint raw = image_pixel(picture, x, y, int(pc[PICTURE_DISTORTED]), int(pc[PICTURE_DISTORTED + 1]));
-            if (bpc > 8 && bpc < 16 && x >= u0 && x < u0 + core && y >= v0 && y < v0 + core && raw > (1u << bpc) - 1u)
+            if (bpc > 8 && bpc < 16 && x >= u0 && x < u0 + CORE && y >= v0 && y < v0 + CORE && raw > (1u << bpc) - 1u)
                 InterlockedOr(acc[2 * pc[5]], 1u);
             ten = to10_of(raw);
         }
-        gTen[ly * span + lx] = ten;
+        gTen[ly * SPAN + lx] = ten;
     }
 #else
     const int firstWord = (ox - 1) / PER_WORD;  // (negative at the left edge: those words are not read)
@@ -178,17 +180,17 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     [unroll] for (int k = 0; k < LOADS; ++k) {
         const int i = int(local) + k * 256, lw = i % ROW_WORDS, ly = i / ROW_WORDS;
         const int x = ox - 1 + lw * PER_WORD, y = oy + ly;  // the word's first sample
-        raws[k] = ly < span && x + PER_WORD > 0 && x < w && y >= 0 && y < h
+        raws[k] = ly < SPAN && x + PER_WORD > 0 && x < w && y >= 0 && y < h
             ? picture[y * int(pc[2]) + firstWord + lw] : 0u;
     }
     [unroll] for (int k = 0; k < LOADS; ++k) {
         const int i = int(local) + k * 256, lw = i % ROW_WORDS, ly = i / ROW_WORDS;
-        if (ly >= span)
+        if (ly >= SPAN)
             break;
         const int y = oy + ly;
         [unroll] for (int b = 0; b < PER_WORD; ++b) {
             const int lx = lw * PER_WORD + b - 1, x = ox + lx;
-            if (lx < 0 || lx >= span)
+            if (lx < 0 || lx >= SPAN)
                 continue;
             uint ten = 0;
             if (x >= 0 && x < w && y >= 0 && y < h) {
@@ -197,11 +199,11 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
 #else
                 const uint raw = (raws[k] >> (b * 8)) & 0xFFu;
 #endif
-                if (bpc > 8 && bpc < 16 && x >= u0 && x < u0 + core && y >= v0 && y < v0 + core && raw > (1u << bpc) - 1u)
+                if (bpc > 8 && bpc < 16 && x >= u0 && x < u0 + CORE && y >= v0 && y < v0 + CORE && raw > (1u << bpc) - 1u)
                     InterlockedOr(acc[2 * pc[5]], 1u);
                 ten = to10_of(raw);
             }
-            gTen[ly * span + lx] = ten;
+            gTen[ly * SPAN + lx] = ten;
         }
     }
 #endif
@@ -211,12 +213,12 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     // thread takes 8 pixels of a row, their flags a byte of the row's bits, and
     // calculates the PRE values they compare from the 3 x 10 converted
     // samples they read.
-    for (int task = int(local); task < span * (span / 8); task += 256) {
-        const int ly = task / (span / 8), lx0 = (task % (span / 8)) * 8, y = oy + ly;
+    if (local < SPAN * (SPAN / 8)) {
+        const int ly = int(local) / (SPAN / 8), lx0 = (int(local) % (SPAN / 8)) * 8, y = oy + ly;
         uint t[3][10];
         [unroll] for (int r = 0; r < 3; ++r)
             [unroll] for (int c = 0; c < 10; ++c)
-                t[r][c] = lx0 + c < span && ly + r < span ? gTen[(ly + r) * span + lx0 + c] : 0u;
+                t[r][c] = lx0 + c < SPAN && ly + r < SPAN ? gTen[(ly + r) * SPAN + lx0 + c] : 0u;
         uint p[2][9];
         [unroll] for (int r = 0; r < 2; ++r)
             [unroll] for (int c = 0; c < 9; ++c)
@@ -224,7 +226,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         uint bits = 0;
         [unroll] for (int k = 0; k < 8; ++k) {
             const int lx = lx0 + k, x = ox + lx;
-            if (x >= 0 && x < w && y >= 0 && y < h && lx + 1 < span && ly + 1 < span) {
+            if (x >= 0 && x < w && y >= 0 && y < h && lx + 1 < SPAN && ly + 1 < SPAN) {
                 const bool across = x == w - 1 || p[0][k] == p[0][k + 1];
                 const bool down = y == h - 1 || p[0][k] == p[1][k];
                 if (across && down) bits |= 1u << uint(k);
@@ -236,32 +238,39 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     // MASK at the outputs' pixels: more than maskIndex zero derivatives in the
     // 7 x 7 square, its rows' 7 bits counted.
-    const int tx = int(local) % TILE, ty = int(local) / TILE;
+    const int tx = int(local) % (TILE / OUTS) * OUTS, ty = int(local) / (TILE / OUTS);
     const int outX = int(group.x) * TILE + tx, outY = int(group.y) * TILE + ty;
-    if (outX >= int(pc[8]) || outY >= int(pc[9])) return;
-    const int lx = 3 + tx * step, ly = 3 + ty * step;  // the output's picture pixel, in shared memory
-    uint sum = 0;
+    const int outW = int(pc[8]), outH = int(pc[9]);
+    if (outX >= outW || outY >= outH) return;
+    const int lx = 3 + tx * step, ly = 3 + ty * step;  // the first output's picture pixel, in shared memory
+    uint sum[OUTS];
+    [unroll] for (int n = 0; n < OUTS; ++n) sum[n] = 0;
     [unroll] for (int r = -3; r <= 3; ++r) {
-        const uint64_t row = uint64_t(gZeroWords[(ly + r) * 2]) | (uint64_t(gZeroWords[(ly + r) * 2 + 1]) << 32);
-        sum += countbits(uint(row >> uint(lx - 3)) & 0x7Fu);
+        // (the row's bits from lx - 3, at most 30, on)
+        const uint shift = uint(lx - 3);
+        const uint near = (gZeroWords[(ly + r) * 2] >> shift) | ((gZeroWords[(ly + r) * 2 + 1] << 1) << (31 - shift));
+        [unroll] for (int n = 0; n < OUTS; ++n) sum[n] += countbits((near >> uint(n * STEP)) & 0x7Fu);
     }
-    const int at = outY * filtered_stride(int(pc[8])) + outX;
+    const int at = outY * filtered_stride(outW) + outX;
     // MODE of scale 0 too: filter_mode of the outputs' PRE values, the 3 x 3
-    // around it STEP pixels apart (the outputs' picture pixels), across then
+    // around each STEP pixels apart (the outputs' picture pixels), across then
     // down; the first and last rows and columns of the outputs as they are.
-    uint pre[3][3];
+    uint pre[3][OUTS + 2];
     [unroll] for (int dy = 0; dy < 3; ++dy) {
-        [unroll] for (int dx = 0; dx < 3; ++dx) {
-            const int px = lx + (dx - 1) * step, py = ly + (dy - 1) * step, i = py * span + px;
-            pre[dy][dx] = pre_of(gTen[i], gTen[i + 1], gTen[i + span], gTen[i + span + 1], px, py, ox + px, oy + py);
+        [unroll] for (int dx = 0; dx < OUTS + 2; ++dx) {
+            const int px = lx + (dx - 1) * step, py = ly + (dy - 1) * step, i = py * SPAN + px;
+            pre[dy][dx] = pre_of(gTen[i], gTen[i + 1], gTen[i + SPAN], gTen[i + SPAN + 1], px, py, ox + px, oy + py);
         }
     }
-    const int outW = int(pc[8]), outH = int(pc[9]);
-    uint across[3];
-    [unroll] for (int dy = 0; dy < 3; ++dy)
-        across[dy] = outX == 0 || outX == outW - 1 ? pre[dy][1] : mode3(pre[dy][0], pre[dy][1], pre[dy][2]);
-    const uint filtered = outY == 0 || outY == outH - 1 ? pre[1][1] : mode3(across[0], across[1], across[2]);
-    imageOut[at] = filtered | (sum > pc[6] ? MASKED : 0u);
+    [unroll] for (int n = 0; n < OUTS; ++n) {
+        const int x = outX + n;
+        if (x >= outW) break;
+        uint across[3];
+        [unroll] for (int dy = 0; dy < 3; ++dy)
+            across[dy] = x == 0 || x == outW - 1 ? pre[dy][n + 1] : mode3(pre[dy][n], pre[dy][n + 1], pre[dy][n + 2]);
+        const uint filtered = outY == 0 || outY == outH - 1 ? pre[1][n + 1] : mode3(across[0], across[1], across[2]);
+        imageOut[at + n] = filtered | (sum[n] > pc[6] ? MASKED : 0u);
+    }
 }
 
 #elif STAGE == 5  // MODE, and DECIMATE
@@ -594,8 +603,8 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
 #elif STAGE == 15  // FRONT_LANES
 // FRONT's outputs, a subgroup going down a tile of 32 columns and pc[10] rows
 // of the picture: a row's zero derivatives are one ballot of the lanes, the
-// mask's 7 x 7 sum is kept in each lane as the window moves down. FRONT as it
-// is took 5.8 ms of a 3840x1608 picture on an M1 Pro, this 0.4.
+// mask's 7 x 7 sum is kept in each lane as the window moves down. FRONT, then
+// with tiles of 16 x 16, took 5.8 ms of a 3840x1608 picture on an M1 Pro, this 0.4.
 [[vk::binding(0, 0)]] StructuredBuffer<uint> picture;
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> imageOut;  // scale 0's filtered image and mask (MASKED)
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> acc;
