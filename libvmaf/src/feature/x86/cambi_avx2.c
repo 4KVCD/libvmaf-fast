@@ -25,6 +25,10 @@
 #include "libvmaf/picture.h"
 #include "cambi_avx2.h"
 #include "cambi.h"
+#include "common/macros.h"
+
+// The helpers with vectors as arguments are FORCE_INLINE for GCC on Windows: where it calls one, it saves the vectors
+// with aligned stores on a stack that is aligned to 16 bytes only.
 
 // Picks every other uint16 in place: dst[i, j] = src[2i, 2j] for j in [0, width).
 // Reads always stay ahead of writes both within a row and across rows, so
@@ -54,18 +58,13 @@ void decimate_avx2(VmafPicture *image, unsigned width, unsigned height) {
 
 // mode3 returns the duplicate among (a, b, c) if any pair matches, otherwise
 // the unsigned min. Vectorized over 16 uint16 lanes.
-static inline __m256i mode3_avx2(__m256i a, __m256i b, __m256i c) {
-    __m256i ab_eq = _mm256_cmpeq_epi16(a, b);
-    __m256i ac_eq = _mm256_cmpeq_epi16(a, c);
-    __m256i bc_eq = _mm256_cmpeq_epi16(b, c);
-    __m256i a_dup = _mm256_or_si256(ab_eq, ac_eq);
-    __m256i min_abc = _mm256_min_epu16(_mm256_min_epu16(a, b), c);
-    // result = a_dup ? a : (bc_eq ? b : min_abc).  blendv_epi8 works at 16-bit
-    // granularity here because cmpeq_epi16 produces consistent byte patterns
-    // (both bytes 0xFF or 0x00) within each 16-bit lane.
-    __m256i res = _mm256_blendv_epi8(min_abc, b, bc_eq);
-    res = _mm256_blendv_epi8(res, a, a_dup);
-    return res;
+static FORCE_INLINE __m256i mode3_avx2(__m256i a, __m256i b, __m256i c) {
+    // With a == b, it is their minimum; with c equal to one of two others, it is c: the larger of the two, or the minimum.
+    __m256i min_ab = _mm256_min_epu16(a, b), max_ab = _mm256_max_epu16(a, b);
+    __m256i min_abc = _mm256_min_epu16(min_ab, c);
+    __m256i c_is_max = _mm256_cmpeq_epi16(c, max_ab);
+    __m256i a_is_b = _mm256_cmpeq_epi16(a, b);
+    return _mm256_blendv_epi8(_mm256_blendv_epi8(min_abc, c, c_is_max), min_ab, a_is_b);
 }
 
 static inline uint16_t mode3_scalar(uint16_t a, uint16_t b, uint16_t c) {
@@ -117,7 +116,7 @@ void filter_mode_avx2(const VmafPicture *image, int width, int height, uint16_t 
 }
 
 // The first n (1 to 16) of 16 lanes all ones, the others 0.
-static inline __m256i first_lanes(int n) {
+static FORCE_INLINE __m256i first_lanes(int n) {
     static const uint16_t lanes[32] = {
         0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
         0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
@@ -147,222 +146,290 @@ void cambi_update_run_avx2(uint16_t *counts, int first, int last, int pad_size, 
     }
 }
 
-// cambi.c's histogram_row of 16 pixels.
-static inline __m256i histogram_rows(const uint16_t *image, const uint16_t *mask, __m256i v_band_base, __m256i v_band_size) {
-    const __m256i rows = _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)image), v_band_base);
-    const __m256i masked = _mm256_cmpeq_epi16(_mm256_loadu_si256((const __m256i*)mask), _mm256_setzero_si256());
-    const __m256i outside = _mm256_cmpeq_epi16(_mm256_max_epu16(rows, v_band_size), rows);  // rows >= v_band_size
-    return _mm256_or_si256(rows, _mm256_or_si256(masked, outside));  // all ones: CAMBI_NO_VALUE
+/* ------------------------------ The c-values ------------------------------ */
+
+// libvmaf-fast: from here to cambi_sum_groups_avx2, in place of upstream's calculate_c_values_row_avx2. Most of a
+// picture does not count (it is masked), so groups[] says which groups of 16 columns do: only those are looked at.
+
+static FORCE_INLINE __m256i no_values(void) {
+    return _mm256_set1_epi16(-1);  // CAMBI_NO_VALUE
+}
+
+// The index of the lowest set bit of m (not 0).
+static inline int lowest_bit(uint64_t m) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long index;
+#if defined(_M_X64)
+    _BitScanForward64(&index, m);
+    return (int)index;
+#else
+    if (_BitScanForward(&index, (unsigned long)m))
+        return (int)index;
+    _BitScanForward(&index, (unsigned long)(m >> 32));
+    return (int)index + 32;
+#endif
+#else
+    return __builtin_ctzll(m);
+#endif
+}
+
+// Two bits for each of 16 lanes: set where x is all ones.
+static FORCE_INLINE uint32_t lane_bits(__m256i x) {
+    return (uint32_t)_mm256_movemask_epi8(x);
+}
+
+// A picture row and its part of the mask and of groups[]
+typedef struct {
+    const uint16_t *image, *mask;  // NULL: no row
+    uint64_t *groups;
+} Row;
+
+// What a pass over the picture needs to know
+typedef struct {
+    uint16_t *histograms;  // counts[row of the value * width + column]
+    int width, words, pad_size, num_diffs;
+    int band_size;                // the histograms' rows
+    __m256i band_base_v, band_size_v;
+    const int *weights;
+    int highest[32], lowest[32];  // with difference d, rows from lowest[d] to highest[d] can band
+} Pass;
+
+// cambi.c's histogram_row of the group from column col on.
+static FORCE_INLINE __m256i histogram_rows(const Pass *p, const Row *row, int col) {
+    if (!row->image)
+        return no_values();
+    const __m256i rows = _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)&row->image[col]), p->band_base_v);
+    const __m256i masked = _mm256_cmpeq_epi16(_mm256_loadu_si256((const __m256i*)&row->mask[col]), _mm256_setzero_si256());
+    const __m256i outside = _mm256_cmpeq_epi16(_mm256_max_epu16(rows, p->band_size_v), rows);  // rows >= band_size
+    const __m256i found = _mm256_or_si256(rows, _mm256_or_si256(masked, outside));
+    if (p->width - col >= 16)
+        return found;
+    return _mm256_or_si256(found, _mm256_andnot_si256(first_lanes(p->width - col), no_values()));  // nothing from column `width` on
+}
+
+static void find_groups(const Pass *p, const Row *row) {
+    for (int word = 0; word < p->words; word++) {
+        const int first = word * 64 * CAMBI_GROUP, end = MIN(first + 64 * CAMBI_GROUP, p->width);
+        uint64_t groups = 0;
+        for (int col = first; col < end; col += CAMBI_GROUP) {
+            const __m256i none = _mm256_cmpeq_epi16(histogram_rows(p, row, col), no_values());
+            groups |= (uint64_t)(lane_bits(none) != 0xFFFFFFFF) << ((col - first) / CAMBI_GROUP);
+        }
+        row->groups[word] = groups;
+    }
 }
 
 // A bit (of two) for each of 16 columns whose row is not the one before's;
 // *before is the 16 columns before, and becomes these.
-static inline uint32_t run_starts(__m256i rows, __m256i *before) {
+static FORCE_INLINE uint32_t run_starts(__m256i rows, __m256i *before) {
     const __m256i left = _mm256_alignr_epi8(rows, _mm256_permute2x128_si256(*before, rows, 0x21), 14);
     *before = rows;
-    return ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi16(rows, left)) & 0x55555555;
+    return ~lane_bits(_mm256_cmpeq_epi16(rows, left)) & 0x55555555;
 }
 
-// The index of the lowest set bit of m (not 0).
-static inline int lowest_bit(uint32_t m) {
-#if defined(_MSC_VER) && !defined(__clang__)
-    unsigned long index;
-    _BitScanForward(&index, m);
-    return (int)index;
-#else
-    return __builtin_ctz(m);
-#endif
+// The runs of the values that go (sign -1) or come (sign 1)
+typedef struct {
+    CambiRun run;
+    __m256i before;  // the 16 columns before
+    int sign;
+} Runs;
+
+static FORCE_INLINE void continue_runs(const Pass *p, Runs *runs, __m256i rows, int col) {
+    uint32_t starts = run_starts(rows, &runs->before);
+    uint16_t row[16];
+    _mm256_storeu_si256((__m256i*)row, rows);
+    for (; starts; starts &= starts - 1) {
+        const int k = lowest_bit(starts) >> 1;
+        cambi_continue_run(&runs->run, row[k], col + k, p->histograms, p->width, p->pad_size, runs->sign, cambi_update_run_avx2);
+    }
+}
+
+// The run, if there is one, goes up to the column before `end`.
+static FORCE_INLINE void end_run(const Pass *p, Runs *runs, int end) {
+    cambi_continue_run(&runs->run, CAMBI_NO_VALUE, end, p->histograms, p->width, p->pad_size, runs->sign, cambi_update_run_avx2);
+    runs->before = no_values();
 }
 
 // cambi.c's update_histograms: it looks at 16 columns at once and stops only
 // where a run starts.
-void cambi_update_histograms_avx2(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
-                                  int leaving, int entering, int width, ptrdiff_t stride, uint16_t pad_size,
-                                  uint16_t v_band_base, uint16_t v_band_size) {
-    const __m256i base = _mm256_set1_epi16((short)v_band_base), size = _mm256_set1_epi16((short)v_band_size);
-    const __m256i no_values = _mm256_set1_epi16(-1);
-    CambiRun removed = { CAMBI_NO_VALUE, 0 }, added = { CAMBI_NO_VALUE, 0 };
-    __m256i removed_before = no_values, added_before = no_values;
-    for (int j = 0; j < width; j += 16) {
-        __m256i old_rows = no_values, new_rows = no_values;
-        if (leaving != CAMBI_NO_ROW)
-            old_rows = histogram_rows(&image[leaving * stride + j], &mask[leaving * stride + j], base, size);
-        if (entering != CAMBI_NO_ROW)
-            new_rows = histogram_rows(&image[entering * stride + j], &mask[entering * stride + j], base, size);
-        __m256i unchanged = _mm256_cmpeq_epi16(old_rows, new_rows);
-        if (width - j < 16)  // nothing from column `width` on
-            unchanged = _mm256_or_si256(unchanged, _mm256_xor_si256(first_lanes(width - j), no_values));
-        old_rows = _mm256_or_si256(old_rows, unchanged);
-        new_rows = _mm256_or_si256(new_rows, unchanged);
-
-        uint32_t removed_starts = run_starts(old_rows, &removed_before);
-        uint32_t added_starts = run_starts(new_rows, &added_before);
-        uint16_t row[16];
-        _mm256_storeu_si256((__m256i*)row, old_rows);
-        for (; removed_starts; removed_starts &= removed_starts - 1) {
-            const int k = lowest_bit(removed_starts) >> 1;
-            cambi_continue_run(&removed, row[k], j + k, histograms, width, pad_size, -1, cambi_update_run_avx2);
-        }
-        _mm256_storeu_si256((__m256i*)row, new_rows);
-        for (; added_starts; added_starts &= added_starts - 1) {
-            const int k = lowest_bit(added_starts) >> 1;
-            cambi_continue_run(&added, row[k], j + k, histograms, width, pad_size, 1, cambi_update_run_avx2);
+static void update_histograms(const Pass *p, const Row *leaving, const Row *entering) {
+    Runs removed = { { CAMBI_NO_VALUE, 0 }, no_values(), -1 }, added = { { CAMBI_NO_VALUE, 0 }, no_values(), 1 };
+    int end = 0;  // of the group before
+    for (int word = 0; word < p->words; word++) {
+        uint64_t groups = (leaving->image ? leaving->groups[word] : 0) | (entering->image ? entering->groups[word] : 0);
+        for (; groups; groups &= groups - 1) {
+            const int col = (word * 64 + lowest_bit(groups)) * CAMBI_GROUP;
+            if (col != end) {
+                end_run(p, &removed, end);
+                end_run(p, &added, end);
+            }
+            end = col + CAMBI_GROUP;
+            const __m256i old_rows = histogram_rows(p, leaving, col), new_rows = histogram_rows(p, entering, col);
+            const __m256i unchanged = _mm256_cmpeq_epi16(old_rows, new_rows);
+            continue_runs(p, &removed, _mm256_or_si256(old_rows, unchanged), col);
+            continue_runs(p, &added, _mm256_or_si256(new_rows, unchanged), col);
         }
     }
-    cambi_continue_run(&removed, CAMBI_NO_VALUE, width, histograms, width, pad_size, -1, cambi_update_run_avx2);
-    cambi_continue_run(&added, CAMBI_NO_VALUE, width, histograms, width, pad_size, 1, cambi_update_run_avx2);
+    end_run(p, &removed, end);
+    end_run(p, &added, end);
 }
 
-void calculate_c_values_row_avx2(
-    float *c_values, const uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
-    int row, int width, ptrdiff_t stride,
-    const uint16_t num_diffs, const uint16_t *tvi_thresholds, uint16_t vlt_luma,
-    const int *diff_weights, const int *all_diffs,
-    const float *reciprocal_lut)
-{
-    int v_lo_signed_sc = (int)vlt_luma - 3 * (int)num_diffs + 1;
-    uint16_t v_band_base = v_lo_signed_sc > 0 ? (uint16_t)v_lo_signed_sc : 0;
-    uint16_t v_band_size = tvi_thresholds[num_diffs - 1] + 1 - v_band_base;
-
-    const __m256i col_base = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-    const __m256i width_v = _mm256_set1_epi32(width);
-    const __m256i num_diffs_v = _mm256_set1_epi32(num_diffs);
-    const __m256i vlt_luma_v = _mm256_set1_epi32(vlt_luma);
-    const __m256i lo16_mask = _mm256_set1_epi32(0xFFFF);
-    const __m256i all_ones = _mm256_set1_epi32(-1);
-    const __m256i band_offset_v = _mm256_set1_epi32((int)num_diffs + (int)v_band_base);
-    const __m256i band_max_v = _mm256_set1_epi32((int)v_band_size - 1);
-    const __m256i zero = _mm256_setzero_si256();
-
-    const uint16_t *image_row = &image[row * stride];
-    const uint16_t *mask_row  = &mask[row * stride];
-    float *c_row = &c_values[row * width];
-
-    int col = 0;
-    // Vector loop: require at least one extra column past the chunk so the
-    // 4-byte vpgatherdd at the worst-case lane never overruns the histogram buffer.
-    for (; col + 8 < width; col += 8) {
-        // Load 8 mask values, promote to int32, build active mask.
-        __m128i mask16 = _mm_loadu_si128((const __m128i*)&mask_row[col]);
-        __m256i mask32 = _mm256_cvtepu16_epi32(mask16);
-        __m256i mask_active = _mm256_cmpgt_epi32(mask32, zero);
-
-        // Skip the entire chunk if no lane is active.
-        if (_mm256_testz_si256(mask_active, mask_active)) {
-            _mm256_storeu_ps(&c_row[col], _mm256_setzero_ps());
-            continue;
+// counts[p->num_diffs + k] = in every lane, how often its window has the value k above its own: 0 for a lane that does
+// not count and for values outside the band. Returns whether another value than the lanes' own is there at all.
+static FORCE_INLINE bool window_counts(__m256i counts[], const Pass *p, __m256i rows, int col) {
+    const int n = p->num_diffs;
+    for (int k = 0; k <= 2 * n; k++)
+        counts[k] = _mm256_setzero_si256();
+    uint16_t row[16];
+    _mm256_storeu_si256((__m256i*)row, rows);
+    // Neighbours mostly have the same value: one round for each value there is
+    uint32_t left = ~lane_bits(_mm256_cmpeq_epi16(rows, no_values()));
+    while (left) {
+        const int value = row[lowest_bit(left) >> 1];
+        const __m256i same = _mm256_cmpeq_epi16(rows, _mm256_set1_epi16((short)value));
+        left &= ~lane_bits(same);
+        for (int k = MAX(-n, -value); k <= MIN(n, p->band_size - 1 - value); k++) {
+            const __m256i in_window = _mm256_loadu_si256((const __m256i*)&p->histograms[(value + k) * p->width + col]);
+            counts[n + k] = _mm256_or_si256(counts[n + k], _mm256_and_si256(in_window, same));
         }
-
-        // value = image[col + lane] + num_diffs  (adjusted space, used for TVI/vlt checks)
-        __m128i img16 = _mm_loadu_si128((const __m128i*)&image_row[col]);
-        __m256i value_v = _mm256_add_epi32(_mm256_cvtepu16_epi32(img16), num_diffs_v);
-
-        // compact_v = value_v - band_offset, clamped to [0, band_max] for safe gathers
-        __m256i compact_v = _mm256_sub_epi32(value_v, band_offset_v);
-        compact_v = _mm256_max_epi32(compact_v, zero);
-        compact_v = _mm256_min_epi32(compact_v, band_max_v);
-
-        __m256i col_v = _mm256_add_epi32(_mm256_set1_epi32(col), col_base);
-
-        // p_0 = histograms[compact_v * width + col + lane]
-        __m256i p0_idx = _mm256_add_epi32(_mm256_mullo_epi32(compact_v, width_v), col_v);
-        __m256i p0 = _mm256_and_si256(
-            _mm256_i32gather_epi32((const int*)histograms, p0_idx, 2), lo16_mask);
-
-        __m256 c_value = _mm256_setzero_ps();
-
-        for (int d = 0; d < num_diffs; d++) {
-            int delta_plus = all_diffs[num_diffs + d + 1];
-            int delta_minus = all_diffs[num_diffs - d - 1];
-            int weight = diff_weights[d];
-            int tvi_thresh = tvi_thresholds[d];
-
-            // pred_a = (value <= tvi_thresh) = NOT (value > tvi_thresh)
-            __m256i pred_a_neg = _mm256_cmpgt_epi32(value_v, _mm256_set1_epi32(tvi_thresh));
-            __m256i pred_a = _mm256_xor_si256(pred_a_neg, all_ones);
-
-            __m256i value_plus = _mm256_add_epi32(value_v, _mm256_set1_epi32(delta_plus));
-            __m256i pred_b = _mm256_cmpgt_epi32(value_plus, vlt_luma_v);
-            __m256i predicate = _mm256_and_si256(pred_a, pred_b);
-
-            if (_mm256_testz_si256(predicate, predicate)) continue;
-
-            // compact p1/p2 indices, clamped for safe gathers; track OOB lanes to zero them
-            __m256i compact_plus_raw = _mm256_add_epi32(compact_v, _mm256_set1_epi32(delta_plus));
-            __m256i compact_plus = _mm256_min_epi32(compact_plus_raw, band_max_v);
-
-            __m256i compact_minus_raw = _mm256_add_epi32(compact_v, _mm256_set1_epi32(delta_minus));
-            __m256i p2_inbounds = _mm256_cmpgt_epi32(compact_minus_raw, _mm256_set1_epi32(-1));
-            __m256i compact_minus = _mm256_max_epi32(compact_minus_raw, zero);
-
-            // p_1 / p_2 gathers
-            __m256i p1_idx = _mm256_add_epi32(_mm256_mullo_epi32(compact_plus, width_v), col_v);
-            __m256i p1 = _mm256_and_si256(
-                _mm256_i32gather_epi32((const int*)histograms, p1_idx, 2), lo16_mask);
-
-            __m256i p2_idx = _mm256_add_epi32(_mm256_mullo_epi32(compact_minus, width_v), col_v);
-            __m256i p2 = _mm256_and_si256(
-                _mm256_i32gather_epi32((const int*)histograms, p2_idx, 2), lo16_mask);
-            p2 = _mm256_and_si256(p2, p2_inbounds);
-
-            __m256i p_max = _mm256_max_epu32(p1, p2);
-            __m256i denom = _mm256_add_epi32(p_max, p0);
-
-            // num = (float)(weight * p_0 * p_max), all uint16-bounded so int32 mul fits
-            __m256i num_int = _mm256_mullo_epi32(_mm256_set1_epi32(weight),
-                                                  _mm256_mullo_epi32(p0, p_max));
-            __m256 num_f = _mm256_cvtepi32_ps(num_int);
-
-            // rcp = reciprocal_lut[denom]; LUT is small, hot in L1
-            __m256 rcp = _mm256_i32gather_ps(reciprocal_lut, denom, 4);
-
-            __m256 val = _mm256_mul_ps(num_f, rcp);
-            // mask off lanes where predicate is false
-            val = _mm256_and_ps(val, _mm256_castsi256_ps(predicate));
-            c_value = _mm256_max_ps(c_value, val);
-        }
-
-        // Apply mask: lanes with mask == 0 keep 0
-        c_value = _mm256_and_ps(c_value, _mm256_castsi256_ps(mask_active));
-        _mm256_storeu_ps(&c_row[col], c_value);
     }
+    __m256i others = _mm256_setzero_si256();
+    for (int k = 1; k <= n; k++)
+        others = _mm256_or_si256(others, _mm256_or_si256(counts[n - k], counts[n + k]));
+    return !_mm256_testz_si256(others, others);
+}
 
-    // Scalar tail
-    for (; col < width; col++) {
-        if (mask_row[col]) {
-            uint16_t value = (uint16_t)(image_row[col] + num_diffs);
-            int compact_v_signed = (int)image_row[col] - (int)v_band_base;
-            if ((unsigned)compact_v_signed >= v_band_size) {
-                c_row[col] = 0.0f;
-                continue;
+// The larger of c and weight * p_0 * p_max / (p_0 + p_max), in 8 lanes. The product is exact before it is rounded, as
+// the plain C code's int is.
+static FORCE_INLINE __m256 larger_c_value(__m256 c, __m128i p_0, __m128i p_max, int weight) {
+    if (_mm_testz_si128(p_max, p_max))
+        return c;  // often; the product is 0
+    const __m256i p0 = _mm256_cvtepu16_epi32(p_0), pm = _mm256_cvtepu16_epi32(p_max);
+    const __m256 weighted = _mm256_mul_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps((float)weight));
+    const __m256 reciprocal = _mm256_i32gather_ps(reciprocal_lut, _mm256_add_epi32(p0, pm), 4);
+    return _mm256_max_ps(c, _mm256_mul_ps(_mm256_mul_ps(weighted, _mm256_cvtepi32_ps(pm)), reciprocal));
+}
+
+// cambi.c's c_value_pixel of a group
+static FORCE_INLINE void group_c_values(float c_values[CAMBI_GROUP], const Pass *p, __m256i rows, int col) {
+    __m256 lo = _mm256_setzero_ps(), hi = lo;
+    __m256i counts[2 * 32 + 1];
+    const int n = p->num_diffs;
+    if (window_counts(counts, p, rows, col)) {
+        const __m256i own = counts[n];
+        for (int d = 0; d < n; d++) {
+            const __m256i too_high = _mm256_cmpgt_epi16(rows, _mm256_set1_epi16((short)p->highest[d]));
+            const __m256i too_low = _mm256_cmpgt_epi16(_mm256_set1_epi16((short)p->lowest[d]), rows);
+            const __m256i other = _mm256_andnot_si256(_mm256_or_si256(too_high, too_low),
+                                                      _mm256_max_epu16(counts[n + d + 1], counts[n - d - 1]));
+            lo = larger_c_value(lo, _mm256_castsi256_si128(own), _mm256_castsi256_si128(other), p->weights[d]);
+            hi = larger_c_value(hi, _mm256_extracti128_si256(own, 1), _mm256_extracti128_si256(other, 1), p->weights[d]);
+        }
+    }
+    _mm256_storeu_ps(c_values, lo);
+    _mm256_storeu_ps(c_values + 8, hi);
+}
+
+static void c_values_row(float *c_values, const Pass *p, const Row *row) {
+    for (int word = 0; word < p->words; word++) {
+        for (uint64_t groups = row->groups[word]; groups; groups &= groups - 1) {
+            const int col = (word * 64 + lowest_bit(groups)) * CAMBI_GROUP, left = p->width - col;
+            const __m256i rows = histogram_rows(p, row, col);
+            if (left >= CAMBI_GROUP) {
+                group_c_values(&c_values[col], p, rows, col);
+            } else {
+                float last[CAMBI_GROUP];
+                group_c_values(last, p, rows, col);
+                memcpy(&c_values[col], last, left * sizeof(*last));
             }
-            uint16_t compact_v_sc = (uint16_t)compact_v_signed;
-            uint16_t p_0 = histograms[compact_v_sc * width + col];
-            float c_v = 0.0f;
-            for (int d = 0; d < num_diffs; d++) {
-                if ((value <= tvi_thresholds[d]) && ((value + all_diffs[num_diffs + d + 1]) > vlt_luma)) {
-                    int idx1 = compact_v_signed + all_diffs[num_diffs + d + 1];
-                    int idx2 = compact_v_signed + all_diffs[num_diffs - d - 1];
-                    uint16_t p_1 = histograms[idx1 * width + col];
-                    uint16_t p_2 = (idx2 >= 0) ? histograms[idx2 * width + col] : 0;
-                    uint16_t p_max = (p_1 > p_2) ? p_1 : p_2;
-                    float val = (float)(diff_weights[d] * p_0 * p_max) * reciprocal_lut[p_max + p_0];
-                    if (val > c_v) c_v = val;
-                }
-            }
-            c_row[col] = c_v;
-        } else {
-            c_row[col] = 0.0f;
         }
     }
 }
 
+// cambi.c's calculate_c_values, but only the c-values of the groups in groups[] are written: the others are 0.
 void calculate_c_values_avx2(VmafPicture *pic, const VmafPicture *mask_pic,
                              float *c_values, uint16_t *histograms, uint16_t window_size,
                              const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                             const int *diff_weights, const int *all_diffs, int width, int height) {
-    cambi_c_values_pass(pic, mask_pic, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
-                        diff_weights, all_diffs, width, height, calculate_c_values_row_avx2, cambi_update_histograms_avx2);
+                             const int *diff_weights, const int *all_diffs, int width, int height, uint64_t *groups) {
+    (void)all_diffs;  // -num_diffs to num_diffs
+    const int band_base = MAX((int)vlt_luma - 3 * num_diffs + 1, 0);
+    const int band_size = MAX(tvi_for_diff[num_diffs - 1] + 1 - band_base, 0);  // 0 with a high cambi_vis_lum_threshold
+    Pass p = { .histograms = histograms, .width = width, .words = CAMBI_GROUP_WORDS(width), .pad_size = window_size >> 1,
+               .num_diffs = num_diffs, .band_size = band_size, .weights = diff_weights };
+    p.band_base_v = _mm256_set1_epi16((short)band_base);
+    p.band_size_v = _mm256_set1_epi16((short)p.band_size);
+    for (int d = 0; d < num_diffs; d++) {
+        p.highest[d] = tvi_for_diff[d] - num_diffs - band_base;
+        p.lowest[d] = vlt_luma - d - num_diffs - band_base;
+    }
+    memset(histograms, 0, width * p.band_size * sizeof(*histograms));
+
+    const uint16_t *image = pic->data[0], *mask = mask_pic->data[0];
+    const ptrdiff_t stride = pic->stride[0] >> 1;
+#define ROW(i) (Row) { &image[(i) * stride], &mask[(i) * stride], &groups[(i) * p.words] }
+    const Row none = { NULL, NULL, NULL };
+    // As c_values_pass
+    for (int i = 0; i < height + p.pad_size; i++) {
+        Row entering = none, leaving = none;
+        if (i < height) {
+            entering = ROW(i);
+            find_groups(&p, &entering);
+        }
+        if (i > 2 * p.pad_size)
+            leaving = ROW(i - 2 * p.pad_size - 1);
+        update_histograms(&p, &leaving, &entering);
+        if (i >= p.pad_size) {
+            const Row row = ROW(i - p.pad_size);
+            c_values_row(&c_values[(i - p.pad_size) * width], &p, &row);
+        }
+    }
+#undef ROW
+}
+
+// cambi.c's spatial_pooling_sparse for what calculate_c_values_avx2 leaves: the sum of all c-values if at most k are not
+// 0, else false. Plain C adds up the values i, i + 8, i + 16, ... of the picture in its sum i of 8, the last ones that
+// are no 8 in its sum 0. The order counts, as additions are rounded, so this does the same, but leaves out zeros.
+bool cambi_sum_groups_avx2(const float *c_values, const uint64_t *groups, int width, int height, int k, double *sum) {
+    const int words = CAMBI_GROUP_WORDS(width), n = width * height, whole = n & ~7;
+    double acc[8] = { 0 };
+    int nonzero = 0;
+    for (int i = 0; i < height; i++) {
+        const float *row = &c_values[i * width];
+        const int end = MIN(width, whole - i * width);
+        double lanes[8];  // the sums from the one of the row's first column on
+        for (int lane = 0; lane < 8; lane++)
+            lanes[lane] = acc[(i * width + lane) & 7];
+        __m256d sum0123 = _mm256_loadu_pd(lanes), sum4567 = _mm256_loadu_pd(lanes + 4);
+        for (int word = 0; word < words; word++) {
+            for (uint64_t left = groups[i * words + word]; left; left &= left - 1) {
+                const int col = (word * 64 + lowest_bit(left)) * CAMBI_GROUP;
+                for (int j = col; j < MIN(col + CAMBI_GROUP, end); j += 8) {
+                    const __m256i valid = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(first_lanes(MIN(end - j, 8))));
+                    const __m256 v = _mm256_maskload_ps(&row[j], valid);
+                    sum0123 = _mm256_add_pd(sum0123, _mm256_cvtps_pd(_mm256_castps256_ps128(v)));
+                    sum4567 = _mm256_add_pd(sum4567, _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)));
+                    nonzero += _mm_popcnt_u32(_mm256_movemask_ps(_mm256_cmp_ps(v, _mm256_setzero_ps(), _CMP_NEQ_UQ)));
+                }
+            }
+        }
+        _mm256_storeu_pd(lanes, sum0123);
+        _mm256_storeu_pd(lanes + 4, sum4567);
+        for (int lane = 0; lane < 8; lane++)
+            acc[(i * width + lane) & 7] = lanes[lane];
+        if (nonzero > k)
+            return false;
+    }
+    for (int i = whole; i < n; i++) {
+        const int col = i % width, group = col / CAMBI_GROUP;
+        if (groups[i / width * words + group / 64] >> (group % 64) & 1) {
+            acc[0] += c_values[i];
+            nonzero += c_values[i] != 0.0f;
+        }
+    }
+    if (nonzero > k)
+        return false;
+    *sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    return true;
 }
 
 // libvmaf-fast: cambi.c's spatial mask in bytes, in place of upstream's
@@ -504,55 +571,4 @@ void cambi_anti_dither_row_avx2(uint16_t *row, const uint16_t *below, int width)
     }
     for (; j < width - 1; j++)
         row[j] = (row[j] + row[j + 1] + below[j] + below[j + 1]) >> 2;
-}
-
-/* How many values cambi_sum_sparse_avx2() adds between two looks at the count:
- * a multiple of 8. */
-#define SPARSE_SUM_BLOCK 4096
-
-/* The sum of values[0..n) if none is negative or NaN and at most k are not 0,
- * else false: cambi.c's spatial_pooling_sparse(). Its eight accumulators are
- * the lanes of two vectors, so every double is added in the same order and the
- * sum has the same bits. It gives up after the first block with which more
- * than k values are not 0, as the count only grows. */
-bool cambi_sum_sparse_avx2(const float *values, int n, int k, double *sum)
-{
-    const __m256 zero = _mm256_setzero_ps();
-    __m256d acc0123 = _mm256_setzero_pd();
-    __m256d acc4567 = _mm256_setzero_pd();
-    const int vector_end = n & ~7;
-    int nonzero = 0;
-    int i = 0;
-    while (i < vector_end) {
-        const int block_end = vector_end - i > SPARSE_SUM_BLOCK ? i + SPARSE_SUM_BLOCK : vector_end;
-        __m256i counts = _mm256_setzero_si256();  /* each lane's values that are not 0 */
-        __m256 bad = zero;                        /* all ones where one was negative or NaN */
-        for (; i < block_end; i += 8) {
-            const __m256 v = _mm256_loadu_ps(values + i);
-            acc0123 = _mm256_add_pd(acc0123, _mm256_cvtps_pd(_mm256_castps256_ps128(v)));
-            acc4567 = _mm256_add_pd(acc4567, _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)));
-            counts = _mm256_sub_epi32(counts, _mm256_castps_si256(_mm256_cmp_ps(v, zero, _CMP_NEQ_UQ)));
-            bad = _mm256_or_ps(bad, _mm256_cmp_ps(v, zero, _CMP_NGE_UQ));
-        }
-        int lanes[8];
-        _mm256_storeu_si256((__m256i *)lanes, counts);
-        for (int lane = 0; lane < 8; lane++)
-            nonzero += lanes[lane];
-        if (_mm256_movemask_ps(bad) || nonzero > k)
-            return false;
-    }
-
-    double acc[8];
-    _mm256_storeu_pd(acc, acc0123);
-    _mm256_storeu_pd(acc + 4, acc4567);
-    for (; i < n; i++) {
-        if (!(values[i] >= 0.0f))
-            return false;
-        acc[0] += values[i];
-        nonzero += values[i] != 0.0f;
-    }
-    if (nonzero > k)
-        return false;
-    *sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-    return true;
 }

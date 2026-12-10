@@ -95,6 +95,7 @@ static const int g_contrast_weights[32] = {1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7
 
 typedef struct CambiBuffers {
     float *c_values;
+    uint64_t *c_value_groups;  // those of calculate_c_values_avx2, or NULL: all c-values are written
     uint8_t *mask_counts;
     uint16_t *c_values_histograms;
     uint16_t *filter_mode_buffer;
@@ -111,14 +112,15 @@ typedef void (*VmafDecimate)(VmafPicture *image, unsigned width, unsigned height
 typedef void (*VmafCalcCValues)(VmafPicture *pic, const VmafPicture *mask_pic,
                                 float *c_values, uint16_t *histograms, uint16_t window_size,
                                 const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                                const int *diff_weights, const int *all_diffs, int width, int height);
-typedef bool (*VmafSparsePooling)(const float *c_values, double topk, unsigned width,
+                                const int *diff_weights, const int *all_diffs, int width, int height,
+                                uint64_t *groups);
+typedef bool (*VmafSparsePooling)(const float *c_values, const uint64_t *groups, double topk, unsigned width,
                                   unsigned height, double *result);
 
-static bool spatial_pooling_sparse(const float *c_values, double topk, unsigned width,
+static bool spatial_pooling_sparse(const float *c_values, const uint64_t *groups, double topk, unsigned width,
                                    unsigned height, double *result);
 #if ARCH_X86
-static bool spatial_pooling_sparse_avx2(const float *c_values, double topk, unsigned width,
+static bool spatial_pooling_sparse_avx2(const float *c_values, const uint64_t *groups, double topk, unsigned width,
                                         unsigned height, double *result);
 #elif ARCH_AARCH64
 /* calculate_c_values with the NEON kernels (defined after it) */
@@ -126,7 +128,7 @@ static void calculate_c_values_neon(VmafPicture *pic, const VmafPicture *mask_pi
                                     float *c_values, uint16_t *histograms, uint16_t window_size,
                                     const uint16_t num_diffs, const uint16_t *tvi_for_diff,
                                     uint16_t vlt_luma, const int *diff_weights, const int *all_diffs,
-                                    int width, int height);
+                                    int width, int height, uint64_t *groups);
 #endif
 
 typedef struct CambiState {
@@ -621,6 +623,8 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 #if ARCH_X86
     unsigned flags = vmaf_get_cpu_flags();
     if (flags & VMAF_X86_CPU_FLAG_AVX2) {
+        s->buffers.c_value_groups = aligned_malloc(CAMBI_GROUP_WORDS(alloc_w) * alloc_h * sizeof(uint64_t), 32);
+        if (!s->buffers.c_value_groups) return -ENOMEM;
         s->calc_c_values_callback = calculate_c_values_avx2;
         s->filter_mode_callback = filter_mode_avx2;
         s->decimate_callback = decimate_avx2;
@@ -1117,7 +1121,7 @@ void calculate_c_values_row(float *c_values, const uint16_t *histograms, const u
     }
 }
 
-/* libvmaf-fast: from here to cambi_c_values_pass, in place of upstream's increment_range, decrement_range,
+/* libvmaf-fast: from here to c_values_pass, in place of upstream's increment_range, decrement_range,
  * uh_slide* and update_histogram_*.
  * Each column of the run is in the windows of the columns up to pad_size away,
  * so a window has as many of the run's columns as it reaches: one more with
@@ -1172,11 +1176,29 @@ static void update_histograms(uint16_t *histograms, const uint16_t *image, const
     cambi_continue_run(&added, CAMBI_NO_VALUE, width, histograms, width, pad_size, 1, update_run);
 }
 
-void cambi_c_values_pass(const VmafPicture *pic, const VmafPicture *mask_pic,
-                         float *c_values, uint16_t *histograms, uint16_t window_size,
-                         const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                         const int *diff_weights, const int *all_diffs, int width, int height,
-                         VmafCValuesRow row_fn, VmafHistogramUpdater update_fn) {
+/* Moves the windows of the histograms down by a row: picture row `leaving`
+ * goes, `entering` comes (CAMBI_NO_ROW for none). */
+typedef void (*VmafHistogramUpdater)(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
+                                     int leaving, int entering, int width, ptrdiff_t stride,
+                                     uint16_t pad_size, uint16_t v_band_base, uint16_t v_band_size);
+
+/* The c-values of a row (calculate_c_values_row or a SIMD version). A SIMD one
+ * must write every column, 0 where the pixel is masked: c_values is cleared for
+ * the plain C one only (calculate_c_values). */
+typedef void (*VmafCValuesRow)(float *c_values, const uint16_t *histograms, const uint16_t *image,
+                               const uint16_t *mask, int row, int width, ptrdiff_t stride,
+                               const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
+                               const int *diff_weights, const int *all_diffs,
+                               const float *reciprocal_lut);
+
+/* The pass over the rows that makes the c-values. histograms holds width * (the
+ * band's size) + CAMBI_HISTOGRAM_SPARE counts. c_values is not cleared: row_fn
+ * writes every column, or the caller has cleared it. */
+static void c_values_pass(const VmafPicture *pic, const VmafPicture *mask_pic,
+                          float *c_values, uint16_t *histograms, uint16_t window_size,
+                          const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
+                          const int *diff_weights, const int *all_diffs, int width, int height,
+                          VmafCValuesRow row_fn, VmafHistogramUpdater update_fn) {
 
     uint16_t pad_size = window_size >> 1;
 
@@ -1207,12 +1229,14 @@ void cambi_c_values_pass(const VmafPicture *pic, const VmafPicture *mask_pic,
 void calculate_c_values(VmafPicture *pic, const VmafPicture *mask_pic,
                                float *c_values, uint16_t *histograms, uint16_t window_size,
                                const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                               const int *diff_weights, const int *all_diffs, int width, int height) {
-    // calculate_c_values_row leaves the masked pixels as they are; the SIMD
-    // ones write every column
+                               const int *diff_weights, const int *all_diffs, int width, int height,
+                               uint64_t *groups) {
+    (void)groups;  // it writes all c-values
+    // calculate_c_values_row leaves the masked pixels as they are; the NEON
+    // one writes every column
     memset(c_values, 0.0, sizeof(float) * width * height);
-    cambi_c_values_pass(pic, mask_pic, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
-                        diff_weights, all_diffs, width, height, calculate_c_values_row, update_histograms);
+    c_values_pass(pic, mask_pic, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
+                  diff_weights, all_diffs, width, height, calculate_c_values_row, update_histograms);
 }
 
 #if ARCH_AARCH64
@@ -1220,9 +1244,10 @@ static void calculate_c_values_neon(VmafPicture *pic, const VmafPicture *mask_pi
                                     float *c_values, uint16_t *histograms, uint16_t window_size,
                                     const uint16_t num_diffs, const uint16_t *tvi_for_diff,
                                     uint16_t vlt_luma, const int *diff_weights, const int *all_diffs,
-                                    int width, int height) {
-    cambi_c_values_pass(pic, mask_pic, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
-                        diff_weights, all_diffs, width, height, calculate_c_values_row_neon, cambi_update_histograms_neon);
+                                    int width, int height, uint64_t *groups) {
+    (void)groups;  // it writes all c-values
+    c_values_pass(pic, mask_pic, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
+                  diff_weights, all_diffs, width, height, calculate_c_values_row_neon, cambi_update_histograms_neon);
 }
 #endif
 
@@ -1317,6 +1342,15 @@ static FORCE_INLINE uint16_t get_pixels_in_window(uint16_t window_length) {
     return odd_length * odd_length;
 }
 
+void cambi_clear_other_groups(float *c_values, const uint64_t *groups, int width, int height) {
+    for (int i = 0; i < height; i++, groups += CAMBI_GROUP_WORDS(width)) {
+        for (int col = 0, group = 0; col < width; col += CAMBI_GROUP, group++) {
+            if (!(groups[group / 64] >> (group % 64) & 1))
+                memset(&c_values[i * width + col], 0, MIN(CAMBI_GROUP, width - col) * sizeof(*c_values));
+        }
+    }
+}
+
 // Inner product weighting scores for each scale
 static FORCE_INLINE double weight_scores_per_scale(double *scores_per_scale, uint16_t normalization) {
     double score = 0.0;
@@ -1361,8 +1395,9 @@ static int dump_c_values(FILE *heatmaps_files[], const float *c_values, int widt
  * then falls back to spatial_pooling(). Eight independent accumulators let the loop
  * vectorize; the summation order differs from quick_select's partition order, which can
  * change the last bits of the double. */
-static bool spatial_pooling_sparse(const float *c_values, double topk, unsigned width,
+static bool spatial_pooling_sparse(const float *c_values, const uint64_t *groups, double topk, unsigned width,
                                    unsigned height, double *result) {
+    (void)groups;
     int num_elements = height * width;
     int topk_num_elements = clip(topk * num_elements, 1, num_elements);
 
@@ -1394,13 +1429,13 @@ static bool spatial_pooling_sparse(const float *c_values, double topk, unsigned 
 }
 
 #if ARCH_X86
-/* libvmaf-fast: spatial_pooling_sparse() with AVX2: the same decision and the same bits */
-static bool spatial_pooling_sparse_avx2(const float *c_values, double topk, unsigned width,
+/* libvmaf-fast: spatial_pooling_sparse() of calculate_c_values_avx2's groups: the same decision and the same bits */
+static bool spatial_pooling_sparse_avx2(const float *c_values, const uint64_t *groups, double topk, unsigned width,
                                         unsigned height, double *result) {
     int num_elements = height * width;
     int topk_num_elements = clip(topk * num_elements, 1, num_elements);
     double sum;
-    if (!cambi_sum_sparse_avx2(c_values, num_elements, topk_num_elements, &sum)) return false;
+    if (!cambi_sum_groups_avx2(c_values, groups, width, height, topk_num_elements, &sum)) return false;
     *result = sum / topk_num_elements;
     return true;
 }
@@ -1437,17 +1472,22 @@ static int cambi_score(VmafPicture *pics, uint16_t window_size, double topk,
         filter_mode_callback(image, scaled_width, scaled_height, buffers.filter_mode_buffer);
 
         calc_c_values_callback(image, mask, buffers.c_values, buffers.c_values_histograms, window_size,
-                               num_diffs, tvi_for_diff, vlt_luma, buffers.diff_weights, buffers.all_diffs, scaled_width, scaled_height);
+                               num_diffs, tvi_for_diff, vlt_luma, buffers.diff_weights, buffers.all_diffs, scaled_width, scaled_height, buffers.c_value_groups);
 
         if (write_heatmaps) {
+            if (buffers.c_value_groups)
+                cambi_clear_other_groups(buffers.c_values, buffers.c_value_groups, scaled_width, scaled_height);
             int err = dump_c_values(heatmaps_files, buffers.c_values, scaled_width, scaled_height, scale, window_size,
                                     num_diffs, buffers.diff_weights, frame);
             if (err) return err;
         }
 
         double pooled;
-        if (!sparse_pooling_callback(buffers.c_values, topk, scaled_width, scaled_height, &pooled))
+        if (!sparse_pooling_callback(buffers.c_values, buffers.c_value_groups, topk, scaled_width, scaled_height, &pooled)) {
+            if (buffers.c_value_groups)
+                cambi_clear_other_groups(buffers.c_values, buffers.c_value_groups, scaled_width, scaled_height);
             pooled = spatial_pooling(buffers.c_values, topk, scaled_width, scaled_height);
+        }
         scores_per_scale[scale] = pooled;
     }
 
@@ -1534,6 +1574,7 @@ static int close_cambi(VmafFeatureExtractor *fex) {
 
     aligned_free(s->buffers.tvi_for_diff);
     aligned_free(s->buffers.c_values);
+    aligned_free(s->buffers.c_value_groups);
     aligned_free(s->buffers.c_values_histograms);
     aligned_free(s->buffers.mask_counts);
     aligned_free(s->buffers.filter_mode_buffer);

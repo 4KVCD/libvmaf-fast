@@ -397,7 +397,7 @@ static char *test_calculate_c_values()
     mu_assert("test_calculate_c_values alloc #2 error", !err);
 
     calculate_c_values(&input, &mask, combined_c_values, histograms, window_size,
-                       num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, width, height);
+                       num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, width, height, NULL);
 
     for (unsigned i=0; i<16; i++) {
         mu_assert("calculate_c_values error ws=3",
@@ -413,7 +413,7 @@ static char *test_calculate_c_values()
     window_size = 9;
     uint16_t histograms_8x8[8*1032 + CAMBI_HISTOGRAM_SPARE];
     calculate_c_values(&input_8x8, &mask_8x8, combined_c_values_8x8, histograms_8x8,
-                       window_size, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, 8, 8);
+                       window_size, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, 8, 8, NULL);
 
     double sum = 0;
     for (unsigned i = 0; i < 64; i++) {
@@ -442,6 +442,7 @@ static unsigned run_random(unsigned *state)
 /* The SIMD search for runs counts what plain C does, with every row of the
  * windows: rows of runs of 1 to 40 columns, a third of them as in the first
  * row, with masked columns and values on both sides of the band. */
+#if ARCH_AARCH64
 static char *test_update_histograms()
 {
     static const int widths[] = { 5, 16, 31, 48, 100, 127 };
@@ -449,13 +450,7 @@ static char *test_update_histograms()
     uint16_t image[2 * STRIDE], mask[2 * STRIDE], expected[SIZE], counts[SIZE];
     unsigned state = 1;
     vmaf_init_cpu();
-    VmafHistogramUpdater simd = NULL;
-#if ARCH_X86
-    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2) simd = cambi_update_histograms_avx2;
-#elif ARCH_AARCH64
-    if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) simd = cambi_update_histograms_neon;
-#endif
-    if (!simd) return NULL;
+    if (!(vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON)) return NULL;
     for (int n = 0; n < 3000; n++) {
         for (int row = 0; row < 2; row++) {
             for (int j = 0; j < STRIDE;) {
@@ -473,11 +468,109 @@ static char *test_update_histograms()
         for (int i = 0; i < SIZE; i++)
             counts[i] = expected[i] = run_random(&state);
         update_histograms(expected, image, mask, leaving, entering, width, STRIDE, pad_size, BAND_BASE, BAND_SIZE);
-        simd(counts, image, mask, leaving, entering, width, STRIDE, pad_size, BAND_BASE, BAND_SIZE);
+        cambi_update_histograms_neon(counts, image, mask, leaving, entering, width, STRIDE, pad_size, BAND_BASE, BAND_SIZE);
         mu_assert("the SIMD update_histograms is not update_histograms", !memcmp(counts, expected, sizeof(counts)));
     }
     return NULL;
 }
+#endif
+
+#if ARCH_X86
+/* Rows of runs of 1 to 40 columns with values from `first` to first + n - 1, a
+ * third of them as in the row above. Three quarters of the runs are masked, so
+ * that many groups of 16 columns do not count. */
+static void fill_runs(VmafPicture *image, VmafPicture *mask, int first, int n, unsigned *state)
+{
+    const ptrdiff_t stride = image->stride[0] / 2;
+    const int width = image->w[0];
+    uint16_t *values = image->data[0], *counts = mask->data[0];
+    for (unsigned row = 0; row < image->h[0]; row++, values += stride, counts += stride) {
+        for (int j = 0; j < width;) {
+            const int length = 1 + run_random(state) % 40, end = MIN(j + length, width);
+            const int value = first + run_random(state) % n, counted = run_random(state) % 4 == 0;
+            const int as_above = row && run_random(state) % 3 == 0;
+            for (; j < end; j++) {
+                values[j] = as_above ? values[j - stride] : value;
+                counts[j] = as_above ? counts[j - stride] : counted;
+            }
+        }
+    }
+}
+
+/* The numbers of differences, and the values that count (max(vlt_luma - 3 *
+ * num_diffs + 1, 0) to the last tvi) with pictures that go over both ends. */
+static const struct {
+    int num_diffs, vlt_luma, last_tvi, first_value, n_values;
+} c_value_bands[] = {
+    { 4, 0, 105, 98, 10 }, { 4, 100, 105, 86, 22 },
+    { 32, 0, 60, 0, 70 },   /* the most differences; values below them */
+    { 4, 200, 105, 98, 10 },  /* no value counts: a high cambi_vis_lum_threshold */
+};
+
+/* calculate_c_values_avx2 gives the groups it calculates and leaves the others
+ * as they are, which have no pixel that counts: with those cleared, all
+ * c-values are plain C's. Pictures of one word of groups a row and of two. */
+static char *avx2_c_values_are_the_scalar_ones(int band, unsigned *state)
+{
+    static const int widths[] = { 1, 15, 16, 17, 100, 1023, 1024, 1025, 1100 };
+    static const int window_sizes[] = { 3, 15, 31, 65 };
+    enum { MAX_WIDTH = 1100, HEIGHT = 40, MAX_BAND = 106, SIZE = MAX_WIDTH * HEIGHT };
+    static float expected[SIZE], c_values[SIZE];
+    static uint16_t histograms[MAX_WIDTH * MAX_BAND + CAMBI_HISTOGRAM_SPARE];
+    const int num_diffs = c_value_bands[band].num_diffs, vlt_luma = c_value_bands[band].vlt_luma;
+    const bool none_counts = vlt_luma - 3 * num_diffs + 1 > c_value_bands[band].last_tvi;
+    uint64_t groups[CAMBI_GROUP_WORDS(MAX_WIDTH) * HEIGHT];
+    uint16_t tvi_for_diff[32], *diffs = NULL;
+    int *weights = NULL, *all_diffs = NULL;
+    unsigned skipped = 0, banding = 0;
+    mu_assert("c-values alloc error", !set_contrast_arrays(num_diffs, &diffs, &weights, &all_diffs));
+    for (int d = 0; d < num_diffs; d++)
+        tvi_for_diff[d] = c_value_bands[band].last_tvi - (num_diffs - 1) + d;
+    for (int n = 0; n < 36; n++) {
+        const int width = widths[n % 9], window_size = window_sizes[n % 4], size = width * HEIGHT;
+        VmafPicture image, mask;
+        int err = vmaf_picture_alloc(&image, VMAF_PIX_FMT_YUV400P, 10, width, HEIGHT);
+        err |= vmaf_picture_alloc(&mask, VMAF_PIX_FMT_YUV400P, 10, width, HEIGHT);
+        mu_assert("c-values alloc error", !err);
+        fill_runs(&image, &mask, c_value_bands[band].first_value, c_value_bands[band].n_values, state);
+        for (int i = 0; i < size; i++) {
+            c_values[i] = -1.0f;
+            expected[i] = 0.0f;
+        }
+        if (!none_counts)  /* plain C's uint16_t band size would be nearly 65536, more than histograms has */
+            calculate_c_values(&image, &mask, expected, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
+                               weights, all_diffs, width, HEIGHT, NULL);
+        calculate_c_values_avx2(&image, &mask, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
+                                weights, all_diffs, width, HEIGHT, groups);
+        for (int i = 0; i < size; i++) {
+            skipped += c_values[i] == -1.0f;
+            banding += expected[i] > 0.0f;
+        }
+        cambi_clear_other_groups(c_values, groups, width, HEIGHT);
+        mu_assert("calculate_c_values_avx2 is not calculate_c_values", !memcmp(c_values, expected, size * sizeof(float)));
+        vmaf_picture_unref(&image);
+        vmaf_picture_unref(&mask);
+    }
+    mu_assert("no group was skipped", skipped > 0);
+    mu_assert("no banding to compare", banding > 0 || none_counts);
+    aligned_free(diffs);
+    aligned_free(weights);
+    aligned_free(all_diffs);
+    return NULL;
+}
+
+static char *test_avx2_c_values_are_the_scalar_ones()
+{
+    unsigned state = 1;
+    vmaf_init_cpu();
+    if (!(vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2)) return NULL;
+    for (size_t band = 0; band < sizeof c_value_bands / sizeof c_value_bands[0]; band++) {
+        char *message = avx2_c_values_are_the_scalar_ones((int)band, &state);
+        if (message) return message;
+    }
+    return NULL;
+}
+#endif
 
 /* A picture with fewer rows or columns than half the window, as a very wide or
  * narrow one has at the small scales (354x16's last scale has 1 row, the window
@@ -492,6 +585,7 @@ static char *test_smaller_than_half_the_window()
     uint16_t *diffs = NULL, *histograms = malloc((LARGE * 560 + CAMBI_HISTOGRAM_SPARE) * sizeof(uint16_t));
     int *weights = NULL, *all_diffs = NULL;
     float expected[LARGE * LARGE], buffer[GUARD + LARGE * LARGE + GUARD];
+    uint64_t groups[CAMBI_GROUP_WORDS(LARGE) * LARGE];
     VmafPicture image, mask, large_mask;
     VmafCalcCValues passes[2] = { calculate_c_values };
     int err = set_contrast_arrays(NUM_DIFFS, &diffs, &weights, &all_diffs);
@@ -517,13 +611,16 @@ static char *test_smaller_than_half_the_window()
             memcpy((uint16_t *) large_mask.data[0] + i * stride, mask.data[0], width * sizeof(uint16_t));
         for (int window_size = 3; window_size <= 2 * SMALL + 7; window_size += 2) {
             calculate_c_values(&image, &large_mask, expected, histograms, window_size, NUM_DIFFS, tvi_for_diff, 0,
-                               weights, all_diffs, LARGE, LARGE);
+                               weights, all_diffs, LARGE, LARGE, NULL);
             mu_assert("no banding to compare", width == 1 || expected[0] > 0.0f);
             for (int p = 0; p < 2 && passes[p]; p++) {
                 for (int i = 0; i < GUARD + LARGE * LARGE + GUARD; i++)
                     buffer[i] = -1.0f;
                 passes[p](&image, &mask, &buffer[GUARD], histograms, window_size, NUM_DIFFS, tvi_for_diff, 0, weights,
-                          all_diffs, width, height);
+                          all_diffs, width, height, groups);
+#if ARCH_X86
+                if (p) cambi_clear_other_groups(&buffer[GUARD], groups, width, height);
+#endif
                 for (int i = 0; i < height; i++)
                     mu_assert("c-values of a small picture",
                               !memcmp(&buffer[GUARD + i * width], &expected[i * LARGE], width * sizeof(float)));
@@ -1000,15 +1097,17 @@ static char *test_simd_preprocessing_is_the_scalar_preprocessing()
 }
 
 #if ARCH_X86
-/* spatial_pooling_sparse's two versions on n values of which `nonzero` are
- * above 0, for the top k: the same decision, and the same bits of the mean. */
-static int sparse_pooling_matches(const float *values, int n, int nonzero, int k)
+/* spatial_pooling_sparse's two versions on a picture of which `nonzero` values
+ * are above 0, for the top k: the same decision, and the same bits of the mean.
+ * The AVX2 one does not look at the groups that are not in groups[]. */
+static int sparse_pooling_matches(const float *values, const float *groups_only, const uint64_t *groups,
+                                  int width, int height, int nonzero, int k)
 {
-    const double topk = (k + 0.5) / n;  /* k of n after the cut to an int */
+    const double topk = (k + 0.5) / (width * height);  /* k after the cut to an int */
     double got = -1.0, want = -1.0;
-    const bool taken = spatial_pooling_sparse(values, topk, n, 1, &want);
+    const bool taken = spatial_pooling_sparse(values, NULL, topk, width, height, &want);
     return taken == (nonzero <= k) &&
-           spatial_pooling_sparse_avx2(values, topk, n, 1, &got) == taken &&
+           spatial_pooling_sparse_avx2(groups_only, groups, topk, width, height, &got) == taken &&
            !memcmp(&got, &want, sizeof got);
 }
 
@@ -1016,39 +1115,42 @@ static char *test_avx2_sparse_pooling_is_the_scalar_pooling()
 {
     vmaf_init_cpu();
     if (!(vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2)) return NULL;
-    /* below 8, every n % 8, and more than the AVX2 code's blocks of 4096 */
-    static const int counts[] = { 1, 2, 7, 8, 9, 18, 27, 36, 45, 54, 63, 4096, 4099, 12301 };
-    static float values[12301];
+    /* fewer than 8 values, every width % 8 and size % 8, two words of groups, and rows shorter than the values
+     * after the last 8 */
+    static const struct { int w, h; } sizes[] = {
+        { 1, 1 }, { 1, 5 }, { 3, 5 }, { 7, 1 }, { 8, 3 }, { 9, 9 }, { 18, 7 }, { 27, 5 }, { 36, 3 }, { 45, 11 },
+        { 54, 7 }, { 63, 3 }, { 1024, 2 }, { 1031, 5 }, { 1100, 3 },
+    };
+    enum { MAX_SIZE = 1031 * 5 };
+    static float values[MAX_SIZE], groups_only[MAX_SIZE];
     uint32_t state = 7;
-    for (size_t c = 0; c < sizeof counts / sizeof counts[0]; c++) {
-        const int n = counts[c];
+    for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++) {
+        const int width = sizes[s].w, height = sizes[s].h, n = width * height, words = CAMBI_GROUP_WORDS(width);
         for (int percent = 0; percent <= 100; percent += 20) {
+            uint64_t groups[2 * 11] = { 0 };
             int nonzero = 0;
             for (int i = 0; i < n; i++) {
+                const int col = i % width, group = col / CAMBI_GROUP;
+                uint64_t *word = &groups[i / width * words + group / 64];
                 state = state * 1664525u + 1013904223u;
-                const bool above_0 = (int)((state >> 8) % 100) < percent;
+                if (col % CAMBI_GROUP == 0 && (state >> 8) % 4)
+                    *word |= (uint64_t) 1 << (group % 64);
+                state = state * 1664525u + 1013904223u;
+                const bool in_group = *word >> (group % 64) & 1;
+                const bool above_0 = in_group && (int)((state >> 8) % 100) < percent;
                 state = state * 1664525u + 1013904223u;
                 /* 2^-30 to 2^16 with full mantissas: c-values are 0.5 to
                  * thousands, the small ones make the order of adding show */
                 const float value = ldexpf(1.0f + (state >> 9) * 0x1p-23f, (int)(state % 46) - 30);
-                values[i] = above_0 ? value : i % 3 ? 0.0f : -0.0f;
+                values[i] = above_0 ? value : 0.0f;
+                groups_only[i] = in_group ? values[i] : NAN;
                 nonzero += above_0;
             }
             for (int k = nonzero - 1; k <= nonzero + 1; k++) {
                 if (k >= 1 && k <= n)
-                    mu_assert("AVX2 sparse pooling differs", sparse_pooling_matches(values, n, nonzero, k));
+                    mu_assert("AVX2 sparse pooling differs",
+                              sparse_pooling_matches(values, groups_only, groups, width, height, nonzero, k));
             }
-        }
-        /* a negative value and NaN, in the vectors and in the tail */
-        static const float bad[] = { -0.5f, NAN };
-        const int places[] = { 0, n - 1 };
-        for (int b = 0; b < 4; b++) {
-            const float kept = values[places[b / 2]];
-            double result;
-            values[places[b / 2]] = bad[b % 2];
-            mu_assert("AVX2 sparse pooling takes a negative value or NaN",
-                      !spatial_pooling_sparse_avx2(values, 1.0, n, 1, &result));
-            values[places[b / 2]] = kept;
         }
     }
     return NULL;
@@ -1105,7 +1207,11 @@ char *run_tests()
     mu_run_test(test_smaller_than_half_the_window);
     mu_run_test(test_c_value_pixel);
     mu_run_test(test_update_run);
+#if ARCH_AARCH64
     mu_run_test(test_update_histograms);
+#elif ARCH_X86
+    mu_run_test(test_avx2_c_values_are_the_scalar_ones);
+#endif
 
     mu_run_test(test_spatial_pooling);
     mu_run_test(test_quick_select);

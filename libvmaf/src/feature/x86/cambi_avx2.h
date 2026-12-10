@@ -33,28 +33,18 @@ void cambi_mask_row_avx2(uint16_t *mask, const uint8_t *counts, int width, int f
 
 void cambi_update_run_avx2(uint16_t *counts, int first, int last, int pad_size, int width, int sign);
 
-void cambi_update_histograms_avx2(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
-                                  int leaving, int entering, int width, ptrdiff_t stride, uint16_t pad_size,
-                                  uint16_t v_band_base, uint16_t v_band_size);
-
-void calculate_c_values_row_avx2(
-    float *c_values, const uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
-    int row, int width, ptrdiff_t stride,
-    const uint16_t num_diffs, const uint16_t *tvi_thresholds, uint16_t vlt_luma,
-    const int *diff_weights, const int *all_diffs,
-    const float *reciprocal_lut);
-
 void calculate_c_values_avx2(struct VmafPicture *pic, const struct VmafPicture *mask_pic,
                              float *c_values, uint16_t *histograms, uint16_t window_size,
                              const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                             const int *diff_weights, const int *all_diffs, int width, int height);
+                             const int *diff_weights, const int *all_diffs, int width, int height, uint64_t *groups);
 
-/* libvmaf-fast: cambi.c's preprocessing rows and sparse pooling's sum */
+bool cambi_sum_groups_avx2(const float *c_values, const uint64_t *groups, int width, int height, int k, double *sum);
+
+/* libvmaf-fast: cambi.c's preprocessing rows */
 void cambi_u8_to_10b_row_avx2(const uint8_t *src, uint16_t *dst, int width, int shift);
 void cambi_u16_shl_row_avx2(const uint16_t *src, uint16_t *dst, int width, int shift);
 void cambi_u16_round_shr_row_avx2(const uint16_t *src, uint16_t *dst, int width, int shift);
 uint16_t cambi_max_row_avx2(const uint16_t *row, int width);
 void cambi_anti_dither_row_avx2(uint16_t *row, const uint16_t *below, int width);
-bool cambi_sum_sparse_avx2(const float *values, int n, int k, double *sum);
 
 #endif /* X86_AVX2_CAMBI_H_ */
