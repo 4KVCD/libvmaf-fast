@@ -1225,7 +1225,6 @@ static void c_values_pass(VmafPicture *pic, const VmafPicture *mask_pic,
     uint16_t *mask = mask_pic->data[0];
     ptrdiff_t stride = pic->stride[0] >> 1;
 
-    memset(c_values, 0.0, sizeof(float) * width * height);
     memset(histograms, 0, width * v_band_size * sizeof(uint16_t));
 
     // First pass: first pad_size rows
@@ -1285,6 +1284,9 @@ void calculate_c_values(VmafPicture *pic, const VmafPicture *mask_pic,
                                float *c_values, uint16_t *histograms, uint16_t window_size,
                                const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
                                const int *diff_weights, const int *all_diffs, int width, int height) {
+    // calculate_c_values_row leaves the masked pixels as they are; the SIMD
+    // ones write every column
+    memset(c_values, 0.0, sizeof(float) * width * height);
     c_values_pass(pic, mask_pic, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
                   diff_weights, all_diffs, width, height, calculate_c_values_row, increment_range,
                   decrement_range);

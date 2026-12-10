@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <checkasm/checkasm.h>
 #include <checkasm/test.h>
@@ -459,6 +460,8 @@ static void check_calculate_c_values(void)
 
         float *c_values_c = malloc((size_t) w * h * sizeof(float));
         float *c_values_a = malloc((size_t) w * h * sizeof(float));
+        // not a value it makes: every column has to be written
+        memset(c_values_a, 0xFF, (size_t) w * h * sizeof(float));
         uint16_t *hist_c =
             malloc((size_t) w * v_band_size * sizeof(uint16_t));
         uint16_t *hist_a =

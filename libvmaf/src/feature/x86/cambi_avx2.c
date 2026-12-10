@@ -336,7 +336,7 @@ void calculate_c_values_avx2(VmafPicture *pic, const VmafPicture *mask_pic,
     uint16_t *mask = mask_pic->data[0];
     ptrdiff_t stride = pic->stride[0] >> 1;
 
-    memset(c_values, 0.0, sizeof(float) * width * height);
+    /* c_values is not cleared: the row function writes every column */
     memset(histograms, 0, width * v_band_size * sizeof(uint16_t));
 
     for (int i = 0; i < pad_size; i++) {
