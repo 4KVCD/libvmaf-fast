@@ -31,6 +31,7 @@ V1_OPTIONS = [3.0, 1080.0, 0.0, 0.03125, 1.0, 0.0, 10000.0, 0.0, 0.0]  # vv_crea
 CAMBI_OPTIONS = [0.0, 0.0, 1000.0, 0.6, 65.0, 0.019, 2.0, 0.0]          # vv_v1_cambi's first eight, cambi.c's
 SPEED_OPTIONS = [1.0, 1.0, 0.0, 0.29, 0.0, 0.0, 1000.0]                 # vv_v1_speed's seven, speed.c's
 SHARED = 1 << 19
+CONVERTED = SHARED | 1 << 1    # the shared pictures are converted
 ALONE = (1 << 16) | (1 << 18)  # no VMAF v1 motion, no ADM
 NO_LUMA = 1 << 4               # with ALONE: no room for the luma (a build that does not know the bit has it)
 
@@ -43,7 +44,9 @@ def case(name, w=641, h=361, bits=8, frames=7, flags=0, env=None, v1=False, rout
     vv_submit_v1 where chroma is needed), staging (vv_staging + vv_commit), shared (flag bit 19: vv_shared_next +
     vv_test_fill_slot), host_plane (shared, the distorted luma by vv_shared_host_plane), host_planes (shared,
     both lumas by it: without vv_test_fill_slot, which waits for the GPU, the frames overlap), split (flag bits 19
-    and 3: the reference by vv_test_fill_slot, the distorted into its own buffer by vv_shared_host_plane). `step`:
+    and 3: the reference by vv_test_fill_slot, the distorted into its own buffer by vv_shared_host_plane). With
+    `convert`, shared: vv_test_fill_slot gives every slot its own pictures before the first frame and the frames take
+    them in turn, so that they overlap (fill_sources). `step`:
     every step-th frame scored. `cambi`: vv_v1_cambi's test flags. `vmaf`: vv_v1_vmaf's planes. `evidence`: a small
     profiled context too, whose shader names show which passes the knobs chose. `banded`: the distorted picture banded
     all over (frames()), or "right" its right part only. `on_off`: the CAMBI scores the same with every scale pooled on the CPU (cambi flag 1)
@@ -156,6 +159,11 @@ CASES = [
     # (luma up, chroma down from 4:4:4 by 1.33: both resizes made two as one pass, convert.slang's STEP 5)
     case("v1_convert_both", v1=True, w=960, h=540, bits=16, convert=True, source=(640, 360, 10)),
     case("v1_convert_both_odd", v1=True, w=966, h=542, bits=16, convert=True, speed=True, source=(642, 362, 10)),
+    # ... and from a decoder's shared buffers: one for both pictures, or one each
+    case("v1_convert_shared", v1=True, w=640, h=360, bits=16, convert=True, route="shared", flags=CONVERTED,
+         speed=True, cambi=0, source=(640, 360, 10), frames=12),
+    case("v1_convert_split", v1=True, w=640, h=360, bits=16, convert=True, route="shared", flags=CONVERTED | 8,
+         source=(482, 270, 10), frames=12),
     # Failures: their codes and texts
     case("fail_size", w=16, h=16, frames=0, expect_fail=True),
     case("fail_bits", bits=7, frames=0, expect_fail=True),
@@ -190,6 +198,7 @@ def load(dist: pathlib.Path):
         "vv_commit": [p, i],
         "vv_shared_next": [p, P(i), P(u32), P(u32)],
         "vv_test_fill_slot": [p, i, p, p],
+        "vv_convert_source": [p, i, i, P(u64), P(u32), P(u32)],
         "vv_test_fill_chroma": [p, i, p],
         "vv_shared_chroma": [p, P(u64), P(u32), P(u32)],
         "vv_v1_vmaf": [p, ctypes.c_uint],
@@ -456,6 +465,10 @@ class Run:
         if self.call(f"shared_next {index}", min(slots, 0)) < 0:
             return -1
         self.out["info_shared_slots"] = np.array(slots)  # (shown, not compared: a build may need fewer)
+        if c["convert"]:
+            if index == 0 and self.fill_sources(slots) < 0:
+                return -1
+            return self.call(f"commit {index}", lib.vv_commit(ctx, int(score)))
         if route != "host_planes" and not c["flags"] & NO_LUMA:
             fill_dis = dis_y if route == "shared" else ref_y  # (split: the slot's one buffer holds the reference)
             ref_rows, dis_rows = padded(ref_y, stride.value), padded(fill_dis, stride.value)
@@ -483,6 +496,25 @@ class Run:
                 for address, plane in zip(chroma, (ref_u, ref_v, dis_u, dis_v)):
                     write_rows(address, pitch.value, np.ascontiguousarray(plane[:ch, :cw]))
         return self.call(f"commit {index}", lib.vv_commit(ctx, int(score)))
+
+    def fill_sources(self, slots):
+        """Each shared slot's source pictures (vv_convert_source's layout): slot k has pair k's. A build whose
+        vv_test_fill_slot takes no source pictures gives other scores."""
+        for slot, pair in zip(range(slots), self.pairs):
+            sides = []
+            for side, planes in enumerate(pair):
+                at, w, h, rows, first = ctypes.c_uint64(), ctypes.c_uint32(), ctypes.c_uint32(), [], 0
+                for number, plane in enumerate(planes):
+                    if self.call(f"convert_source {slot} {side} {number}", self.lib.vv_convert_source(
+                            self.context, side, number, ctypes.byref(at), ctypes.byref(w), ctypes.byref(h))) < 0:
+                        return -1
+                    first = first if number else at.value
+                    rows += [bytes(at.value - first - sum(map(len, rows))), plane[:h.value, :w.value].tobytes()]
+                # (the last plane's padding, and no less than such a build reads: a luma plane of the context's)
+                sides.append(b"".join(rows).ljust(self.stride * self.c["h"], b"\0") + bytes(8))
+            if self.call(f"fill {slot}", self.lib.vv_test_fill_slot(self.context, slot, *sides)) < 0:
+                return -1
+        return 0
 
     def read(self):
         c, lib, ctx, n = self.c, self.lib, self.context, len(self.pairs)

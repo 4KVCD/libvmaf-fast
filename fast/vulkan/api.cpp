@@ -114,6 +114,15 @@ int vv_context::test_fill_slot(int slot, const uint8_t *reference, const uint8_t
         return fail(-3, "this context reads the pictures where a decoder left them (vv_pictures)");
     if (chromaOnly)
         return fail(-3, "this context takes no luma (flag bit 4)");
+    if (conversion.on) {  // each side's source picture, where convert_source says
+        for (int side = 0; side < 2; ++side) {
+            Slot &to = slots[(size_t)slot];
+            if (int error = upload(side ? dis_buffer(to) : to.staging, side ? distorted : reference,
+                                   conversion.convert_side_bytes(side), shared_source_offset(side)))
+                return error;
+        }
+        return 0;
+    }
     std::vector<uint8_t> planes((size_t)disOffset + planeBytes);
     memcpy(planes.data(), reference, planeBytes);
     memcpy(planes.data() + disOffset, distorted, planeBytes);

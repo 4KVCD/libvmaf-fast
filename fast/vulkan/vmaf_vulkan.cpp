@@ -877,7 +877,9 @@ VV_EXPORT int vv_v1_cambi_scores(vv_context *context, double *out, unsigned fram
 // For tests and benchmarks of a context made with flag bit 19 (frames from
 // GPU memory): a slot's staging buffer filled with these two luma planes
 // (rows of the context's stride, as vv_shared_next describes them), as a
-// decoder would write them.
+// decoder would write them. In a context that converts its pictures: with
+// these two source pictures, each with its planes as vv_convert_source
+// describes them, from its first plane on.
 VV_EXPORT int vv_test_fill_slot(vv_context *context, int slot, const uint8_t *reference, const uint8_t *distorted)
 {
     return context->test_fill_slot(slot, reference, distorted);
