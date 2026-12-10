@@ -395,6 +395,9 @@ int vv_context::create_buffers()
         // VMAF v0.6.1's: scales 0 and 2 two words a position at scale 0, 1 and 3
         // three. VMAF v1's ADM (adm_fused.slang): scale 2's bands at [0], as
         // wide as they are, and scale 1's or 3's at [1], four words a position.
+        // VMAF v1 writes only the positions its passes and the next scale read
+        // (vmaf_v1_features.cpp's adm_spans): the rest holds what an earlier
+        // scale or frame left, and nothing may read the bands whole.
         { &bandsRef[0], (v1 ? (VkDeviceSize)((w2 + 1) / 2) * ((h2 + 1) / 2) * 16 : (VkDeviceSize)w1 * h1 * 8) * bandsUsed + 4 },
         { &bandsDis[0], (v1 ? (VkDeviceSize)((w2 + 1) / 2) * ((h2 + 1) / 2) * 16 : (VkDeviceSize)w1 * h1 * 8) * bandsUsed + 4 },
         { &bandsRef[1], (VkDeviceSize)w2 * h2 * (v1 ? 16 : 12) * bandsUsed + 4 },

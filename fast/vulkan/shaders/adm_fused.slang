@@ -22,9 +22,10 @@
 // FROM_PICTURE (scale 0): the bands are not read but calculated here from the
 // two pictures, as adm_dwt.slang's SCALE0 calculates them, for each pixel
 // the pass reads. NEXT (scale 0, and NEXT_SCALE: scales 1 and 2): the
-// workgroups cover the whole band image, and do the next scale's wavelet
-// transform of its approximation bands (a), as adm_dwt.slang does it,
-// writing the next scale's bands (next_vertical, next_horizontal).
+// workgroups also cover what the next scale reads of its bands (the host's
+// adm_spans), and do the next scale's wavelet transform of their
+// approximation bands (a), as adm_dwt.slang does it, writing the next
+// scale's bands (next_vertical, next_horizontal).
 // SKIP_SCALE0 (with FROM_PICTURE; adm_skip_scale0, the HDR VMAF models'):
 // scale 0 is not measured, only transformed for scale 1 (its a, which equals
 // libvmaf's adm_dwt2_*_lo): no decoupling, masking or sums.
@@ -115,6 +116,7 @@
 #define ADD_V1 P(53)
 #define SHIFT_H1 P(54)
 #define ADD_H1 P(55)
+#define COL_START P(56)        // the first column the pass goes over (even when NEXT)
 
 #include "adm_decouple_common.slang"
 
@@ -379,7 +381,7 @@ void slide_row(int i, int j, uint local, bool own, inout int restored[3], inout 
     }
 #else
 #if FROM_PICTURE
-    // Everywhere in the band (also outside the masking's region, for scale
+    // Everywhere the pass goes (also outside the masking's region, for scale
     // 1's transform of a); rows and columns past it as the masking reads them.
     int o[3] = { 0, 0, 0 }, t[3] = { 0, 0, 0 };
     if (cj >= 0 && cj < BW) {
@@ -397,7 +399,7 @@ void slide_row(int i, int j, uint local, bool own, inout int restored[3], inout 
             den[b] = den_term(int(refBands[from + 1 + b]));
     }
 #if NEXT_SCALE
-    if (cj >= 0 && cj < BW) {  // a, for the next scale's transform (everywhere in the band)
+    if (cj >= 0 && cj < BW) {  // a, for the next scale's transform (everywhere the pass goes)
         aRef = int(refBands[(ci * IN_STRIDE + cj) * 4]);
         aDis = int(disBands[(ci * IN_STRIDE + cj) * 4]);
     }
@@ -489,11 +491,7 @@ void scale1_horizontal(int I, int J, int c0)
 [numthreads(GROUP, 1, 1)]
 void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
 {
-#if NEXT
-    const int colStart = 0;  // the approximation bands, all of them
-#else
-    const int colStart = min(CM_LEFT, DEN_LEFT);
-#endif
+    const int colStart = COL_START;
     const int j = colStart + int(group.x) * OWN - 1 + int(local);
     const bool ownColumn = local >= 1 && local <= OWN;
     const int first = FIRST_ROW + int(group.y) * BAND, end = min(first + BAND, LAST_ROW);
@@ -527,7 +525,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         GroupMemoryBarrierWithGroupSync();
 #if NEXT
         if (I >= 0 && local < uint(OWN / 2)) {
-            const int c0 = int(group.x) * OWN, J = c0 / 2 + int(local);
+            const int c0 = colStart + int(group.x) * OWN, J = c0 / 2 + int(local);
             if (J < (BW + 1) / 2)
                 scale1_horizontal(I, J, c0);
         }
