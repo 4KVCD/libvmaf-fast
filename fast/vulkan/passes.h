@@ -24,8 +24,11 @@ struct Pipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;  // a shader without specialization constants
     uint32_t bindings = 0;
     // A shader with specialization constants (SpecId) is compiled for each
-    // set of push constants its passes use (constant k: word k).
+    // set of push constants its passes use (constant k: word k), of the
+    // words that are its constants (`specIds`, a bit each: the SpecIds it
+    // declares): passes that differ only in other words share a pipeline.
     bool specialized = false;
+    uint32_t specIds = 0;
     std::vector<std::pair<std::vector<uint32_t>, VkPipeline>> versions;
     uint32_t readOnly = 0;  // the bindings it only reads (NonWritable), a bit each
 };

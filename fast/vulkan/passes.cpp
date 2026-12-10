@@ -28,7 +28,8 @@ Pipelines::~Pipelines()
 }
 
 // The pipeline made for `shader` and these push constants (a specialized
-// shader's for exactly these; another's for any), or none yet.
+// shader's for these values of its constants' words; another's for any),
+// or none yet.
 VkPipeline Pipelines::find(int shader, const std::vector<uint32_t> &words) const
 {
     const Pipeline &pipeline = items[shader];
@@ -71,7 +72,8 @@ VkResult Pipelines::compile_one(int shader, const std::vector<uint32_t> &words, 
 }
 
 // Every pass's pipeline: those not made yet compiled (a specialized shader
-// anew for each size of picture the driver meets), then given to the passes.
+// anew for each set of values of its constants, which may follow the picture's
+// size), then given to the passes.
 // One at a time in the process: NVIDIA's driver crashed inside
 // vkCreateComputePipelines (an access violation in nvoglv64.dll) while these
 // were compiled a thread each, although the calls may run at once. One at a
@@ -82,9 +84,17 @@ int Pipelines::compile(const std::vector<Pass *> &passes)
 {
     struct Job { int shader; std::vector<uint32_t> words; VkPipeline made = VK_NULL_HANDLE; VkResult result = VK_SUCCESS; };
     std::vector<Job> jobs;
+    // A pass's words that its shader's specialization constants take (the
+    // others 0: they do not change the code).
     auto words_of = [&](const Pass &pass) {
-        return items[pass.shader].specialized
-            ? std::vector<uint32_t>(pass.constants, pass.constants + pass.constantBytes / 4) : std::vector<uint32_t>();
+        const Pipeline &pipeline = items[pass.shader];
+        if (!pipeline.specialized)
+            return std::vector<uint32_t>();
+        std::vector<uint32_t> words(pass.constants, pass.constants + pass.constantBytes / 4);
+        for (uint32_t k = 0; k < (uint32_t)words.size(); ++k)
+            if (!((pipeline.specIds >> k) & 1))
+                words[k] = 0;
+        return words;
     };
     for (const Pass *pass : passes) {
         const std::vector<uint32_t> words = words_of(*pass);
@@ -137,8 +147,11 @@ int Pipelines::make_layouts(int shader, uint32_t bindings)
     std::vector<uint32_t> nonWritable;
     for (size_t at = 5; at < kShaders[shader].bytes / 4;) {
         const uint32_t length = code[at] >> 16, opcode = code[at] & 0xFFFF;
-        if (opcode == 71 && length == 4 && code[at + 2] == 1)
+        if (opcode == 71 && length == 4 && code[at + 2] == 1) {
             pipeline.specialized = true;
+            if (code[at + 3] < 32)
+                pipeline.specIds |= 1u << code[at + 3];
+        }
         if (opcode == 71 && length == 4 && code[at + 2] == 33)
             bindingOf.emplace_back(code[at + 1], code[at + 3]);
         if (opcode == 71 && length == 3 && code[at + 2] == 24)

@@ -87,6 +87,7 @@ Upsample plan_upsample(const uint32_t *plan)
         if (record(a[VMAF_GPU_PLAN_S_IN])[VMAF_GPU_PLAN_B_KIND] != VMAF_GPU_PLAN_SOURCE
             || record(a[VMAF_GPU_PLAN_S_OUT])[VMAF_GPU_PLAN_B_KIND] != VMAF_GPU_PLAN_SCRATCH
             || record(d[VMAF_GPU_PLAN_S_OUT])[VMAF_GPU_PLAN_B_KIND] != VMAF_GPU_PLAN_SCRATCH
+            || d[VMAF_GPU_PLAN_S_WRITE] == VMAF_GPU_PLAN_WRITE_F2W  // (convert.slang's down_value stores floats)
             || a[VMAF_GPU_PLAN_S_OUT_W] != d[VMAF_GPU_PLAN_S_IN_W] || a[VMAF_GPU_PLAN_S_OUT_H] != d[VMAF_GPU_PLAN_S_IN_H]
             || d[VMAF_GPU_PLAN_S_OUT_W] != c[VMAF_GPU_PLAN_S_OUT_W] || d[VMAF_GPU_PLAN_S_OUT_H] != c[VMAF_GPU_PLAN_S_OUT_H])
             continue;
@@ -337,13 +338,43 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
                                                                   : kShader_convert_resize_int16;
         const uint32_t vertical = withDown ? downAt
                                   : kind == VMAF_GPU_PLAN_RESIZE_FLOAT_V || kind == VMAF_GPU_PLAN_RESIZE_INT16_V;
-        // (the places' offset is slot 0's here: record_convert pushes the frame's slot's)
-        const uint32_t constants[4] = { at, placesAt, vertical, 0 };  // (the last: 0.0f)
+        // (the places' offset is slot 0's here: Conversion::record pushes the frame's slot's)
+        std::vector<uint32_t> constants = { at, placesAt, vertical, 0 };  // (the last: 0.0f)
+        // Then the step's shape (convert.slang's kShape words), which its
+        // pipeline is made for; `where` a buffer's kind of place (slot 0's,
+        // the same in every slot).
+        auto where = [&](uint32_t b) { return places[3 * b]; };
+        const uint32_t *s = plan + at;
+        if (kind == VMAF_GPU_PLAN_COLOUR) {
+            const uint32_t list = s[VMAF_GPU_PLAN_S_TABLE], ops = s[VMAF_GPU_PLAN_S_FILTER_WIDTH];
+            constants.push_back(ops);
+            for (uint32_t k = 0; k < 8; ++k)
+                constants.push_back(k < ops ? plan[list + 2 * k] : 0);
+            for (uint32_t p = 0; p < 3; ++p)
+                constants.push_back(s[VMAF_GPU_PLAN_S_READ + 4 * p]);
+            for (uint32_t p = 0; p < 3; ++p)
+                constants.push_back(s[VMAF_GPU_PLAN_S_WRITE + 4 * p]);
+            for (uint32_t p = 0; p < 3; ++p)
+                constants.push_back(where(s[VMAF_GPU_PLAN_S_IN + p]));
+            for (uint32_t p = 0; p < 3; ++p)
+                constants.push_back(where(s[VMAF_GPU_PLAN_S_OUT + p]));
+            for (uint32_t p = 0; p < 3; ++p)
+                constants.push_back(up.down[p] ? plan[up.down[p] + VMAF_GPU_PLAN_S_FILTER_WIDTH] : 0);
+            for (uint32_t p = 0; p < 3; ++p)
+                constants.push_back(up.down[p] ? plan[up.down[p] + VMAF_GPU_PLAN_S_READ] : 0);
+        } else if (kind == VMAF_GPU_PLAN_CONVERT) {
+            constants.insert(constants.end(), { s[VMAF_GPU_PLAN_S_READ], s[VMAF_GPU_PLAN_S_WRITE],
+                                                where(s[VMAF_GPU_PLAN_S_IN]), where(s[VMAF_GPU_PLAN_S_OUT]) });
+        } else {
+            constants.insert(constants.end(), { s[VMAF_GPU_PLAN_S_FILTER_WIDTH], vertical, s[VMAF_GPU_PLAN_S_READ],
+                                                s[VMAF_GPU_PLAN_S_WRITE], where(s[VMAF_GPU_PLAN_S_IN]),
+                                                where(s[VMAF_GPU_PLAN_S_OUT]) });
+        }
         const uint32_t outW = plan[at + VMAF_GPU_PLAN_S_OUT_W], outH = plan[at + VMAF_GPU_PLAN_S_OUT_H];
         // A thread makes two samples of a row (convert.slang's 16 x 8 groups).
         Buffer *chroma = speed.on ? &speed.slotParts[0].speedChroma : &convertChroma;
         if (int error = builder.add(c.passes, shader, { &c.tables, &convertSource, &c.scratch, luma, chroma },
-                                    constants, sizeof constants,
+                                    constants.data(), (uint32_t)constants.size() * 4,
                                     groups((int)(outW + 1) / 2, 16), groups((int)outH, 8)))
             return error;
         // SpEED's chroma is the slot's own: a set a slot for a step that writes it.

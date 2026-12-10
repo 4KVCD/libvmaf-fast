@@ -7,7 +7,7 @@
 // resizes, depth changes and colour operations) run from the plan
 // vmaf_picture_convert_gpu_plan() builds (libvmaf/picture_gpu_plan.h states
 // each step's arithmetic). One dispatch per step:
-//   STEP 1  RESIZE_FLOAT_H / _V (push constant `vertical`)
+//   STEP 1  RESIZE_FLOAT_H / _V
 //   STEP 2  RESIZE_INT16_H / _V
 //   STEP 3  COLOUR (UPSAMPLE: with the resizes down before it, which then
 //           have no dispatch of their own)
@@ -41,7 +41,7 @@
 [[vk::push_constant]] cbuffer Constants {
     uint step;      // the step record's offset in `plan`
     uint places;    // the offset of the buffers' places: three words each (where, base, stride)
-    uint vertical;  // a resize's direction; UPSAMPLE: where the down steps' offsets are in `plan`
+    uint vertical;  // UPSAMPLE: where the down steps' offsets are in `plan` (else unused)
     uint zero;      // 0.0f, from outside so that fma(c, x, +0.0) is not folded into c * x
 };
 
@@ -68,19 +68,60 @@
 #define READ_FLOAT 0
 #define READ_WORD 1
 #define READ_W2F 2
+#define WRITE_FLOAT 0  // (or WORD: either stores the float's bits)
 #define WRITE_F2W 2
 
 #define OP_MATRIX 1
 #define OP_TO_LINEAR 2
 
+// The step's shape, fixed when its pipeline is made: the words of the plan
+// that decide what the shader does rather than with what (a resize's filter
+// width and direction, how planes are read and written, which kind of
+// buffer each is, a colour step's operations), so that the driver unrolls
+// the filters and drops the branches not taken. The pass's constant word
+// 4 + i is shape word i (conversion.cpp's add_side puts them after the four
+// that are pushed; a pass's word k is specialization constant k); the
+// plan's floats and places stay in `plan`, read at run time.
+[vk::constant_id(4)] const uint kShape0 = 0;
+[vk::constant_id(5)] const uint kShape1 = 0;
+[vk::constant_id(6)] const uint kShape2 = 0;
+[vk::constant_id(7)] const uint kShape3 = 0;
+[vk::constant_id(8)] const uint kShape4 = 0;
+[vk::constant_id(9)] const uint kShape5 = 0;
+[vk::constant_id(10)] const uint kShape6 = 0;
+[vk::constant_id(11)] const uint kShape7 = 0;
+[vk::constant_id(12)] const uint kShape8 = 0;
+[vk::constant_id(13)] const uint kShape9 = 0;
+[vk::constant_id(14)] const uint kShape10 = 0;
+[vk::constant_id(15)] const uint kShape11 = 0;
+[vk::constant_id(16)] const uint kShape12 = 0;
+[vk::constant_id(17)] const uint kShape13 = 0;
+[vk::constant_id(18)] const uint kShape14 = 0;
+[vk::constant_id(19)] const uint kShape15 = 0;
+[vk::constant_id(20)] const uint kShape16 = 0;
+[vk::constant_id(21)] const uint kShape17 = 0;
+[vk::constant_id(22)] const uint kShape18 = 0;
+[vk::constant_id(23)] const uint kShape19 = 0;
+[vk::constant_id(24)] const uint kShape20 = 0;
+[vk::constant_id(25)] const uint kShape21 = 0;
+[vk::constant_id(26)] const uint kShape22 = 0;
+[vk::constant_id(27)] const uint kShape23 = 0;
+[vk::constant_id(28)] const uint kShape24 = 0;
+[vk::constant_id(29)] const uint kShape25 = 0;
+[vk::constant_id(30)] const uint kShape26 = 0;
+
+// Word a, b or c by p (0, 1 or 2): a plane's own shape word.
+#define PICK3(p, a, b, c) ((p) == 0u ? (a) : (p) == 1u ? (b) : (c))
+
 struct Place {
     uint where, base, stride;  // stride: rows of a target plane apart (samples); else packed
 };
 
-Place place_of(uint buffer)
+// Where plan buffer `buffer` is; `where` the kind its shape gives.
+Place place_of(uint buffer, uint where)
 {
     Place p;
-    p.where = plan[places + 3 * buffer];
+    p.where = where;
     p.base = plan[places + 3 * buffer + 1];
     p.stride = plan[places + 3 * buffer + 2];
     return p;
@@ -134,19 +175,20 @@ uint round_clamped(float v, float top)
 }
 
 // The read of element `raw` as a float, or as an integer for READ_WORD
-// (mode: the step's read words of the plane).
-float read_value(uint mode, uint raw)
+// (kind: the read's kind, the shape's; mode: the step's read words of the
+// plane, whose scale and offset it takes).
+float read_value(uint kind, uint mode, uint raw)
 {
-    if (plan[mode] == READ_W2F)
+    if (kind == READ_W2F)
         return fma(asfloat(plan[mode + 1]), float(raw), asfloat(plan[mode + 2]));
-    if (plan[mode] == READ_WORD)
+    if (kind == READ_WORD)
         return float(raw);
     return asfloat(raw);
 }
 
-uint write_value(uint mode, float x)
+uint write_value(uint kind, uint mode, float x)
 {
-    if (plan[mode] != WRITE_F2W)
+    if (kind != WRITE_F2W)
         return asuint(x);
     const float v = fma(asfloat(plan[mode + 1]), x, asfloat(plan[mode + 2]));
     if (out_of_int_range(v))
@@ -181,28 +223,36 @@ uint half_from_float(float f)
 }
 
 #if STEP == 1 || STEP == 2
+// A resize's shape: filter width, direction (1: down), read and write kinds,
+// and where its input and output are.
+#define FW kShape0
+#define DOWN kShape1
+#define READ kShape2
+#define WRITE kShape3
+#define IN_WHERE kShape4
+#define OUT_WHERE kShape5
+
 // Output sample (x, y) of a resize.
 uint resize_sample(uint x, uint y)
 {
     const uint inW = plan[step + S_IN_W];
-    const uint fw = plan[step + S_FILTER_WIDTH];
-    const uint i = vertical != 0 ? y : x;
+    const uint i = DOWN != 0 ? y : x;
     const uint table = plan[step + S_TABLE];
     const uint left = plan[table + i];
-    const uint coef = table + (vertical != 0 ? plan[step + S_OUT_H] : plan[step + S_OUT_W]) + i * fw;
-    const uint stepIn = vertical != 0 ? inW : 1u;
-    uint at = vertical != 0 ? left * inW + x : y * inW + left;
-    const Place in = place_of(plan[step + S_IN]);
+    const uint coef = table + (DOWN != 0 ? plan[step + S_OUT_H] : plan[step + S_OUT_W]) + i * FW;
+    const uint stepIn = DOWN != 0 ? inW : 1u;
+    uint at = DOWN != 0 ? left * inW + x : y * inW + left;
+    const Place in = place_of(plan[step + S_IN], IN_WHERE);
 #if STEP == 1
     // Tap k into accumulator k % 2 (zimg's AVX2 kernels); each accumulator's
     // first tap starts it: fma(c, x, +0.0) across, c * x down (they differ
     // only in a zero's sign).
     const uint mode = step + S_READ;
     float acc0 = 0.0, acc1 = 0.0;
-    for (uint k = 0; k < fw; ++k, at += stepIn) {
+    for (uint k = 0; k < FW; ++k, at += stepIn) {
         const float c = asfloat(plan[coef + k]);
-        const float v = read_value(mode, load(in, at));
-        const float first = vertical != 0 ? c * v : fma(c, v, asfloat(zero));
+        const float v = read_value(READ, mode, load(in, at));
+        const float first = DOWN != 0 ? c * v : fma(c, v, asfloat(zero));
         if (k == 0)
             acc0 = first;
         else if (k == 1)
@@ -212,11 +262,11 @@ uint resize_sample(uint x, uint y)
         else
             acc1 = fma(c, v, acc1);
     }
-    return write_value(step + S_WRITE, fw == 1 ? acc0 : acc0 + acc1);
+    return write_value(WRITE, step + S_WRITE, FW == 1 ? acc0 : acc0 + acc1);
 #else
     // Exact in 32-bit integers, any order.
     int sum = 0;
-    for (uint k = 0; k < fw; ++k, at += stepIn)
+    for (uint k = 0; k < FW; ++k, at += stepIn)
         sum += int(plan[coef + k]) * (int(load(in, at)) - 32768);
     const int v = clamp((sum + 8192) >> 14, -32768, 32767);
     return uint(min(v, int(plan[step + S_LIMIT]) - 32768) + 32768);
@@ -224,31 +274,44 @@ uint resize_sample(uint x, uint y)
 }
 #endif
 
+#if STEP == 3
+// A colour step's shape: the operations' count and kinds (up to 8), then by
+// plane the read and write kinds and where its input and output are, and
+// with UPSAMPLE its down step's filter width (0: the plane read as planned)
+// and read kind.
+#define OPS kShape0
+#define READ(p) PICK3(p, kShape9, kShape10, kShape11)
+#define WRITE(p) PICK3(p, kShape12, kShape13, kShape14)
+#define IN_WHERE(p) PICK3(p, kShape15, kShape16, kShape17)
+#define OUT_WHERE(p) PICK3(p, kShape18, kShape19, kShape20)
+#define DOWN_FW(p) PICK3(p, kShape21, kShape22, kShape23)
+#define DOWN_READ(p) PICK3(p, kShape24, kShape25, kShape26)
+#endif
+
 #if STEP == 3 && UPSAMPLE
-// The chroma upsample's resize down made in the colour step (UPSAMPLE,
+// The upsample's resize down made in the colour step (UPSAMPLE,
 // convert_colour_up): where the plan makes a colour step's plane by a float
 // resize across a source plane and then one down into scratch
 // (conversion.cpp's plan_upsample), the across step runs as planned but into
-// scratch that the colour step leaves alone, and each colour sample's value
-// of the plane is what the down step would have written there, made here
-// from the across step's samples as that step makes it. Push constant
-// `vertical` is where the down steps are, a word a plane (0: the plane read
-// as planned); the host has pointed each one's input at the across step's
-// output.
+// scratch that the colour step leaves alone (its room), and each colour
+// sample's value of the plane is what the down step would have written
+// there, made here from the across step's samples as that step makes it.
+// Push constant `vertical` is where the down steps are, a word a plane; the
+// host has pointed each one's input at its room.
 
-// What down step `d` writes at (x, y): its taps into accumulators k % 2, as
-// STEP 1 adds them.
-uint down_value(uint d, uint x, uint y)
+// What down step `d` (filter width fw, read kind `read`) writes at (x, y):
+// its taps into accumulators k % 2, as STEP 1 adds them.
+uint down_value(uint d, uint fw, uint read, uint x, uint y)
 {
-    const uint fw = plan[d + S_FILTER_WIDTH], table = plan[d + S_TABLE];
+    const uint table = plan[d + S_TABLE];
     const uint coef = table + plan[d + S_OUT_H] + y * fw;
     const uint inW = plan[d + S_IN_W];
     uint at = plan[table + y] * inW + x;
-    const Place in = place_of(plan[d + S_IN]);
+    const Place in = place_of(plan[d + S_IN], PLACE_SCRATCH);
     float acc0 = 0.0, acc1 = 0.0;
     for (uint k = 0; k < fw; ++k, at += inW) {
         const float c = asfloat(plan[coef + k]);
-        const float v = read_value(d + S_READ, load(in, at));
+        const float v = read_value(read, d + S_READ, load(in, at));
         if (k == 0)
             acc0 = c * v;
         else if (k == 1)
@@ -258,11 +321,19 @@ uint down_value(uint d, uint x, uint y)
         else
             acc1 = fma(c, v, acc1);
     }
-    return write_value(d + S_WRITE, fw == 1 ? acc0 : acc0 + acc1);
+    return write_value(WRITE_FLOAT, d + S_WRITE, fw == 1 ? acc0 : acc0 + acc1);
 }
 #endif
 
 #if STEP == 3
+// Operation k's kind (shape word 1 + k): a choice the driver resolves once
+// the loop over the operations is unrolled.
+uint op_kind(uint k)
+{
+    return k == 0u ? kShape1 : k == 1u ? kShape2 : k == 2u ? kShape3 : k == 3u ? kShape4
+         : k == 4u ? kShape5 : k == 5u ? kShape6 : k == 6u ? kShape7 : kShape8;
+}
+
 // One colour operation on the three channels.
 void colour_op(uint kind, uint at, inout float v[3])
 {
@@ -289,23 +360,36 @@ void colour_op(uint kind, uint at, inout float v[3])
 uint3 colour_sample(uint x, uint y, uint index)
 {
     float v[3];
+    [unroll]
     for (uint p = 0; p < 3; ++p) {
 #if UPSAMPLE
-        const uint down = plan[vertical + p];
-        const uint raw = down != 0 ? down_value(down, x, y) : load(place_of(plan[step + S_IN + p]), index);
+        const uint raw = DOWN_FW(p) != 0 ? down_value(plan[vertical + p], DOWN_FW(p), DOWN_READ(p), x, y)
+                                         : load(place_of(plan[step + S_IN + p], IN_WHERE(p)), index);
 #else
-        const uint raw = load(place_of(plan[step + S_IN + p]), index);
+        const uint raw = load(place_of(plan[step + S_IN + p], IN_WHERE(p)), index);
 #endif
-        v[p] = read_value(step + S_READ + 4 * p, raw);
+        v[p] = read_value(READ(p), step + S_READ + 4 * p, raw);
     }
+    // The operations in order, each of its kind (shape words 1 to 8).
     const uint list = plan[step + S_TABLE];
-    for (uint k = 0; k < plan[step + S_FILTER_WIDTH]; ++k)
-        colour_op(plan[list + 2 * k], plan[list + 2 * k + 1], v);
+    [unroll]
+    for (uint k = 0; k < OPS; ++k)
+        colour_op(op_kind(k), plan[list + 2 * k + 1], v);
     uint3 out;
+    [unroll]
     for (uint p = 0; p < 3; ++p)
-        out[p] = write_value(step + S_WRITE + 4 * p, v[p]);
+        out[p] = write_value(WRITE(p), step + S_WRITE + 4 * p, v[p]);
     return out;
 }
+#endif
+
+#if STEP == 4
+// A conversion's shape: its read and write kinds, where its input and
+// output are.
+#define READ kShape0
+#define WRITE kShape1
+#define IN_WHERE kShape2
+#define OUT_WHERE kShape3
 #endif
 
 [numthreads(16, 8, 1)]
@@ -318,19 +402,20 @@ void main(uint3 id : SV_DispatchThreadID)
     const bool both = x + 1 < outW;
 #if STEP == 1 || STEP == 2
     const uint v0 = resize_sample(x, y), v1 = both ? resize_sample(x + 1, y) : 0u;
-    store2(place_of(plan[step + S_OUT]), outW, x, y, v0, v1, both);
+    store2(place_of(plan[step + S_OUT], OUT_WHERE), outW, x, y, v0, v1, both);
 #elif STEP == 3
     // Each sample's three planes are read before any is written: the step
     // may write a buffer it reads.
     const uint index = y * outW + x;
     const uint3 a = colour_sample(x, y, index), b = both ? colour_sample(x + 1, y, index + 1) : uint3(0, 0, 0);
+    [unroll]
     for (uint p = 0; p < 3; ++p)
-        store2(place_of(plan[step + S_OUT + p]), outW, x, y, a[p], b[p], both);
+        store2(place_of(plan[step + S_OUT + p], OUT_WHERE(p)), outW, x, y, a[p], b[p], both);
 #else
     const uint index = y * outW + x;
-    const Place in = place_of(plan[step + S_IN]);
-    const uint v0 = write_value(step + S_WRITE, read_value(step + S_READ, load(in, index)));
-    const uint v1 = both ? write_value(step + S_WRITE, read_value(step + S_READ, load(in, index + 1))) : 0u;
-    store2(place_of(plan[step + S_OUT]), outW, x, y, v0, v1, both);
+    const Place in = place_of(plan[step + S_IN], IN_WHERE);
+    const uint v0 = write_value(WRITE, step + S_WRITE, read_value(READ, step + S_READ, load(in, index)));
+    const uint v1 = both ? write_value(WRITE, step + S_WRITE, read_value(READ, step + S_READ, load(in, index + 1))) : 0u;
+    store2(place_of(plan[step + S_OUT], OUT_WHERE), outW, x, y, v0, v1, both);
 #endif
 }
