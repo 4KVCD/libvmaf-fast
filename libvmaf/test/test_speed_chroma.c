@@ -889,6 +889,41 @@ static char *test_speed_chroma_init_rejects_144p() {
     return NULL;
 }
 
+// The solver takes several columns at once, and the rest one by one: every
+// column must come out as it does alone.
+static char *test_solver_columns_are_independent()
+{
+    enum { SIZE = 25, MAX_COLS = 17 };
+    static float a[SIZE * SIZE], b[SIZE * MAX_COLS], x[SIZE * MAX_COLS];
+    static float b_one[SIZE], x_one[SIZE];
+    static float tmp[5 * SIZE * SIZE + SIZE * MAX_COLS];
+    uint32_t state = 123456789;
+    for (int i = 0; i < SIZE; i++) {
+        for (int j = 0; j <= i; j++) {
+            state = state * 1664525u + 1013904223u;
+            a[i * SIZE + j] = a[j * SIZE + i] = (state >> 16) / 65536.f + (i == j) * 9;
+        }
+    }
+    for (int cols = 1; cols <= MAX_COLS; cols++) {
+        for (int i = 0; i < SIZE * cols; i++) {
+            state = state * 1664525u + 1013904223u;
+            b[i] = ((int) (state >> 16) - 32768) / 257.f;
+        }
+        mu_assert("solver failed", !solve_linear_system(a, SIZE, b, cols, x, tmp));
+        for (int j = 0; j < cols; j++) {
+            for (int i = 0; i < SIZE; i++)
+                b_one[i] = b[i * cols + j];
+            mu_assert("solver failed on one column",
+                      !solve_linear_system(a, SIZE, b_one, 1, x_one, tmp));
+            for (int i = 0; i < SIZE; i++) {
+                mu_assert("a column depends on those beside it",
+                          x[i * cols + j] == x_one[i]);
+            }
+        }
+    }
+    return NULL;
+}
+
 #if defined(__aarch64__) && defined(__clang__)
 static uint64_t hash_values(uint64_t hash, const void *x, size_t size)
 {
@@ -981,6 +1016,7 @@ char *run_tests()
     mu_run_test(test_get_speed_score);
     mu_run_test(test_speed_init_rejects_frame_below_one_block);
     mu_run_test(test_speed_chroma_init_rejects_144p);
+    mu_run_test(test_solver_columns_are_independent);
 #if defined(__aarch64__) && defined(__clang__)
     mu_run_test(test_speed_values_are_fixed);
 #endif
