@@ -364,6 +364,7 @@ if is_asm_enabled
           feature_src_dir + 'common/convolution_avx.c',
           feature_src_dir + 'x86/motion_avx2.c',
           feature_src_dir + 'x86/vif_avx2.c',
+          feature_src_dir + 'x86/vif_statistic_avx2.c',
           feature_src_dir + 'x86/adm_avx2.c',
           feature_src_dir + 'x86/cambi_avx2.c',
           feature_src_dir + 'x86/speed_avx2.c',

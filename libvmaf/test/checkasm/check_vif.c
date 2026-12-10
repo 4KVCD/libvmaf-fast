@@ -123,6 +123,27 @@ static const struct { unsigned w, h; } sizes[] = {
     { 173, 41 },
 };
 
+/* The statistic's widths: every number of columns left over by blocks of 16 */
+static const unsigned first_statistic_w = 16, last_statistic_w = 80;
+
+/* VMAF's gain limit, NEG's, and one between */
+static const double gain_limits[] = { DEFAULT_VIF_ENHN_GAIN_LIMIT, 1.0, 1.2 };
+
+/*
+ * Two samples: unrelated noise, or a dis with twice ref's contrast, whose gain
+ * the limits cut.
+ */
+static void random_samples(unsigned mask, int related, unsigned *ref,
+                           unsigned *dis)
+{
+    *ref = checkasm_rand_uint32() & mask;
+    *dis = checkasm_rand_uint32() & mask;
+    if (related) {
+        *ref >>= 1;
+        *dis = 2 * *ref + (*dis & 1);
+    }
+}
+
 static void check_vif_statistic_8(void)
 {
     checkasm_declare(void, struct VifPublicState *, float *, float *,
@@ -132,32 +153,39 @@ static void check_vif_statistic_8(void)
                               "vif_statistic_8"))
         return;
 
-    for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
-        const unsigned w = sizes[i].w, h = sizes[i].h;
-
-        VifPublicState s;
+    static VifPublicState s;
+    log_generate(s.log2_table);
+    for (unsigned w = first_statistic_w; w <= last_statistic_w; w++) {
+        const unsigned h = 17;
         if (vif_buffer_alloc(&s.buf, w, h, 8)) continue;
-        log_generate(s.log2_table);
-        s.vif_enhn_gain_limit = DEFAULT_VIF_ENHN_GAIN_LIMIT;
 
-        uint8_t *ref = s.buf.ref, *dis = s.buf.dis;
-        for (unsigned r = 0; r < h; r++)
-            for (unsigned c = 0; c < w; c++) {
-                ref[r * s.buf.stride + c] = (uint8_t) checkasm_rand_uint32();
-                dis[r * s.buf.stride + c] = (uint8_t) checkasm_rand_uint32();
+        for (int related = 0; related < 2; related++) {
+            uint8_t *ref = s.buf.ref, *dis = s.buf.dis;
+            for (unsigned r = 0; r < h; r++)
+                for (unsigned c = 0; c < w; c++) {
+                    unsigned x, y;
+                    random_samples(255, related, &x, &y);
+                    ref[r * s.buf.stride + c] = (uint8_t) x;
+                    dis[r * s.buf.stride + c] = (uint8_t) y;
+                }
+            pad_top_and_bottom(s.buf, h, vif_filter1d_width[0]);
+
+            for (size_t l = 0; l < sizeof(gain_limits) / sizeof(*gain_limits); l++) {
+                s.vif_enhn_gain_limit = gain_limits[l];
+                float num_c = 0, den_c = 0, num_a = 0, den_a = 0;
+                checkasm_call_ref(&s, &num_c, &den_c, w, h);
+                checkasm_call_new(&s, &num_a, &den_a, w, h);
+
+                if (num_c != num_a || den_c != den_a) {
+                    if (checkasm_fail())
+                        fprintf(stderr,
+                                "%ux%u related=%d limit=%g: expected {%f,%f}, "
+                                "got {%f,%f}\n",
+                                w, h, related, gain_limits[l], num_c, den_c,
+                                num_a, den_a);
+                }
             }
-        pad_top_and_bottom(s.buf, h, vif_filter1d_width[0]);
-
-        float num_c = 0, den_c = 0, num_a = 0, den_a = 0;
-        checkasm_call_ref(&s, &num_c, &den_c, w, h);
-        checkasm_call_new(&s, &num_a, &den_a, w, h);
-
-        if (num_c != num_a || den_c != den_a) {
-            if (checkasm_fail())
-                fprintf(stderr, "%ux%u: expected {%f,%f}, got {%f,%f}\n", w,
-                        h, num_c, den_c, num_a, den_a);
         }
-
         vif_buffer_free(&s.buf);
     }
 }
@@ -176,42 +204,46 @@ static void check_vif_statistic_16(void)
         { 10, 1 }, { 10, 2 }, { 10, 3 },
     };
 
-    for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
+    static VifPublicState s;
+    log_generate(s.log2_table);
+    for (unsigned w = first_statistic_w; w <= last_statistic_w; w++) {
+        const unsigned h = 17;
+        if (vif_buffer_alloc(&s.buf, w, h, 16)) continue;
+
         for (size_t j = 0; j < sizeof(configs) / sizeof(*configs); j++) {
-            const unsigned w = sizes[i].w, h = sizes[i].h;
             const int bpc = configs[j].bpc, scale = configs[j].scale;
+            const int related = w & 1;
 
-            VifPublicState s;
-            if (vif_buffer_alloc(&s.buf, w, h, bpc)) continue;
-            log_generate(s.log2_table);
-            s.vif_enhn_gain_limit = DEFAULT_VIF_ENHN_GAIN_LIMIT;
-
-            const uint16_t mask = (uint16_t) ((1 << bpc) - 1);
+            /* the scales after the first get samples of 16 bits */
+            const unsigned mask = scale ? 0xffff : (1u << bpc) - 1;
             uint16_t *ref = s.buf.ref, *dis = s.buf.dis;
             const ptrdiff_t stride = s.buf.stride / sizeof(uint16_t);
             for (unsigned r = 0; r < h; r++)
                 for (unsigned c = 0; c < w; c++) {
-                    ref[r * stride + c] =
-                        (uint16_t) checkasm_rand_uint32() & mask;
-                    dis[r * stride + c] =
-                        (uint16_t) checkasm_rand_uint32() & mask;
+                    unsigned x, y;
+                    random_samples(mask, related, &x, &y);
+                    ref[r * stride + c] = (uint16_t) x;
+                    dis[r * stride + c] = (uint16_t) y;
                 }
             pad_top_and_bottom(s.buf, h, vif_filter1d_width[scale]);
 
-            float num_c = 0, den_c = 0, num_a = 0, den_a = 0;
-            checkasm_call_ref(&s, &num_c, &den_c, w, h, bpc, scale);
-            checkasm_call_new(&s, &num_a, &den_a, w, h, bpc, scale);
+            for (size_t l = 0; l < sizeof(gain_limits) / sizeof(*gain_limits); l++) {
+                s.vif_enhn_gain_limit = gain_limits[l];
+                float num_c = 0, den_c = 0, num_a = 0, den_a = 0;
+                checkasm_call_ref(&s, &num_c, &den_c, w, h, bpc, scale);
+                checkasm_call_new(&s, &num_a, &den_a, w, h, bpc, scale);
 
-            if (num_c != num_a || den_c != den_a) {
-                if (checkasm_fail())
-                    fprintf(stderr,
-                            "%ux%u bpc=%d scale=%d: expected {%f,%f}, got "
-                            "{%f,%f}\n",
-                            w, h, bpc, scale, num_c, den_c, num_a, den_a);
+                if (num_c != num_a || den_c != den_a) {
+                    if (checkasm_fail())
+                        fprintf(stderr,
+                                "%ux%u bpc=%d scale=%d limit=%g: expected "
+                                "{%f,%f}, got {%f,%f}\n",
+                                w, h, bpc, scale, gain_limits[l], num_c, den_c,
+                                num_a, den_a);
+                }
             }
-
-            vif_buffer_free(&s.buf);
         }
+        vif_buffer_free(&s.buf);
     }
 }
 
