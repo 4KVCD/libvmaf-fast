@@ -25,6 +25,7 @@
 #include <string.h>
 #include <math.h>
 
+#include "config.h"
 #include "mem.h"
 #include "iqa/math_utils.h"
 #include "iqa/decimate.h"
@@ -62,13 +63,23 @@ static float g_gammas[] = { 0.0448f, 0.2856f, 0.3001f, 0.2363f, 0.1333f };
 
 /* libvmaf-fast: each scale's SSIM is calculated in stripes of this many
  * output rows, whose buffers stay in the CPU's caches: at 4K, 4.2 MB per
- * thread (stripe_scratch_floats) instead of six full-size pictures per
- * scale. The same sums in the
- * same order as one pass over the picture, so the same score. 24 rows was
- * the fastest at 4K with 24 threads (64 rows: 20.6 ms a frame, 32: 13.6, 24:
- * 12.3, 16: 12.7; Core Ultra 9 285K); a stripe filters the 10 rows it shares
- * with the next one again, which costs 4 % at 4K with one thread. */
+ * thread for 24 rows (stripe_scratch_floats) instead of six full-size
+ * pictures per scale. The same sums in the same order as one pass over the
+ * picture, so the same score. A stripe filters the 10 rows it shares with
+ * the next one again, so taller ones take less CPU time, until they leave
+ * the caches.
+ *
+ * x86: 24 rows was the fastest at 4K with 24 threads (64 rows: 20.6 ms a
+ * frame, 32: 13.6, 24: 12.3, 16: 12.7; Core Ultra 9 285K).
+ *
+ * Arm: an M1 Pro's caches hold taller ones. At 4K, one thread, 24 rows took
+ * 250 ms a frame, 48: 235, 64: 232, 96: 228; with 3 helpers 69.6, 66.6, 65.6
+ * and 65.6. 48 takes most of that for 2.9 MB more per thread. */
+#if ARCH_AARCH64
+#define STRIPE_ROWS 48
+#else
 #define STRIPE_ROWS 24
+#endif
 
 /* The input rows of one stripe. */
 #define STRIPE_IN_ROWS (STRIPE_ROWS + GAUSSIAN_LEN - 1)
