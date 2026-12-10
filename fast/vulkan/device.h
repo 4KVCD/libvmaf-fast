@@ -105,8 +105,8 @@ struct VulkanDevice {
     // The GPU has subgroup arithmetic (Vulkan 1.1's, optional): motion adds up its groups' distances with it
     // (motion_8w, _16w), as vif_fused its sums.
     bool subgroupSums = true;
-    // An Apple GPU with its subgroups of 32 lanes: CAMBI's pass made of them
-    // (shaders/cambi.slang's FRONT_LANES).
+    // An Apple GPU with its subgroups of 32 lanes: CAMBI's passes made of them
+    // (shaders/cambi.slang's FRONT_LANES, CVALUES_LANES).
     bool appleLanes = false;
     // The GPU reads 16-bit integers from storage buffers (storageBuffer16BitAccess and shaderInt16, both
     // enabled): VIF scale 0 reads 16-bit samples so (vif_fused_0_16s; Core Ultra 9 285K's iGPU, 4K: 7.63 -> 7.46

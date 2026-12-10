@@ -18,9 +18,9 @@
 //             sliding histograms hold for it -- and c_value_pixel, with the
 //             CPU's reciprocal table (its entries as written, not 1.0f/i)
 //   CVALUES_SLIDE  the same, the counts kept as the CPU keeps them
-//   FRONT_LANES  FRONT for a GPU whose subgroups have 32 lanes (Apple's): a
-//             tile of 32 columns is one subgroup, which needs no shared
-//             memory, atomics or barriers
+//   FRONT_LANES, CVALUES_LANES  FRONT and CVALUES_SLIDE for a GPU whose
+//             subgroups have 32 lanes (Apple's): a tile of 32 columns is one
+//             subgroup, which needs no shared memory, atomics or barriers
 //   HIST      a level of the radix select of spatial_pooling's top k: the
 //             c-values' bits are ordered as the floats are (all >= 0); the
 //             five scales in one dispatch (as SELECT and SUM); level 0 adds
@@ -628,6 +628,150 @@ void main(uint3 group : SV_GroupID)
     // A sample above the bit depth's: the frame fails.
     const uint bpc = pc[3];
     if (bpc > 8 && bpc < 16 && (WaveActiveBitOr(seen) >> bpc) != 0 && WaveIsFirstLane()) InterlockedOr(acc[2 * pc[5]], 1u);
+}
+
+#elif STAGE == 16  // CVALUES_LANES
+// CVALUES_SLIDE by one subgroup of 32 lanes, a tile of 32 columns and a band
+// of rows. Each lane keeps, in its own memory, the counts of the values in
+// its columns of those the tile's windows reach (a byte a value, at most
+// 2 * pad + 1 <= 65): the first of its own window, l, the last, l + 2 * pad,
+// and l + 32, which lane 0's window has too when pad > 16. A window's count
+// is then lane 0's, a sum of the lanes, plus a prefix sum of what each lane's
+// window gains and loses against the one before, two values at a time in
+// 16-bit halves (at most 65 * 65; a half below 0 on the way borrows from the
+// other and gives it back). On an M1 Pro the shared counts, atomics and
+// barriers of CVALUES_SLIDE took 4 to 6 times as long. For pads up to MAX_PAD.
+[[vk::binding(0, 0)]] StructuredBuffer<uint> image;  // filtered (MASKED)
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> cValues;
+[[vk::binding(2, 0)]] StructuredBuffer<float> reciprocal;
+// pc: w, h, pad, vltLuma, bandBase, bandSize, tvi[0..3] (+ num_diffs), weights[0..3], rows per workgroup
+#define NUM_DIFFS 4
+#define TILE 32
+#define VALUES 64         // the values counted at a time
+#define WORDS (VALUES / 4)
+#ifndef MAX_PAD
+#define MAX_PAD 32
+#endif
+#if 2 * MAX_PAD > TILE
+#define COLUMNS 3  // a lane's: l, l + 2 * pad and l + 32
+#else
+#define COLUMNS 2  // l and l + 2 * pad: no window reaches l + 32
+#endif
+
+// A pixel not counted (above every value: one compare tells).
+#define NONE 0x10000
+
+// The pixel's value less the band's base if it is masked and in the band (counted), else NONE.
+int compact_at(int x, int y)
+{
+    if (x < 0 || x >= int(pc[0]) || y < 0 || y >= int(pc[1])) return NONE;
+    const uint compact = image[y * int(pc[0]) + x] - MASKED - pc[4];
+    return compact < pc[5] ? int(compact) : NONE;
+}
+
+// `one` added to the count of a value, if it is among those from `first`, in a column's words.
+void count_value(inout uint counts[COLUMNS * WORDS], uint column, int compact, int first, uint one)
+{
+    const uint local = uint(compact - first);
+    if (local < VALUES) counts[column * WORDS + (local >> 2)] += one << ((local & 3u) * 8u);
+}
+
+// The lane's pixels of row y added to its columns' counts (one: 1), or taken away (-1).
+void count_row(inout uint counts[COLUMNS * WORDS], int x, int y, int pad, bool has1, int first, uint one)
+{
+    const int leaving = compact_at(x - pad, y), joining = compact_at(x + pad, y);
+    count_value(counts, 0, leaving, first, one);
+    count_value(counts, 1, joining, first, one);
+#if COLUMNS == 3
+    if (has1) count_value(counts, 2, compact_at(x - pad + TILE, y), first, one);
+#endif
+}
+
+// A word's four counts as 16-bit halves: the even values', the odd values'.
+uint2 halves(uint word)
+{
+    return uint2(word, word >> 8) & 0x00FF00FFu;
+}
+
+[shader("compute")]
+[numthreads(TILE, 1, 1)]
+void main(uint3 group : SV_GroupID)
+{
+    const int lane = int(WaveGetLaneIndex());
+    const int w = int(pc[0]), h = int(pc[1]), pad = int(pc[2]), bandBase = int(pc[4]);
+    const int x = int(group.x) * TILE + lane, y0 = int(group.y * pc[14]), y1 = min(y0 + int(pc[14]), h);
+    const bool has0 = lane < 2 * pad, has1 = lane + TILE < 2 * pad;  // lane 0's window has the lane's columns
+    int least = NONE;  // the tile's least value still to do
+    for (int y = y0; y < y1 && x < w; ++y) {
+        const int own = compact_at(x, y);
+        if (own == NONE) cValues[y * w + x] = 0;
+        least = min(least, own);
+    }
+    least = WaveActiveMin(least);
+    while (least != NONE) {
+        // The values least .. last, counted with those 4 below and above, from a
+        // whole word; the rows with pixels of them, which the window goes down.
+        const int first = ((least - NUM_DIFFS) >> 2) * 4, last = first + VALUES - 1 - NUM_DIFFS;
+        int next = NONE, ys = h, ye = -1;
+        for (int y = y0; y < y1 && x < w; ++y) {
+            const int own = compact_at(x, y);
+            if (own > last) {
+                next = min(next, own);
+            } else if (own >= least) {
+                ys = min(ys, y);
+                ye = y;
+            }
+        }
+        ys = WaveActiveMin(ys);
+        ye = WaveActiveMax(ye);
+        uint counts[COLUMNS * WORDS];
+        for (int i = 0; i < COLUMNS * WORDS; ++i) counts[i] = 0;
+        for (int y = ys - pad; y < ys + pad; ++y) count_row(counts, x, y, pad, has1, first, 1u);
+        for (int y = ys; y <= ye; ++y) {
+            count_row(counts, x, y + pad, pad, has1, first, 1u);
+            if (y > ys) count_row(counts, x, y - pad - 1, pad, has1, first, 0u - 1u);
+            const int own = x < w ? compact_at(x, y) : NONE;
+            const bool ours = own >= least && own <= last;
+            const int low = WaveActiveMin(ours ? own : NONE), high = WaveActiveMax(ours ? own : -1);
+            if (high < 0) continue;  // none of the row's (all lanes alike)
+            // The windows' counts, a word's four values at a time, of every
+            // value the row's pixels read; each lane keeps the three words
+            // with its own value's +- 4.
+            const int from = (own - NUM_DIFFS - first) >> 2;
+            uint2 kept[3] = { uint2(0, 0), uint2(0, 0), uint2(0, 0) };
+            for (int k = (low - NUM_DIFFS - first) >> 2; k <= (high + NUM_DIFFS - first) >> 2; ++k) {
+                const uint2 leaves = halves(counts[k]), joins = halves(counts[WORDS + k]);
+                uint2 window0 = has0 ? leaves : uint2(0, 0);
+#if COLUMNS == 3
+                window0 += halves(counts[2 * WORDS + k]);
+#endif
+                const uint2 window = WaveActiveSum(window0) + WavePrefixSum(joins - leaves) + joins;
+                const int at = k - from;
+                if (at >= 0 && at < 3) kept[at] = window;
+            }
+            if (ours) {
+                // The counts of its value + m, m from -4 to 4.
+                const uint shift = uint(own - first) & 3u;
+                uint near[2 * NUM_DIFFS + 1];
+                [unroll] for (uint m = 0; m < 2 * NUM_DIFFS + 1; ++m) {
+                    const uint at = m + shift;
+                    near[m] = (kept[at >> 2][at & 1u] >> ((at & 2u) * 8u)) & 0xFFFFu;
+                }
+                const int p0 = int(near[NUM_DIFFS]), value = own + bandBase + NUM_DIFFS;
+                float c = 0.0;
+                [unroll] for (int d = 0; d < NUM_DIFFS; ++d) {
+                    // (Values outside the band have no counts.)
+                    if (value <= int(pc[6 + d]) && value + d + 1 > int(pc[3])) {
+                        const int pm = int(max(near[NUM_DIFFS + d + 1], near[NUM_DIFFS - d - 1]));
+                        const float val = float(int(pc[10 + d]) * p0 * pm) * reciprocal[pm + p0];
+                        if (val > c) c = val;
+                    }
+                }
+                cValues[y * w + x] = asuint(c);
+            }
+        }
+        least = WaveActiveMin(next);
+    }
 }
 
 #elif STAGE == 8 || STAGE == 10  // HIST, SUM
