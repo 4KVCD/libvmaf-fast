@@ -29,7 +29,7 @@ struct Pipeline {
     // words that are its constants (`specIds`, a bit each: the SpecIds it
     // declares): passes that differ only in other words share a pipeline.
     bool specialized = false;
-    uint64_t specIds = 0;
+    uint32_t specIds = 0;
     std::vector<std::pair<std::vector<uint32_t>, VkPipeline>> versions;
     uint32_t readOnly = 0;  // the bindings it only reads (NonWritable), a bit each
 };
@@ -40,7 +40,7 @@ struct Pass {
     int shader;
     VkPipeline pipeline;  // the shader's, for this pass's push constants
     VkDescriptorSet set;
-    uint32_t constants[40];  // (HDR VMAF's colour step with its pairs: 33)
+    uint32_t constants[32];
     uint32_t constantBytes;
     uint32_t groups[3];
     // Its buffers, and its dependency level in its list: one more than the

@@ -99,8 +99,6 @@ vv::Tuning vv::Tuning::read()
     on("VV_RESIZE_2D", t.resize2d);
     on("VV_COLOUR_ACROSS", t.colourAcross);
     on("VV_NARROW_SCRATCH", t.narrowScratch);
-    if (const char *text = getenv("VV_COLOUR_DOWN"))
-        t.colourDown = strcmp(text, "0") != 0;
     if (const char *text = getenv("VV_COPY_THREADS"))
         t.copyThreads = (unsigned)std::clamp(atoi(text), 1, 16);
     if (const char *text = getenv("VV_SUBGROUP"))
@@ -314,16 +312,6 @@ void vv_context::choose_routes(const CreateFlags &f, const Tuning &tuning)
     // And scratch that holds only 16-bit samples kept two a word: the one
     // place to keep a word each.
     narrowScratch = tuning.narrowScratch;
-    // And the chroma's two resizes down made in the colour step's pass where
-    // the plan allows (convert.slang's STEP 6, 22 KB of shared memory a
-    // workgroup; with resize2d's pairs): the one place to choose them. Off
-    // on discrete GPUs: the RTX 3070's (driver 616.92) 4K conversion 5.11 ->
-    // 5.21 ms a pair with it (the colour step is memory-bound there, and the
-    // tiles' halo costs more than the 200 MB it saves). On on integrated
-    // ones, which share the CPU's memory: the Radeon 780M's 22.94 -> 22.67.
-    colourDown = resize2d
-                 && (tuning.colourDown >= 0 ? tuning.colourDown != 0
-                                            : properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     // vif_fused adds up its group's sums with subgroup arithmetic (Vulkan
     // 1.1's, optional): without it, VIF's two passes.
     vmaf.vifFused = tuning.vifFused && gpu.subgroupSums;
@@ -519,8 +507,7 @@ int vv_context::clear_buffers()
 BuildEnv vv_context::build_env()
 {
     return BuildEnv{ gpu, builder, slots, w, h, bpc, strideBytes, planeBytes, disOffset, skip, direct, split,
-                     pictures, shared, resize2d, colourAcross, narrowScratch, colourDown,
-                     sharedChroma, sharedChromaSpacing, sharedChromaStride,
+                     pictures, shared, resize2d, colourAcross, narrowScratch, sharedChroma, sharedChromaSpacing, sharedChromaStride,
                      picRef, picDis, acc, divTable, bandsRef, bandsDis, motion, scored,
                      [this](Buffer &target, const void *data, size_t bytes) { return upload(target, data, bytes); },
                      [this] { return compile_pipelines(); } };

@@ -226,163 +226,6 @@ std::vector<char> plan_pairs(const uint32_t *plan, const std::vector<char> &skip
     return first;
 }
 
-// The colour step and the float resizes of up to two of its planes as one
-// pass (convert.slang's STEP 6): where a colour step's plane p goes to
-// scratch that the next step to touch reads, that step being a float pair's
-// first (plan_pairs) that reads only it, and nothing reads it after; no step
-// between the colour step and the pair's second touches the pair's output;
-// the pairs of the planes so made have the same shape, sizes and filter
-// lefts; the colour step's other planes go to scratch that none of its
-// inputs read from a buffer is; and each CD_TW x CD_TH tile of the pairs'
-// output reaches at most CD_ROWS x CD_COLS of the colour step's samples (and
-// owns its part of them, conversion as convert.slang's reach()). Then the
-// pairs' steps have no pass of their own, and the colour step's plane p is
-// not written.
-constexpr uint32_t kColourTileW = 32, kColourTileH = 16, kColourRows = 32, kColourCols = 56;  // convert.slang's CD_*
-constexpr uint32_t kColourShared = (2 * kColourRows * kColourCols + 2 * 1024) * 4;  // its gColour and gMiddle
-
-struct ColourDown {
-    int colour = -1;
-    uint32_t first[3] = {}, second[3] = {};  // plane p's pair, by offset in the plan (0: none)
-    uint32_t planes = 0;                     // a bit a plane
-    std::vector<char> gone;                  // the pairs' steps
-};
-
-ColourDown plan_colour_down(const uint32_t *plan, const std::vector<char> &skip, const std::vector<char> &paired,
-                            const Upsample &up)
-{
-    const uint32_t steps = plan[VMAF_GPU_PLAN_H_STEP_COUNT];
-    auto stepAt = [&](uint32_t i) { return plan[VMAF_GPU_PLAN_H_STEPS] + i * VMAF_GPU_PLAN_STEP_WORDS; };
-    auto step = [&](uint32_t i) { return plan + stepAt(i); };
-    auto record = [&](uint32_t b) { return plan + plan[VMAF_GPU_PLAN_H_BUFFERS] + b * VMAF_GPU_PLAN_BUFFER_WORDS; };
-    auto touches = [&](uint32_t i, uint32_t b) {
-        const uint32_t *s = step(i);
-        for (uint32_t p = 0; p < s[VMAF_GPU_PLAN_S_PLANES]; ++p)
-            if (s[VMAF_GPU_PLAN_S_IN + p] == b || s[VMAF_GPU_PLAN_S_OUT + p] == b)
-                return true;
-        return false;
-    };
-    ColourDown none, cd;
-    for (uint32_t i = 0; i < steps; ++i)
-        if (step(i)[VMAF_GPU_PLAN_S_KIND] == VMAF_GPU_PLAN_COLOUR && !skip[i])
-            cd.colour = (int)i;
-    if (cd.colour < 0)
-        return none;
-    const uint32_t ci = (uint32_t)cd.colour;
-    const uint32_t *c = step(ci);
-    int model = -1;  // the first plane's pair: the others' match it
-    for (uint32_t p = 0; p < 3 && cd.planes != 3 && cd.planes != 5 && cd.planes != 6; ++p) {
-        const uint32_t out = c[VMAF_GPU_PLAN_S_OUT + p];
-        if (record(out)[VMAF_GPU_PLAN_B_KIND] != VMAF_GPU_PLAN_SCRATCH)
-            continue;
-        bool shared = false;  // (another plane's output too)
-        for (uint32_t q = 0; q < 3; ++q)
-            shared = shared || (q != p && c[VMAF_GPU_PLAN_S_OUT + q] == out);
-        uint32_t j = ci + 1;
-        while (j < steps && !touches(j, out))
-            ++j;
-        if (shared || j + 1 >= steps || !paired[j])
-            continue;
-        const uint32_t *a = step(j), *b = step(j + 1);
-        const uint32_t aKind = a[VMAF_GPU_PLAN_S_KIND];
-        if ((aKind != VMAF_GPU_PLAN_RESIZE_FLOAT_H && aKind != VMAF_GPU_PLAN_RESIZE_FLOAT_V)
-            || a[VMAF_GPU_PLAN_S_IN] != out || a[VMAF_GPU_PLAN_S_OUT] == out || b[VMAF_GPU_PLAN_S_OUT] == out
-            || a[VMAF_GPU_PLAN_S_IN_W] != c[VMAF_GPU_PLAN_S_OUT_W] || a[VMAF_GPU_PLAN_S_IN_H] != c[VMAF_GPU_PLAN_S_OUT_H])
-            continue;
-        // Nothing between touches the pair's output, and nothing after reads
-        // the plane before a step writes all of it. The pair's output is none
-        // of what the fused pass reads or writes otherwise: the colour step's
-        // inputs and outputs, and the rooms (plan_upsample keeps a room's
-        // buffer from writes only up to the colour step).
-        const uint32_t bOut = b[VMAF_GPU_PLAN_S_OUT];
-        bool clear = true;
-        for (uint32_t q = 0; q < 3; ++q)
-            clear = clear && bOut != c[VMAF_GPU_PLAN_S_IN + q] && bOut != c[VMAF_GPU_PLAN_S_OUT + q]
-                    && !(up.room[q].elements && up.room[q].buffer == (int)bOut);
-        for (uint32_t k = ci + 1; k < j && clear; ++k)
-            clear = !touches(k, bOut);
-        for (uint32_t k = j + 2; k < steps && clear; ++k) {
-            const uint32_t *s = step(k);
-            bool written = false;
-            for (uint32_t q = 0; q < s[VMAF_GPU_PLAN_S_PLANES]; ++q) {
-                clear = clear && s[VMAF_GPU_PLAN_S_IN + q] != out;
-                written = written || s[VMAF_GPU_PLAN_S_OUT + q] == out;
-            }
-            if (written) {
-                clear = clear && (uint64_t)s[VMAF_GPU_PLAN_S_OUT_W] * s[VMAF_GPU_PLAN_S_OUT_H]
-                                     >= (uint64_t)c[VMAF_GPU_PLAN_S_OUT_W] * c[VMAF_GPU_PLAN_S_OUT_H];
-                break;
-            }
-        }
-        if (!clear)
-            continue;
-        if (model >= 0) {
-            const uint32_t *ma = step((uint32_t)model), *mb = step((uint32_t)model + 1);
-            auto same = [&](const uint32_t *x, const uint32_t *y) {
-                const bool down = x[VMAF_GPU_PLAN_S_KIND] == VMAF_GPU_PLAN_RESIZE_FLOAT_V;
-                const uint32_t n = down ? x[VMAF_GPU_PLAN_S_OUT_H] : x[VMAF_GPU_PLAN_S_OUT_W];
-                if (x[VMAF_GPU_PLAN_S_KIND] != y[VMAF_GPU_PLAN_S_KIND] || x[VMAF_GPU_PLAN_S_FILTER_WIDTH] != y[VMAF_GPU_PLAN_S_FILTER_WIDTH]
-                    || x[VMAF_GPU_PLAN_S_READ] != y[VMAF_GPU_PLAN_S_READ] || x[VMAF_GPU_PLAN_S_WRITE] != y[VMAF_GPU_PLAN_S_WRITE]
-                    || x[VMAF_GPU_PLAN_S_IN_W] != y[VMAF_GPU_PLAN_S_IN_W] || x[VMAF_GPU_PLAN_S_IN_H] != y[VMAF_GPU_PLAN_S_IN_H]
-                    || x[VMAF_GPU_PLAN_S_OUT_W] != y[VMAF_GPU_PLAN_S_OUT_W] || x[VMAF_GPU_PLAN_S_OUT_H] != y[VMAF_GPU_PLAN_S_OUT_H])
-                    return false;
-                return memcmp(plan + x[VMAF_GPU_PLAN_S_TABLE], plan + y[VMAF_GPU_PLAN_S_TABLE], n * 4) == 0;
-            };
-            const uint32_t *mOut = record(mb[VMAF_GPU_PLAN_S_OUT]), *pOut = record(bOut);
-            if (!same(ma, a) || !same(mb, b) || mOut[VMAF_GPU_PLAN_B_KIND] != pOut[VMAF_GPU_PLAN_B_KIND]
-                || (mOut[VMAF_GPU_PLAN_B_PLANE] == 0) != (pOut[VMAF_GPU_PLAN_B_PLANE] == 0))  // (one place kind)
-                continue;
-        }
-        if (model < 0)
-            model = (int)j;
-        cd.first[p] = stepAt(j);
-        cd.second[p] = stepAt(j + 1);
-        cd.planes |= 1u << p;
-    }
-    if (!cd.planes)
-        return none;
-    // The other planes: to scratch, and not what the colour step reads from a buffer.
-    for (uint32_t p = 0; p < 3; ++p) {
-        if (cd.planes >> p & 1u)
-            continue;
-        const uint32_t out = c[VMAF_GPU_PLAN_S_OUT + p];
-        if (record(out)[VMAF_GPU_PLAN_B_KIND] != VMAF_GPU_PLAN_SCRATCH)
-            return none;
-        for (uint32_t q = 0; q < 3; ++q)
-            if (!up.down[q] && c[VMAF_GPU_PLAN_S_IN + q] == out)
-                return none;
-    }
-    // Every tile's reach, in rows (the down step's lefts) and columns.
-    const uint32_t *a = step((uint32_t)model), *b = step((uint32_t)model + 1);
-    const bool aDown = a[VMAF_GPU_PLAN_S_KIND] == VMAF_GPU_PLAN_RESIZE_FLOAT_V;
-    const uint32_t *downStep = aDown ? a : b, *acrossStep = aDown ? b : a;
-    auto fits = [&](const uint32_t *s, uint32_t n, uint32_t size, uint32_t tile, uint32_t most) {
-        const uint32_t *left = plan + s[VMAF_GPU_PLAN_S_TABLE];
-        const uint32_t fw = s[VMAF_GPU_PLAN_S_FILTER_WIDTH];
-        for (uint32_t k = 1; k < n; ++k)
-            if (left[k] < left[k - 1])
-                return false;
-        for (uint32_t t = 0; t < n; t += tile) {
-            const uint32_t end = std::min(t + tile, n);
-            const uint64_t own0 = t == 0 ? 0 : left[t], own1 = end == n ? size : left[end];
-            const uint64_t lo = std::min<uint64_t>(own0, left[t]), hi = std::max<uint64_t>(own1, (uint64_t)left[end - 1] + fw);
-            if (own1 < own0 || hi - lo > most)
-                return false;
-        }
-        return true;
-    };
-    if (!fits(downStep, b[VMAF_GPU_PLAN_S_OUT_H], c[VMAF_GPU_PLAN_S_OUT_H], kColourTileH, kColourRows)
-        || !fits(acrossStep, b[VMAF_GPU_PLAN_S_OUT_W], c[VMAF_GPU_PLAN_S_OUT_W], kColourTileW, kColourCols))
-        return none;
-    cd.gone.assign(steps, 0);
-    for (uint32_t p = 0; p < 3; ++p)
-        if (cd.planes >> p & 1u) {
-            const uint32_t j = (cd.first[p] - plan[VMAF_GPU_PLAN_H_STEPS]) / VMAF_GPU_PLAN_STEP_WORDS;
-            cd.gone[j] = cd.gone[j + 1] = 1;
-        }
-    return cd;
-}
-
 // A side's plan checked, step by step, so that the shaders read and write
 // only inside their buffers whatever the words (a read past a buffer's end
 // can reset the GPU), and kept.
@@ -527,7 +370,6 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
     const uint32_t downAt = (uint32_t)c.words.size();
     c.words.insert(c.words.end(), up.down, up.down + 3);
     c.words.insert(c.words.end(), acrossAt, acrossAt + 3);
-    c.words.insert(c.words.end(), 6, 0u);  // STEP 6's pairs (plan_colour_down, below)
     const bool upsample = rooms || acrossHere;
     // The resizes made two as one pass (plan_pairs): the first's step left
     // out, made in the second's pass (push constant `vertical` the second's
@@ -536,17 +378,6 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
     const uint32_t steps = c.words[VMAF_GPU_PLAN_H_STEP_COUNT];
     const std::vector<char> skip = upsample ? up.skip : std::vector<char>(steps, 0);
     const std::vector<char> paired = env.resize2d ? plan_pairs(c.words.data(), skip) : std::vector<char>(steps, 0);
-    // And the colour step with the float pairs of up to two of its planes
-    // (plan_colour_down): those pairs' steps have no pass, and the colour
-    // step's pass (push constant `vertical` = downAt, as with rooms) finds
-    // plane p's first and second step at downAt + 6 + p and + 9 + p (after the across steps' offsets).
-    const ColourDown cd = env.resize2d && env.colourDown && gpu.properties.limits.maxComputeSharedMemorySize >= kColourShared
-                              ? plan_colour_down(c.words.data(), skip, paired, up) : ColourDown{};
-    for (uint32_t p = 0; p < 3; ++p) {
-        c.words[downAt + 6 + p] = cd.first[p];
-        c.words[downAt + 9 + p] = cd.second[p];
-    }
-    auto gone = [&](uint32_t i) { return !cd.gone.empty() && cd.gone[i]; };
     std::vector<char> touched(buffers, 0);
     for (uint32_t i = 0; i < steps; ++i) {
         if (skip[i])
@@ -557,14 +388,11 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
             // (a pair's second reads the first's samples from shared memory,
             // and the first writes them there; a colour step's plane made
             // from a room keeps its buffer, which the shader still names; the
-            // across steps made in the colour step are skipped and write none;
-            // a pair made in the colour step's pass reads the colour step's
-            // samples from shared memory, which it does not write)
-            const bool reads = !(i > 0 && paired[i - 1]) && !gone(i);
-            const bool writes = !paired[i] && !((int)i == cd.colour && (cd.planes >> p & 1u));
+            // across steps made in the colour step are skipped and write none)
+            const bool reads = !(i > 0 && paired[i - 1]);
             if (reads && in < buffers)
                 touched[in] = 1;
-            if (writes && out < buffers)
+            if (!paired[i] && out < buffers)
                 touched[out] = 1;
         }
     }
@@ -595,26 +423,6 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
                 const bool words = kind == VMAF_GPU_PLAN_RESIZE_INT16_H || kind == VMAF_GPU_PLAN_RESIZE_INT16_V
                                    || s[VMAF_GPU_PLAN_S_WRITE + 4 * p] == VMAF_GPU_PLAN_WRITE_F2W;
                 if (out < buffers && (!words || s[VMAF_GPU_PLAN_S_OUT_W] % 2 != 0))
-                    narrow[out] = 0;
-            }
-        }
-        // STEP 6 writes the colour step's other planes a sample at a time
-        // (each tile its own part, whose edges may split a word): a word each.
-        if (cd.planes) {
-            const uint32_t *s = c.words.data() + c.words[VMAF_GPU_PLAN_H_STEPS] + (uint32_t)cd.colour * VMAF_GPU_PLAN_STEP_WORDS;
-            for (uint32_t p = 0; p < s[VMAF_GPU_PLAN_S_PLANES]; ++p)
-                if (!(cd.planes >> p & 1u) && s[VMAF_GPU_PLAN_S_OUT + p] < buffers)
-                    narrow[s[VMAF_GPU_PLAN_S_OUT + p]] = 0;
-            // And the pairs' outputs take one place kind (CD_B_OUT_WHERE, the
-            // first plane's): both narrow or neither.
-            bool all = true;
-            for (uint32_t p = 0; p < 3; ++p) {
-                const uint32_t out = cd.second[p] ? c.words[cd.second[p] + VMAF_GPU_PLAN_S_OUT] : buffers;
-                all = all && (out >= buffers || narrow[out]);
-            }
-            for (uint32_t p = 0; p < 3 && !all; ++p) {
-                const uint32_t out = cd.second[p] ? c.words[cd.second[p] + VMAF_GPU_PLAN_S_OUT] : buffers;
-                if (out < buffers)
                     narrow[out] = 0;
             }
         }
@@ -673,17 +481,15 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
         return error;
     Buffer *luma = side ? &picDis : &picRef;
     for (uint32_t i = 0; i < steps; ++i) {
-        if (skip[i] || paired[i] || gone(i))
+        if (skip[i] || paired[i])
             continue;
         const uint32_t at = plan[VMAF_GPU_PLAN_H_STEPS] + i * VMAF_GPU_PLAN_STEP_WORDS;
         const uint32_t kind = plan[at + VMAF_GPU_PLAN_S_KIND];
-        const bool fused = (int)i == cd.colour && cd.planes;
-        const bool withDown = kind == VMAF_GPU_PLAN_COLOUR && (upsample || fused);
+        const bool withDown = kind == VMAF_GPU_PLAN_COLOUR && upsample;
         const bool second = i > 0 && paired[i - 1];
         const uint32_t firstAt = at - VMAF_GPU_PLAN_STEP_WORDS;
         const int shader = second ? (kind <= VMAF_GPU_PLAN_RESIZE_FLOAT_V ? kShader_convert_resize2d_float
                                                                           : kShader_convert_resize2d_int16)
-                           : fused ? kShader_convert_colour_down
                            : withDown ? kShader_convert_colour_up
                            : kind == VMAF_GPU_PLAN_COLOUR ? kShader_convert_colour
                            : kind == VMAF_GPU_PLAN_CONVERT ? kShader_convert_samples
@@ -729,16 +535,6 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
                 if (acrossAt[p])
                     across |= (plan[acrossAt[p] + VMAF_GPU_PLAN_S_FILTER_WIDTH] | plan[acrossAt[p] + VMAF_GPU_PLAN_S_READ] << 7) << (9 * p);
             constants.push_back(across);
-            if (fused) {  // the pairs' shape, convert.slang's CD_SHAPE (the first such plane's: the others' match it)
-                const uint32_t q = cd.planes & 1u ? 0 : cd.planes & 2u ? 1 : 2;
-                const uint32_t *pa = plan + cd.first[q], *pb = plan + cd.second[q];
-                constants.push_back(pa[VMAF_GPU_PLAN_S_FILTER_WIDTH]
-                                    | (uint32_t)(pa[VMAF_GPU_PLAN_S_KIND] == VMAF_GPU_PLAN_RESIZE_FLOAT_V) << 7
-                                    | pa[VMAF_GPU_PLAN_S_READ] << 8 | pa[VMAF_GPU_PLAN_S_WRITE] << 10
-                                    | pb[VMAF_GPU_PLAN_S_FILTER_WIDTH] << 12 | pb[VMAF_GPU_PLAN_S_READ] << 19
-                                    | pb[VMAF_GPU_PLAN_S_WRITE] << 21 | where(pb[VMAF_GPU_PLAN_S_OUT]) << 23
-                                    | cd.planes << 26);  // (where: 3 bits)
-            }
         } else if (kind == VMAF_GPU_PLAN_CONVERT) {
             constants.insert(constants.end(), { s[VMAF_GPU_PLAN_S_READ], s[VMAF_GPU_PLAN_S_WRITE],
                                                 where(s[VMAF_GPU_PLAN_S_IN]), where(s[VMAF_GPU_PLAN_S_OUT]) });
@@ -747,32 +543,23 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
                                                 s[VMAF_GPU_PLAN_S_WRITE], where(s[VMAF_GPU_PLAN_S_IN]),
                                                 where(s[VMAF_GPU_PLAN_S_OUT]) });
         }
+        const uint32_t outW = plan[at + VMAF_GPU_PLAN_S_OUT_W], outH = plan[at + VMAF_GPU_PLAN_S_OUT_H];
         // A thread makes two samples of a row (convert.slang's 16 x 8 groups;
-        // a pair's, of a 32 x 32 tile; with the colour step's pairs, of a
-        // CD_TW x CD_TH tile of their output).
-        const uint32_t sized = fused ? cd.second[cd.planes & 1u ? 0 : cd.planes & 2u ? 1 : 2] : at;
-        const uint32_t outW = plan[sized + VMAF_GPU_PLAN_S_OUT_W], outH = plan[sized + VMAF_GPU_PLAN_S_OUT_H];
+        // a pair's, of a 32 x 32 tile).
         Buffer *chroma = speed.on ? &speed.slotParts[0].speedChroma : &convertChroma;
         if (int error = builder.add(c.passes, shader, { &c.tables, &convertSource, &c.scratch, luma, chroma },
                                     constants.data(), (uint32_t)constants.size() * 4,
-                                    fused ? groups((int)outW, (int)kColourTileW)
-                                    : second ? groups((int)outW, (int)kTile) : groups((int)(outW + 1) / 2, 16),
-                                    fused ? groups((int)outH, (int)kColourTileH)
-                                    : second ? groups((int)outH, (int)kTile) : groups((int)outH, 8)))
+                                    second ? groups((int)outW, (int)kTile) : groups((int)(outW + 1) / 2, 16),
+                                    second ? groups((int)outH, (int)kTile) : groups((int)outH, 8)))
             return error;
-        // SpEED's chroma is the slot's own: a set a slot for a step that
-        // writes it (the colour step's pass, its pairs' outputs too).
+        // SpEED's chroma is the slot's own: a set a slot for a step that writes it.
         bool writesChroma = false;
-        auto chroma_out = [&](uint32_t b) {
-            if (b >= buffers)
-                return false;
-            const uint32_t *out = plan + plan[VMAF_GPU_PLAN_H_BUFFERS] + b * VMAF_GPU_PLAN_BUFFER_WORDS;
-            return out[VMAF_GPU_PLAN_B_KIND] == VMAF_GPU_PLAN_TARGET && out[VMAF_GPU_PLAN_B_PLANE] != 0;
-        };
         for (uint32_t p = 0; p < plan[at + VMAF_GPU_PLAN_S_PLANES]; ++p) {
-            writesChroma = writesChroma || chroma_out(plan[at + VMAF_GPU_PLAN_S_OUT + p]);
-            if (fused && (cd.planes >> p & 1u))
-                writesChroma = writesChroma || chroma_out(plan[cd.second[p] + VMAF_GPU_PLAN_S_OUT]);
+            if (plan[at + VMAF_GPU_PLAN_S_OUT + p] >= buffers)
+                continue;
+            const uint32_t *out = plan + plan[VMAF_GPU_PLAN_H_BUFFERS]
+                                  + plan[at + VMAF_GPU_PLAN_S_OUT + p] * VMAF_GPU_PLAN_BUFFER_WORDS;
+            writesChroma = writesChroma || (out[VMAF_GPU_PLAN_B_KIND] == VMAF_GPU_PLAN_TARGET && out[VMAF_GPU_PLAN_B_PLANE]);
         }
         if (speed.on && writesChroma) {
             if (int error = builder.per_slot(c.passes, slots, [&](Slot &slot) {
