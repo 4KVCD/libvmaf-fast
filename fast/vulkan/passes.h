@@ -121,6 +121,8 @@ public:
     template <typename Slots, typename F> int per_slot(std::vector<Pass> &list, Slots &slots, F bound);
     VkDescriptorSet descriptor_set(int shader, const std::vector<Bound> &bound);
 
+    // How many passes add was asked for (vv_context::made).
+    unsigned passesMade = 0;
     // The buffers whose sharing orders no passes (shares): the pictures and
     // the division and logarithm tables, which passes only read, and acc,
     // which they only add to atomically (acc_add64).

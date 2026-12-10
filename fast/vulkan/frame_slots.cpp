@@ -100,6 +100,8 @@ void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlots], unsi
 // then scores what was written.
 int vv_context::staging(uint8_t **ref, uint8_t **dis)
 {
+    if (int error = ended())
+        return error;
     if (failed)
         return fail(-5, "the GPU failed on an earlier frame");
     Slot &slot = slots[nextSlot];

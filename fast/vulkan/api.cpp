@@ -55,6 +55,8 @@ int vv_context::pictures_mode()
 
 int vv_context::export_part(int slot, int part, void **handle, uint64_t *bytes)
 {
+    if (int error = ended())
+        return error;
     if (!shared || slot < 0 || slot >= (int)slots.size() || part < 0
         || part > (split ? 1 : 0))
         return fail(-3, "no such shared buffer");
@@ -102,6 +104,8 @@ int vv_context::cambi_scores(double *out, unsigned frames)
 
 int vv_context::test_fill_slot(int slot, const uint8_t *reference, const uint8_t *distorted)
 {
+    if (int error = ended())
+        return error;
     if (!shared || slot < 0 || slot >= (int)slots.size())
         return fail(-3, "no such shared buffer");
     if (pictures)  // (the staging buffers are then a few bytes)
@@ -127,6 +131,8 @@ int vv_context::convert_source(int side, int plane, uint64_t *offset, uint32_t *
 
 int vv_context::chroma_staging(uint8_t **planes, uint32_t *stride)
 {
+    if (int error = ended())
+        return error;
     if (!speed.on)
         return fail(-3, "SpEED is not calculated in this context");
     if (!pending)
@@ -147,6 +153,8 @@ int vv_context::chroma_staging(uint8_t **planes, uint32_t *stride)
 
 int vv_context::shared_host_plane(int which, uint8_t **plane, uint32_t *stride)
 {
+    if (int error = ended())
+        return error;
     if (!shared)
         return fail(-3, "this context takes its frames from host memory (vv_staging)");
     if (which != 0 && which != 1)
@@ -271,6 +279,8 @@ const char *vv_context::device_name()
 
 int vv_context::read_buffer(int which, void *out, uint64_t bytes)
 {
+    if (int error = ended())
+        return error;
     VmafFeatures &m = vmaf;
     Buffer *all[] = { &m.admR, &m.admA, &m.admF, &bandsRef[0], &bandsDis[0],
                       &bandsRef[1], &bandsDis[1], &m.vifTmp, &divTable,

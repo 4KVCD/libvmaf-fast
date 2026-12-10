@@ -12,6 +12,8 @@
 
 int vv_context::commit(bool score)
 {
+    if (int error = ended())
+        return error;
     if (!pending)
         return fail(-3, "no frame was started");
     if (pictures && pending->pictureRef < 0)  // (its staging buffer has no planes: a few bytes)

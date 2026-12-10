@@ -29,6 +29,7 @@ checkasm_sources = [
     '../../src/log.c',
     '../../src/predict.c',
     '../../src/metadata_handler.c',
+    '../../src/parallel.c',
 ]
 
 checkasm = executable('checkasm',
