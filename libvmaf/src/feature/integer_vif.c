@@ -657,12 +657,23 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     }
 #if HAVE_AVX512
     if (flags & VMAF_X86_CPU_FLAG_AVX512) {
-        s->subsample_rd_8 = vif_subsample_rd_8_avx512;
-        s->subsample_rd_16 = vif_subsample_rd_16_avx512;
+        /*
+         * libvmaf-fast: downsampling and two gain limits stay AVX2, which is
+         * faster. AVX-512's time as a multiple of AVX2's at 3840x2160, scale 0,
+         * on four CPUs of two makers:
+         *   downsampling,     8 bits   1.35  1.68  1.34  1.56
+         *                    10 bits   1.09  1.62  1.25  1.28
+         *   two gain limits,  8 bits   1.28  1.88  1.97  1.84
+         *                    10 bits   1.50  2.24  2.22  2.06
+         *   one gain limit,   8 bits   0.73  0.99  1.02  0.96
+         *                    10 bits   0.82  1.21  1.13  1.08
+         * The AVX2 statistic multiplies in 16 bits (vif_statistic_avx2.c) and
+         * takes two limits at once; this one multiplies in 32 and 64 bits and
+         * runs once for each. With one limit no choice is the faster one on all
+         * four: AVX-512 stays, so that none gets slower than it was.
+         */
         s->vif_statistic_8 = vif_statistic_8_avx512;
         s->vif_statistic_16 = vif_statistic_16_avx512;
-        s->vif_statistic_8_two_limits = NULL;
-        s->vif_statistic_16_two_limits = NULL;
     }
 #endif
 #elif ARCH_AARCH64

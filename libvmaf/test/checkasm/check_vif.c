@@ -132,11 +132,7 @@ static subsample_rd_8_fn get_subsample_rd_8(unsigned cpu_flags)
     subsample_rd_8_fn fn = subsample_rd_8;
 #if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
-        fn = vif_subsample_rd_8_avx2;
-#if HAVE_AVX512
-    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512)
-        fn = vif_subsample_rd_8_avx512;
-#endif
+        fn = vif_subsample_rd_8_avx2;  /* with AVX-512 too: integer_vif.c, init() */
 #elif ARCH_AARCH64
     if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
         fn = vif_subsample_rd_8_neon;
@@ -149,11 +145,7 @@ static subsample_rd_16_fn get_subsample_rd_16(unsigned cpu_flags)
     subsample_rd_16_fn fn = subsample_rd_16;
 #if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
-        fn = vif_subsample_rd_16_avx2;
-#if HAVE_AVX512
-    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512)
-        fn = vif_subsample_rd_16_avx512;
-#endif
+        fn = vif_subsample_rd_16_avx2;  /* with AVX-512 too: integer_vif.c, init() */
 #elif ARCH_AARCH64
     if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
         fn = vif_subsample_rd_16_neon;

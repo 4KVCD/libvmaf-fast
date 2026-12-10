@@ -20,8 +20,10 @@
  * VIF's statistic of one scale, equal to vif_statistic_8 and vif_statistic_16
  * (integer_vif.c) to the last bit, for samples within the picture's bit depth.
  * If some are above it (junk in the high bits of a 10-bit file, say), the means
- * of scale 0 do not fit 16 bits: they are cut to those here, not in C, and the
- * scores differ. Nothing outside the buffers and the table is read even then.
+ * of scale 0 do not fit 16 bits and are cut to those, here as in C. What is made
+ * of them can take the logarithm of a number above 2^31, which C holds in 64 bits
+ * and this code does not: then the scores differ. Nothing outside the buffers and
+ * the table is read even then.
  *
  * Those filter x, y, x*x, y*y and x*y with up to 17 taps, down and then across,
  * in 32 and 64 bits. Here nearly every multiplication is a vpmaddwd: two taps
