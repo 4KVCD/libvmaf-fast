@@ -15,6 +15,8 @@ int vv_context::next_staging(uint8_t **reference, uint8_t **distorted, uint32_t 
         return fail(-3, "this context takes its frames from GPU memory");
     if (conversion.on)
         return fail(-3, "this context converts its pictures: they go in with vv_submit_v1");
+    if (chromaOnly)
+        return fail(-3, "this context takes no luma (flag bit 4): its frames go in with vv_submit_v1");
     return staging(reference, distorted);
 }
 
@@ -110,6 +112,8 @@ int vv_context::test_fill_slot(int slot, const uint8_t *reference, const uint8_t
         return fail(-3, "no such shared buffer");
     if (pictures)  // (the staging buffers are then a few bytes)
         return fail(-3, "this context reads the pictures where a decoder left them (vv_pictures)");
+    if (chromaOnly)
+        return fail(-3, "this context takes no luma (flag bit 4)");
     std::vector<uint8_t> planes((size_t)disOffset + planeBytes);
     memcpy(planes.data(), reference, planeBytes);
     memcpy(planes.data() + disOffset, distorted, planeBytes);
@@ -182,6 +186,8 @@ int vv_context::shared_host_plane(int which, uint8_t **plane, uint32_t *stride)
         return fail(-3, "this context reads the pictures where a decoder left them (vv_pictures)");
     if (conversion.on)
         return fail(-3, "this context converts its pictures: a decoder writes them (vv_convert_source)");
+    if (chromaOnly)
+        return fail(-3, "this context takes no luma (flag bit 4)");
     Slot &slot = *pending;
     if (!slot.hostPlane[which].mapped) {  // made at its first use: most pairs never need it
         if (int error = gpu.create_buffer(slot.hostPlane[which], planeBytes, Memory::upload))

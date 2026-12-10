@@ -295,7 +295,7 @@ int VulkanDevice::allocate(Buffer &buffer, VkDeviceSize size, Memory memory)
 {
     const bool hostVisible = memory == Memory::readback || memory == Memory::upload;
     const bool exported = memory == Memory::exported;
-    buffer.size = (size + 3) & ~VkDeviceSize(3);
+    buffer.size = std::max<VkDeviceSize>((size + 3) & ~VkDeviceSize(3), 4);  // (Vulkan makes no empty buffer)
     VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     VkExternalMemoryBufferCreateInfo external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
     external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;

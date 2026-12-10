@@ -74,6 +74,8 @@ int vv_context::start_metric(const char *name, unsigned planes, const double *op
             return fail(-3, title + " is started once, before the first frame");
         if (planes > 7 || !(metric.sets & on(planes)))
             return fail(-3, title + " is not calculated on these planes");
+        if (chromaOnly && (planes & 1))
+            return fail(-3, title + " reads the luma, which this context leaves out (flag bit 4)");
         if (count != metric.options || (metric.options && !options))
             return fail(-3, title + " takes " + std::to_string(metric.options) + " options");
         const int error = (this->*metric.start)(planes, options);

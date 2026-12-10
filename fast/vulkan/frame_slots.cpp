@@ -118,15 +118,12 @@ int vv_context::staging(uint8_t **ref, uint8_t **dis)
     Slot &slot = slots[nextSlot];
     if (int error = collect(slot))
         return error;
-    if (v1 && direct) {
-        // VMAF v1's frames after the slot's last read its reference as their
-        // previous one (motion): they are done too before it is written again.
-        // (VMAF v0.6.1's motion keeps its own blur.)
-        const size_t lag = vmafV1.motion_lag();
-        for (size_t k = 1; k <= lag; ++k) {
-            if (int error = collect(slots[(nextSlot + k) % slots.size()]))
-                return error;
-        }
+    // VMAF v1's frames after the slot's last read its reference as their
+    // previous one (motion): they are done too before it is written again.
+    // (VMAF v0.6.1's motion keeps its own blur.)
+    for (size_t k = 1, lag = reference_lag(); k <= lag; ++k) {
+        if (int error = collect(slots[(nextSlot + k) % slots.size()]))
+            return error;
     }
     if (pictures)  // given by vv_pictures before the frame's commit (which refuses it without)
         slot.pictureRef = slot.pictureDis = slot.picturePrev = -1;
@@ -225,6 +222,8 @@ int vv_context::submit(const uint8_t *ref, ptrdiff_t refStride, const uint8_t *d
         return fail(-3, "this context converts its pictures: they go in with vv_submit_v1");
     if (vmafPlanes.reads_chroma())  // (vv_submit has no chroma to copy)
         return fail(-3, "VMAF on Cb and Cr takes the chroma too: the frames go in with vv_submit_v1");
+    if (chromaOnly)
+        return fail(-3, "this context takes no luma (flag bit 4): its frames go in with vv_submit_v1");
     if (int error = staging(&targets[0], &targets[1]))
         return error;
     const double copyBegun = profiler.cpu_start();
@@ -233,20 +232,22 @@ int vv_context::submit(const uint8_t *ref, ptrdiff_t refStride, const uint8_t *d
     job.count = 0;
     if (reference_read())
         job.planes[job.count++] = { targets[0], strideBytes, ref, refStride, rowBytes, (uint32_t)h };
-    if (score)
+    if (score && distorted_read())
         job.planes[job.count++] = { targets[1], strideBytes, dis, disStride, rowBytes, (uint32_t)h };
     copier.run();
     profiler.cpu_add(Profiler::kCpuCopy, copyBegun);
     return commit(score);
 }
 
-// VMAF v1's way in with the chroma planes, which SpEED reads: planes and
-// strides of the reference's Y, U and V and the distorted's.
+// VMAF v1's way in with the chroma planes: planes and strides of the
+// reference's Y, U and V and the distorted's. A plane no metric reads is not
+// looked at.
 int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t strides[6], bool score)
 {
     if (shared)
         return fail(-3, "this context takes its frames from GPU memory");
-    if (!planes[0] || (score && !planes[3]))
+    const bool copied[2] = { reference_read(), score && distorted_read() };
+    if ((copied[0] && !planes[0]) || (copied[1] && !planes[3]))
         return fail(-3, "a frame needs its reference picture, a scored one its distorted one too");
     for (int plane : { 1, 2, 4, 5 }) {
         // (VMAF on Cb or Cr: the reference's every frame, its motion)
@@ -287,11 +288,11 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
                                             c.planeH[p] };
         }
     } else {
-        job.planes[job.count++] = { targets[0], strideBytes, planes[0], strides[0], (size_t)w * sampleBytes,
-                                    (uint32_t)h };
-        if (score)
-            job.planes[job.count++] = { targets[1], strideBytes, planes[3], strides[3], (size_t)w * sampleBytes,
-                                        (uint32_t)h };
+        for (int side = 0; side < 2; ++side) {
+            if (copied[side])
+                job.planes[job.count++] = { targets[side], strideBytes, planes[3 * side], strides[3 * side],
+                                            (size_t)w * sampleBytes, (uint32_t)h };
+        }
     }
     if (speed.on && score && !conversion.on) {
         const SpeedFeature &s = speed;

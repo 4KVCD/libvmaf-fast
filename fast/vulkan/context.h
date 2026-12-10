@@ -140,27 +140,27 @@ struct vv_context {
         return chroma_in_staging() ? Bound(&slot.staging, sharedChroma, 4ull * sharedChromaSpacing)
                                    : Bound(&chroma.ciedeChroma[(size_t)(&slot - slots.data())]);
     }
-    // CIEDE2000's and MS-SSIM's passes read the luma from the slots' staging
-    // where that is the GPU's own memory (an integrated GPU, barFrames) and
-    // nothing else reads the pictures (flag bits 16 and 18): no copy into
-    // picRef and picDis for passes that read each sample a few times.
-    bool luma_from_staging() const { return !direct && (skip & 5) == 5 && (gpu.integratedGpu || barFrames); }
-    // VMAF v1's copy of the frames into picRef and picDis: whether a pass reads them
-    bool pictures_copied() const
-    {
-        return !(v1 && (skip & 5) == 5 && !cambi.on && !speed.on
-                 && (!(ciede.on || msSsim.planes || (vmafPlanes.mask & 1)) || luma_from_staging()));
-    }
-    // Whether a pass reads the reference picture. VMAF v1 without motion and
-    // ADM (flag bits 16 and 18), SpEED, CIEDE2000 and MS-SSIM -- a context for
-    // CAMBI alone -- reads only the distorted one: submit leaves the reference's
-    // plane out of the staging buffer and commit out of picRef: half of what
-    // the CPU copied for each pair, and one of the GPU's two copies.
+    // The luma planes a frame's passes read: both, or the distorted one alone (CAMBI), or neither (SpEED and VMAF on
+    // Cb and Cr read the chroma): submit leaves a plane nobody reads out of the staging buffer, and commit out of
+    // picRef and picDis.
     bool reference_read() const
     {
-        return !(v1 && !direct && !shared && !conversion.on && (skip & 5) == 5 && !speed.on && !ciede.on
-                 && !msSsim.planes && !(vmafPlanes.mask & 1));  // (VMAF on Cb and Cr: the chroma's copies)
+        return !v1 || (skip & 5) != 5 || conversion.on || ciede.on || msSsim.planes || (vmafPlanes.mask & 1);
     }
+    bool distorted_read() const { return reference_read() || cambi.on; }
+    // The passes of CIEDE2000, MS-SSIM and VMAF on Y read the luma from the slots' staging where that is the GPU's
+    // own memory (an integrated GPU, barFrames) and VMAF v1's motion and ADM are off (flag bits 16 and 18): no copy
+    // into picRef and picDis for passes that read each sample a few times. (CAMBI reads picDis.)
+    bool luma_from_staging() const
+    {
+        return v1 && !direct && (skip & 5) == 5 && (gpu.integratedGpu || barFrames);
+    }
+    // A context for the chroma alone (flag bit 4): no room for the luma in the slots, picRef and picDis (for 4K
+    // 10-bit frames from a decoder, 100 MB of GPU memory), and no metric that reads it (start_metric).
+    bool chromaOnly = false;
+    // The frames after a slot's that still read its reference, as their previous one: VMAF v1's motion, where it
+    // reads the frames in their slots (and a decoder's textures, which its barriers name in the frame after).
+    size_t reference_lag() const { return v1 && direct && (pictures || !(skip & 1)) ? vmafV1.motion_lag() : 0; }
 
     // The HDR models' picture conversion on the GPU (vv_v1_convert): the
     // context's checks, then the conversion's set-up; test_convert waits for

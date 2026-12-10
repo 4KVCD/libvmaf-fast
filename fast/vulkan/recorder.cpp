@@ -101,11 +101,12 @@ void vv_context::record_inputs(const Recording &r)
     const DeviceApi &vk = r.vk;
     Slot &slot = r.slot;
     // (converting: the conversion writes them, after the barrier below)
-    if (!direct && !conversion.on && pictures_copied()) {
+    if (!direct && !conversion.on) {
         VkBufferCopy copy = { 0, 0, planeBytes };
-        if (reference_read())
+        const bool both = reference_read() && !luma_from_staging();
+        if (both)
             vk.vkCmdCopyBuffer(r.cb, slot.staging.buffer, picRef.buffer, 1, &copy);
-        if (r.score) {
+        if (r.score && (both || cambi.on)) {
             copy.srcOffset = disOffset;
             vk.vkCmdCopyBuffer(r.cb, dis_buffer(slot).buffer, picDis.buffer, 1, &copy);
         }

@@ -54,6 +54,8 @@ def _bind(lib):
     bind("vv_v1_speed", [handle, _double_p])
     bind("vv_v1_speed_scores", [handle, _double_p, ctypes.c_uint])
     bind("vv_create", [ctypes.POINTER(handle), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int])
+    bind("vv_staging", [handle, ctypes.POINTER(handle), ctypes.POINTER(handle), ctypes.POINTER(ctypes.c_uint32)])
+    bind("vv_shared_host_plane", [handle, ctypes.c_int, ctypes.POINTER(handle), ctypes.POINTER(ctypes.c_uint32)])
     bind("vv_submit", [handle, ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_int])
 
 
@@ -180,6 +182,53 @@ def refusals(lib, device):
         submit_all(lib, context, planes_test.sequence(704, 576, 8, 1, np.random.default_rng(3)))
         record("CIEDE2000 after the first frame", lib.vv_v1_start(context, b"ciede2000", 7, doubles(()), 0), -3)
         record("CIEDE2000 after the first frame (own export)", lib.vv_v1_ciede(context), -3)
+    finally:
+        lib.vv_destroy(context)
+    # A plane nobody reads may be null: the reference's luma beside CAMBI, not beside CIEDE2000
+    ref, dis = planes_test.sequence(704, 576, 8, 1, np.random.default_rng(3))[0]
+    arrays = [np.ascontiguousarray(p) for p in (*ref, *dis)]
+    strides = (ctypes.c_ssize_t * 6)(*(a.strides[0] for a in arrays))
+    no_reference = (ctypes.c_void_p * 6)(None, *(a.ctypes.data for a in arrays[1:]))
+    for name, planes, options, expected in ((b"cambi", 1, _CAMBI, 0), (b"ciede2000", 7, (), -3)):
+        vulkan._check(lib, lib.vv_create_v1_ex(ctypes.byref(context), device, 704, 576, 8, _ONLY_EXTRAS,
+                                               doubles(_V1_OPTIONS), 9), "vv_create_v1_ex")
+        try:
+            vulkan._check(lib, lib.vv_v1_start(context, name, planes, doubles(options), len(options)), "vv_v1_start")
+            record(f"{name.decode()} without the reference's luma", lib.vv_submit_v1(context, no_reference, strides, 1),
+                   expected)
+        finally:
+            lib.vv_destroy(context)
+    chroma_only = planes_test._CHROMA_ONLY
+    for what, flags in (("motion", chroma_only & ~(1 << 16)), ("ADM", chroma_only & ~(1 << 18)),
+                        ("the conversion", chroma_only | vulkan.SHARED_FLAG | 2),
+                        ("a decoder's textures", chroma_only | vulkan.SHARED_FLAG | 4)):
+        record(f"the chroma alone with {what}", lib.vv_create_v1_ex(ctypes.byref(context), device, 704, 576, 8, flags,
+                                                                    doubles(_V1_OPTIONS), 9), -3)
+    record("the chroma alone in a VMAF context", lib.vv_create(ctypes.byref(context), device, 704, 576, 8,
+                                                               chroma_only), -3)
+    vulkan._check(lib, lib.vv_create_v1_ex(ctypes.byref(context), device, 704, 576, 8, chroma_only,
+                                           doubles(_V1_OPTIONS), 9), "vv_create_v1_ex")
+    try:
+        record("CIEDE2000 without the luma", lib.vv_v1_start(context, b"ciede2000", 7, doubles(()), 0), -3)
+        record("VMAF on Y, Cb and Cr without the luma", lib.vv_v1_vmaf(context, 7), -3)
+        record("VMAF on Cb and Cr", lib.vv_v1_start(context, b"vmaf", 6, doubles(()), 0), 0)
+        record("vv_submit without the luma", lib.vv_submit(context, None, 0, None, 0, 1), -3)
+        plane, stride = ctypes.c_void_p(), ctypes.c_uint32()
+        record("vv_staging without the luma", lib.vv_staging(context, ctypes.byref(plane), ctypes.byref(plane),
+                                                             ctypes.byref(stride)), -3)
+    finally:
+        lib.vv_destroy(context)
+    vulkan._check(lib, lib.vv_create_v1_ex(ctypes.byref(context), device, 704, 576, 8,
+                                           chroma_only | vulkan.SHARED_FLAG, doubles(_V1_OPTIONS), 9),
+                  "vv_create_v1_ex")
+    try:
+        vulkan._check(lib, lib.vv_v1_vmaf(context, 6), "vv_v1_vmaf")
+        slot, offset = ctypes.c_int(), ctypes.c_uint32()
+        vulkan._check(lib, lib.vv_shared_next(context, ctypes.byref(slot), ctypes.byref(stride),
+                                              ctypes.byref(offset)), "vv_shared_next")
+        record("a shared slot's luma without the luma", lib.vv_test_fill_slot(context, slot, None, None), -3)
+        record("a luma from the host without the luma", lib.vv_shared_host_plane(
+            context, 0, ctypes.byref(plane), ctypes.byref(stride)), -3)
     finally:
         lib.vv_destroy(context)
     vulkan._check(lib, lib.vv_create(ctypes.byref(context), device, 704, 576, 8, 0), "vv_create")

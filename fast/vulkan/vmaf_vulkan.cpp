@@ -135,6 +135,10 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     // slots for the conversion, never read where they are.
     convertsShared = shared && f.convert;
     pictures = shared && !convertsShared && f.pictures;  // (VMAF v1 only: decided below, once the device is made)
+    chromaOnly = f.chromaOnly;
+    if (chromaOnly && (!v1 || (skip & 5) != 5 || convertsShared || pictures))
+        return fail(-3, "a context for the chroma alone (flag bit 4) is a VMAF v1 context with flag bits 16 and 18 (no "
+                        "motion, no ADM), and neither converts its pictures nor reads a decoder's textures");
     DeviceRequest request;
     request.shared = shared;
     request.nativeDouble = f.nativeDouble;
@@ -332,7 +336,7 @@ VkDeviceSize vv_context::lay_out_staging()
 {
     const uint32_t sampleBytes = bpc > 8 ? 2 : 1;
     strideBytes = ((uint32_t)w * sampleBytes + 3) & ~3u;
-    planeBytes = strideBytes * (uint32_t)h;
+    planeBytes = chromaOnly ? 0 : strideBytes * (uint32_t)h;
     // The distorted plane's offset in a slot's staging buffer when it holds
     // both planes: a multiple of 256, which any storage buffer offset
     // alignment divides (the passes bind the plane there when they read it in
@@ -378,11 +382,11 @@ int vv_context::make_slots(const CreateFlags &f, VkDeviceSize stagingBytes)
     const DeviceApi &vk = gpu.vk;
     const VkDevice device = gpu.device;
     slots.resize(f.slot_count());
-    // VMAF v1 read where they are: the slots' pictures stay as long as the
-    // frames after read them as their previous (staging()): a slot or two
-    // more, for as many frames in flight.
-    if (v1 && direct && !pictures)
-        slots.resize(std::min<size_t>(16, slots.size() + vmafV1.motion_lag()));
+    // VMAF v1's motion reading the frames in their slots: a slot's stay as
+    // long as the frames after read them as their previous (staging()): a slot
+    // or two more, for as many frames in flight.
+    if (!pictures)
+        slots.resize(std::min<size_t>(16, slots.size() + reference_lag()));
     std::vector<VkCommandBuffer> commands(slots.size());
     VkCommandBufferAllocateInfo allocate = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
     allocate.commandPool = gpu.commandPool;
@@ -473,9 +477,10 @@ int vv_context::enable_ciede(unsigned, const double *)
 // The HDR models' picture conversion on the GPU (vv_v1_convert).
 int vv_context::enable_convert(const uint32_t *const plans[2], const size_t words[2])
 {
-    if (!v1 || pictures || direct || bpc != 16)
+    if (!v1 || pictures || direct || chromaOnly || bpc != 16)
         return fail(-3, "the conversion runs in a VMAF v1 context of 16 bits whose frames come through vv_submit_v1 "
-                        "or, made with flag bit 1, a decoder's copies into its shared buffers");
+                        "or, made with flag bit 1, a decoder's copies into its shared buffers, not in one for the "
+                        "chroma alone (flag bit 4)");
     if (frames || conversion.on)
         return fail(-3, "the conversion is set once, before the first frame");
     if (ciede.on || msSsim.planes || vmafPlanes.mask)  // whose passes read the slots' planes, which it leaves unused
@@ -665,7 +670,11 @@ VV_EXPORT int vv_device(int index, char *name, int nameBytes, uint32_t *vendor, 
 // the context can: vv_pictures_mode), bit 3: each slot's planes in two
 // buffers, one for each decoder (vv_export_part), and bit 1: VMAF v1's
 // pictures to be converted (vv_v1_convert, vv_convert_source), copied out
-// of the slots rather than read there. Bits 28-30: the scale-0 decouple
+// of the slots rather than read there. Bit 4 (vv_create_v1, with bits 16 and
+// 18, not with the conversion or a decoder's textures): metrics of the chroma
+// alone (VMAF on Cb and Cr, SpEED): the luma has no room on the GPU or in the
+// slots, and is not given: vv_submit, vv_staging and vv_shared_host_plane are
+// refused, and a decoder writes vv_shared_chroma's planes only. Bits 28-30: the scale-0 decouple
 // shader's VARIANT, for the diagnosis.
 // A context made by `init`, or nullptr and its error.
 template <typename Init> static int make_context(vv_context **out, Init init)
@@ -771,7 +780,8 @@ VV_EXPORT int vv_commit_after(vv_context *context, uint64_t value)
 }
 
 // For a context made with flag bit 19 (frames from GPU memory): the staging
-// buffer the next pair's luma planes are to be written into by the API that
+// buffer the next pair's luma planes (with flag bit 4 none: its buffers have
+// no room for them) are to be written into by the API that
 // imported it -- *slot says which (they take turns), the reference's rows
 // start at offset 0 and the distorted's at *disOffset, *stride bytes apart
 // (in split mode, flag bit 3: at *disOffset, 0, of its own buffer,
@@ -895,6 +905,9 @@ VV_EXPORT int vv_v1_speed(vv_context *context, const double *options)
 // The next frame pair, with its chroma: `planes` and `strides` of the
 // reference's Y, U and V and of the distorted's (4:2:0; samples as
 // vv_submit's). `score` as vv_submit's (the distorted's planes may then be null).
+// A plane that no metric of the context reads may be null: both lumas where
+// only SpEED and VMAF on Cb and Cr are calculated (flag bits 16 and 18 set),
+// the reference's beside CAMBI.
 VV_EXPORT int vv_submit_v1(vv_context *context, const uint8_t *const *planes, const ptrdiff_t *strides, int score)
 {
     return context->submit_v1(planes, strides, score != 0);

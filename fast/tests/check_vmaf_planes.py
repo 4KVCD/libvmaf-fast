@@ -5,8 +5,9 @@ plane's size (the luma's, libvmaf's 4:2:0 chroma's w / 2 x h / 2) scores the sam
 Each frame's features (vv_v1_vmaf_features, vv_features: motion, motion2, VIF's scales and ADM2 at both gain
 limits) are expected to be the same doubles. Sizes even and odd, 8, 10 and 12 bits, every frame scored and some
 not (their motion only: the reference's chroma every frame); the VMAF v1 context alone (flag bits 16 and 18), with
-its own motion and ADM, and with CIEDE2000 and MS-SSIM YUV beside, whose scores are expected to be what a context
-without VMAF on planes gives. Needs a GPU with Vulkan and vmaf_vulkan.dll (--dll, else fast/dist's).
+its own motion and ADM, on Cb and Cr alone without the luma (flag bit 4 too), and with CIEDE2000 and MS-SSIM YUV
+beside, whose scores are expected to be what a context without VMAF on planes gives. Needs a GPU with Vulkan and
+vmaf_vulkan.dll (--dll, else fast/dist's).
 
     python fast/tests/check_vmaf_planes.py [--device N] [--dll PATH]
 """
@@ -24,6 +25,7 @@ from vmaf_fast import vulkan  # noqa: E402
 
 _V1_OPTIONS = (3.0, 1080, 0, 0.03125, 1.0, 0.0, 10000.0, 0, 0)  # vv_create_v1's nine
 _ONLY_EXTRAS = (1 << 16) | (1 << 18)  # vv_create's flag bits: no VMAF v1 motion, no ADM
+_CHROMA_ONLY = _ONLY_EXTRAS | (1 << 4)  # ... and no room for the luma, which is then not given
 _FEATURES = 12  # vv_features' doubles a frame
 _double_p = ctypes.POINTER(ctypes.c_double)
 
@@ -85,6 +87,8 @@ def v1_scores(lib, device, frames, scored, width, height, bits, flags, planes, e
         for (ref, dis), score in zip(frames, scored):
             arrays = [np.ascontiguousarray(p) for p in (*ref, *dis)]
             pointers = (ctypes.c_void_p * 6)(*(a.ctypes.data for a in arrays))
+            if planes == 6 and not extras and flags & _ONLY_EXTRAS == _ONLY_EXTRAS:  # (nobody reads the luma)
+                pointers[0] = pointers[3] = None
             strides = (ctypes.c_ssize_t * 6)(*(a.strides[0] for a in arrays))
             vulkan._check(lib, lib.vv_submit_v1(context, pointers, strides, int(score)), "vv_submit_v1")
         vulkan._check(lib, lib.vv_flush(context), "vv_flush")
@@ -126,8 +130,9 @@ def shared_scores(lib, device, frames, scored, width, height, bits, flags, plane
                 rows = np.zeros((height, stride.value), np.uint8)
                 rows[:, :width * sample] = np.ascontiguousarray(y).view(np.uint8)
                 lumas.append(rows)
-            vulkan._check(lib, lib.vv_test_fill_slot(context, slot, lumas[0].ctypes.data, lumas[1].ctypes.data),
-                          "vv_test_fill_slot")
+            if flags != _CHROMA_ONLY:
+                vulkan._check(lib, lib.vv_test_fill_slot(context, slot, lumas[0].ctypes.data, lumas[1].ctypes.data),
+                              "vv_test_fill_slot")
             if chroma_read:
                 chroma = np.zeros(4 * spacing.value, np.uint8)
                 for i, plane in enumerate((ref[1], ref[2], dis[1], dis[2])):
@@ -211,7 +216,8 @@ def main() -> int:
                                               scored, bits)
             alone = v1_scores(lib, args.device, frames, scored, width, height, bits, _ONLY_EXTRAS, 0, True)[1]
             for flags, mask, extras in ((_ONLY_EXTRAS, 7, False), (0, 7, False), (_ONLY_EXTRAS, 6, True),
-                                        (0, 7, True), (_ONLY_EXTRAS, 1, False)):
+                                        (0, 7, True), (_ONLY_EXTRAS, 1, False), (_ONLY_EXTRAS, 6, False),
+                                        (_CHROMA_ONLY, 6, False)):
                 got, others = v1_scores(lib, args.device, frames, scored, width, height, bits, flags, mask, extras)
                 label = (f"{width}x{height} {bits}-bit scored {''.join('1' if s else '0' for s in scored)} "
                          f"flags {flags:#x} planes {mask}{' +CIEDE +MS-SSIM' if extras else ''}")
@@ -229,7 +235,8 @@ def main() -> int:
                 else:
                     print(f"{label}: identical (adm2 Cb frame 0 {got.get(1, got.get(0))[0][4]:.6f})")
             # From GPU memory a decoder shares: read in place (even sizes; odd ones' chroma stays the caller's)
-            for flags, mask in ((_ONLY_EXTRAS, 7), (0, 7), (_ONLY_EXTRAS, 1)) if width % 2 == 0 and height % 2 == 0 else ():
+            for flags, mask in ((_ONLY_EXTRAS, 7), (0, 7), (_ONLY_EXTRAS, 1),
+                                (_CHROMA_ONLY, 6)) if width % 2 == 0 and height % 2 == 0 else ():
                 got = shared_scores(lib, args.device, frames, scored, width, height, bits, flags, mask)
                 label = (f"{width}x{height} {bits}-bit scored {''.join('1' if s else '0' for s in scored)} "
                          f"flags {flags:#x} planes {mask} shared")
