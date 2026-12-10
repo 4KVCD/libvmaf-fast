@@ -36,6 +36,11 @@
  * pixel's dE00 then differs in the last bit of its float, and a frame's score
  * in about the 12th digit.
  *
+ * The hue angles and get_upcase_t's cosines are first calculated a shorter way.
+ * That differs from the functions here by a few ulps of a double, so it rounds to
+ * the same float unless it lies next to the middle between two ("unsure", less
+ * than one pixel in a million): that block is then done again with them.
+ *
  * The polynomials and argument reductions are fdlibm's (k_sin.c, k_cos.c,
  * e_exp.c, s_atan.c, e_atan2.c: Copyright (C) 1993 by Sun Microsystems,
  * Inc. Developed at SunSoft, a Sun Microsystems, Inc. business. Permission
@@ -97,24 +102,16 @@ static inline float64x2_t negate_where(float64x2_t x, uint64x2_t mask)
 }
 
 /* sin(x): in quadrant k the kernel is sin (k even) or cos (k odd) of the
- * remainder, negative for k = 2 and 3 (bit 1 of k). */
-static inline float64x2_t vsin(float64x2_t x)
+ * remainder, negative for k = 2 and 3 (bit 1 of k). cos(x) = sin(x + pi/2) is
+ * the other kernel, negative where bit 1 of k + 1 is set. */
+static inline void vsincos(float64x2_t x, float64x2_t *s, float64x2_t *c)
 {
     int64x2_t k;
     const float64x2_t r = reduce_pio2(x, &k);
+    const float64x2_t sine = kernel_sin(r), cosine = kernel_cos(r);
     const uint64x2_t odd = vtstq_s64(k, vdupq_n_s64(1));
-    const float64x2_t s = vbslq_f64(odd, kernel_cos(r), kernel_sin(r));
-    return negate_where(s, vtstq_s64(k, vdupq_n_s64(2)));
-}
-
-/* cos(x) = sin(x + pi/2): quadrant k + 1, negative where bit 1 of k + 1 is set */
-static inline float64x2_t vcos(float64x2_t x)
-{
-    int64x2_t k;
-    const float64x2_t r = reduce_pio2(x, &k);
-    const uint64x2_t odd = vtstq_s64(k, vdupq_n_s64(1));
-    const float64x2_t c = vbslq_f64(odd, kernel_sin(r), kernel_cos(r));
-    return negate_where(c, vtstq_s64(vaddq_s64(k, vdupq_n_s64(1)), vdupq_n_s64(2)));
+    *s = negate_where(vbslq_f64(odd, cosine, sine), vtstq_s64(k, vdupq_n_s64(2)));
+    *c = negate_where(vbslq_f64(odd, sine, cosine), vtstq_s64(vaddq_s64(k, vdupq_n_s64(1)), vdupq_n_s64(2)));
 }
 
 /* exp(x) for -700 < x < 700 (fdlibm's __ieee754_exp). */
@@ -138,6 +135,22 @@ static inline float64x2_t vexp(float64x2_t x)
     return vreinterpretq_f64_s64(vaddq_s64(vreinterpretq_s64_f64(y), exponent));
 }
 
+/* 1 - atan(u) / u for z = u^2 and |u| <= 7/16 (fdlibm's) */
+static inline float64x2_t atan_series(float64x2_t z)
+{
+    const float64x2_t w = vmulq_f64(z, z);
+    float64x2_t s1 = vfmaq_n_f64(vdupq_n_f64(4.97687799461593236017e-02), w, 1.62858201153657823623e-02);
+    s1 = vfmaq_f64(vdupq_n_f64(6.66107313738753120669e-02), w, s1);
+    s1 = vfmaq_f64(vdupq_n_f64(9.09088713343650656196e-02), w, s1);
+    s1 = vfmaq_f64(vdupq_n_f64(1.42857142725034663711e-01), w, s1);
+    s1 = vmulq_f64(z, vfmaq_f64(vdupq_n_f64(3.33333333333329318027e-01), w, s1));
+    float64x2_t s2 = vfmaq_n_f64(vdupq_n_f64(-5.83357013379057348645e-02), w, -3.65315727442169155270e-02);
+    s2 = vfmaq_f64(vdupq_n_f64(-7.69187620504482999495e-02), w, s2);
+    s2 = vfmaq_f64(vdupq_n_f64(-1.11111104054623557880e-01), w, s2);
+    s2 = vmulq_f64(w, vfmaq_f64(vdupq_n_f64(-1.99999999998764832476e-01), w, s2));
+    return vaddq_f64(s1, s2);
+}
+
 /* atan2(y, x), not both 0 (fdlibm's __ieee754_atan2 and atan). */
 static inline float64x2_t vatan2(float64x2_t y, float64x2_t x)
 {
@@ -159,17 +172,7 @@ static inline float64x2_t vatan2(float64x2_t y, float64x2_t x)
     den = vbslq_f64(i3, t, den);
     const float64x2_t u = vdivq_f64(num, den);
     const float64x2_t z = vmulq_f64(u, u);
-    const float64x2_t w = vmulq_f64(z, z);
-    float64x2_t s1 = vfmaq_n_f64(vdupq_n_f64(4.97687799461593236017e-02), w, 1.62858201153657823623e-02);
-    s1 = vfmaq_f64(vdupq_n_f64(6.66107313738753120669e-02), w, s1);
-    s1 = vfmaq_f64(vdupq_n_f64(9.09088713343650656196e-02), w, s1);
-    s1 = vfmaq_f64(vdupq_n_f64(1.42857142725034663711e-01), w, s1);
-    s1 = vmulq_f64(z, vfmaq_f64(vdupq_n_f64(3.33333333333329318027e-01), w, s1));
-    float64x2_t s2 = vfmaq_n_f64(vdupq_n_f64(-5.83357013379057348645e-02), w, -3.65315727442169155270e-02);
-    s2 = vfmaq_f64(vdupq_n_f64(-7.69187620504482999495e-02), w, s2);
-    s2 = vfmaq_f64(vdupq_n_f64(-1.11111104054623557880e-01), w, s2);
-    s2 = vmulq_f64(w, vfmaq_f64(vdupq_n_f64(-1.99999999998764832476e-01), w, s2));
-    const float64x2_t us = vmulq_f64(u, vaddq_f64(s1, s2));
+    const float64x2_t us = vmulq_f64(u, atan_series(z));
     /* atan of the interval's start, in two parts */
     float64x2_t hi = vbslq_f64(i0, vdupq_n_f64(4.63647609000806093515e-01), vdupq_n_f64(0.0));
     float64x2_t lo = vbslq_f64(i0, vdupq_n_f64(2.26987774529616870924e-17), vdupq_n_f64(0.0));
@@ -190,10 +193,39 @@ static inline float64x2_t vatan2(float64x2_t y, float64x2_t x)
     return vbslq_f64(vdupq_n_u64(0x8000000000000000ull), y, r);
 }
 
-/* get_h_prime(): the hue angle in [0, 2 pi), 0 for a grey. */
-static inline float32x2_t h_prime(float32x2_t x, float32x2_t y)
+/* vatan2() with one division: u is tan(atan(t) - pi / 4) where t = small / big is
+ * above tan(pi / 8), else t, and the polynomial is the same. */
+static inline float64x2_t quick_atan2(float64x2_t y, float64x2_t x)
 {
-    const float32x2_t hue = vcvt_f32_f64(vatan2(vcvt_f64_f32(x), vcvt_f64_f32(y)));
+    const float64x2_t ay = vabsq_f64(y), ax = vabsq_f64(x);
+    const float64x2_t small = vminq_f64(ay, ax), big = vmaxq_f64(ay, ax);
+    const uint64x2_t wide = vcgtq_f64(small, vmulq_n_f64(big, 0.41421356237309504880));
+    const float64x2_t u = vdivq_f64(vbslq_f64(wide, vsubq_f64(small, big), small),
+                                    vbslq_f64(wide, vaddq_f64(small, big), big));
+    const float64x2_t z = vmulq_f64(u, u);
+    const float64x2_t us = vmulq_f64(u, atan_series(z));
+    const float64x2_t start = vbslq_f64(wide, vdupq_n_f64(M_PI / 4), vdupq_n_f64(0.0));
+    float64x2_t r = vaddq_f64(start, vsubq_f64(u, us));
+    r = vbslq_f64(vcgtq_f64(ay, ax), vsubq_f64(vdupq_n_f64(M_PI / 2), r), r);
+    r = vbslq_f64(vcltzq_f64(x), vsubq_f64(vdupq_n_f64(M_PI), r), r);
+    return vbslq_f64(vdupq_n_u64(0x8000000000000000ull), y, r);
+}
+
+/* 16 times what the angle differed at most (relatively 2^-51, in 1.5 billion), 5
+ * times what get_upcase_t did (2^-49.4, in all angles) */
+#define MARGIN 0x1p-47
+
+/* Where x - margin and x + margin, with the former way's result in between, do not
+ * round to the same float */
+static inline uint32x2_t unsure(float64x2_t x, float64x2_t margin)
+{
+    return vmvn_u32(vceq_f32(vcvt_f32_f64(vsubq_f64(x, margin)), vcvt_f32_f64(vaddq_f64(x, margin))));
+}
+
+/* get_h_prime(), from the atan2: the hue angle in [0, 2 pi), 0 for a grey. */
+static inline float32x2_t h_prime(float32x2_t x, float32x2_t y, float64x2_t atan2_xy)
+{
+    const float32x2_t hue = vcvt_f32_f64(atan2_xy);
     const float32x2_t wrapped = vcvt_f32_f64(vaddq_f64(vcvt_f64_f32(hue), vdupq_n_f64(2. * M_PI)));
     const float32x2_t angle = vbsl_f32(vcltz_f32(hue), wrapped, hue);
     const uint32x2_t grey = vand_u32(vceqz_f32(x), vceqz_f32(y));
@@ -245,7 +277,7 @@ static inline float32x2_t upcase_h_bar_prime(float32x2_t h_prime_1, float32x2_t 
 /*
  * ciede2000() in steps, each a short loop over the pixels of a block: the CPU
  * works on many pixels at once instead of waiting for one pixel's long chain of
- * results, and the constants of a loop (but for h_primes') stay in registers.
+ * results, and nearly all the constants of a loop stay in registers.
  */
 #define BLOCK 64
 /* A function of its own: inlined into one, the steps' constants no longer fit
@@ -290,10 +322,28 @@ STEP void chromas(Block *s, const float *const lab[6], unsigned n)
     }
 }
 
+STEP void h_primes_again(float *h, const float *b, const float *a_prime, unsigned n)
+{
+    EACH_PAIR(i, n) {
+        const float32x2_t b2 = vld1_f32(b + i);
+        const float32x2_t a2 = vld1_f32(a_prime + i);
+        vst1_f32(h + i, h_prime(b2, a2, vatan2(vcvt_f64_f32(b2), vcvt_f64_f32(a2))));
+    }
+}
+
 STEP void h_primes(float *h, const float *b, const float *a_prime, unsigned n)
 {
-    EACH_PAIR(i, n)
-        vst1_f32(h + i, h_prime(vld1_f32(b + i), vld1_f32(a_prime + i)));
+    uint32x2_t again = vdup_n_u32(0);
+    EACH_PAIR(i, n) {
+        const float32x2_t b2 = vld1_f32(b + i);
+        const float32x2_t a2 = vld1_f32(a_prime + i);
+        const float64x2_t angle = quick_atan2(vcvt_f64_f32(b2), vcvt_f64_f32(a2));
+        const uint32x2_t grey = vand_u32(vceqz_f32(b2), vceqz_f32(a2)); /* its angle is NaN */
+        vst1_f32(h + i, h_prime(b2, a2, angle));
+        again = vorr_u32(again, vbic_u32(unsure(angle, vmulq_n_f64(angle, MARGIN)), grey));
+    }
+    if (vmaxv_u32(again))
+        h_primes_again(h, b, a_prime, n);
 }
 
 STEP void hues(Block *s, unsigned n)
@@ -309,8 +359,11 @@ STEP void hues(Block *s, unsigned n)
 /* out = sin(x * factor) */
 STEP void sines(double *out, const float *x, double factor, unsigned n)
 {
-    EACH_PAIR(i, n)
-        vst1q_f64(out + i, vsin(vmulq_n_f64(vcvt_f64_f32(vld1_f32(x + i)), factor)));
+    EACH_PAIR(i, n) {
+        float64x2_t s, c;
+        vsincos(vmulq_n_f64(vcvt_f64_f32(vld1_f32(x + i)), factor), &s, &c);
+        vst1q_f64(out + i, s);
+    }
 }
 
 /* t += factor * cos(times * h + offset), both fused as ciede.c is */
@@ -318,13 +371,15 @@ static inline void add_cosines(double *t, const float *h, double factor, double 
 {
     EACH_PAIR(i, n) {
         const float64x2_t angle = vfmaq_n_f64(vdupq_n_f64(offset), vcvt_f64_f32(vld1_f32(h + i)), times);
-        vst1q_f64(t + i, vfmaq_n_f64(vld1q_f64(t + i), vcos(angle), factor));
+        float64x2_t s, c;
+        vsincos(angle, &s, &c);
+        vst1q_f64(t + i, vfmaq_n_f64(vld1q_f64(t + i), c, factor));
     }
 }
 
 /* get_upcase_t(), before its rounding to float. The fused angles h - pi / 6 and
  * 2 h + 0 are the plain difference and product. */
-STEP void upcase_ts(double *t, const float *h, unsigned n)
+STEP void upcase_ts_again(double *t, const float *h, unsigned n)
 {
     EACH_PAIR(i, n)
         vst1q_f64(t + i, vdupq_n_f64(1.0));
@@ -332,6 +387,37 @@ STEP void upcase_ts(double *t, const float *h, unsigned n)
     add_cosines(t, h, 0.24, 2.0, 0.0, n);
     add_cosines(t, h, 0.32, 3.0, M_PI / 30.0, n);
     add_cosines(t, h, -0.20, 4.0, -(7.0 * M_PI / 20.0), n);
+}
+
+/* The same from h's cosine c and sine s alone: by cos(a + b) = cos a cos b -
+ * sin a sin b, cos 2h = 2 c^2 - 1, cos 3h = 4 c^3 - 3 c, sin 3h = s (4 c^2 - 1),
+ * cos 4h = 8 c^4 - 8 c^2 + 1 and sin 4h = s (8 c^3 - 4 c) the sum is
+ * p(c) + s q(c). */
+STEP void upcase_ts(double *t, const float *h, unsigned n)
+{
+    const double cos30 = 0.86602540378443864676, sin30 = 0.5; /* get_upcase_t()'s offsets in degrees */
+    const double cos6 = 0.99452189536827333692, sin6 = 0.10452846326765347140;
+    const double cos63 = 0.45399049973954679156, sin63 = 0.89100652418836786236;
+    const double p[5] = { 1.0 - 0.24 - 0.20 * cos63, -0.17 * cos30 - 0.32 * 3 * cos6,
+                          0.24 * 2 + 0.20 * 8 * cos63, 0.32 * 4 * cos6, -0.20 * 8 * cos63 };
+    const double q[4] = { -0.17 * sin30 + 0.32 * sin6, 0.20 * 4 * sin63, -0.32 * 4 * sin6, -0.20 * 8 * sin63 };
+    uint32x2_t again = vdup_n_u32(0);
+    EACH_PAIR(i, n) {
+        float64x2_t s, c;
+        vsincos(vcvt_f64_f32(vld1_f32(h + i)), &s, &c);
+        float64x2_t pc = vfmaq_n_f64(vdupq_n_f64(p[3]), c, p[4]);
+        pc = vfmaq_f64(vdupq_n_f64(p[2]), c, pc);
+        pc = vfmaq_f64(vdupq_n_f64(p[1]), c, pc);
+        pc = vfmaq_f64(vdupq_n_f64(p[0]), c, pc);
+        float64x2_t qc = vfmaq_n_f64(vdupq_n_f64(q[2]), c, q[3]);
+        qc = vfmaq_f64(vdupq_n_f64(q[1]), c, qc);
+        qc = vfmaq_f64(vdupq_n_f64(q[0]), c, qc);
+        const float64x2_t sum = vfmaq_f64(pc, s, qc);
+        vst1q_f64(t + i, sum);
+        again = vorr_u32(again, unsure(sum, vdupq_n_f64(MARGIN)));
+    }
+    if (vmaxv_u32(again))
+        upcase_ts_again(t, h, n);
 }
 
 /* get_r_sub_t()'s angle: powf(d, 2) as the float of the exact double square */
