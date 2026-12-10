@@ -215,16 +215,19 @@ void vv_context::choose_subgroup_sizes(const Tuning &tuning)
     // masking (adm_dcm) at 16 (0.64 -> 0.44 ms at scale 0), and so the CSF
     // denominator's passes (4K: scale 0 0.213 -> 0.197 ms, 1-3 0.153 -> 0.140);
     // MS-SSIM's two passes at 16 lanes (the driver chose 32: 4K 10-bit luma
-    // 22.3 -> 33.0 pairs a second). The others at the driver's choice. Subgroup
-    // operations are only integer sums here (the same in any order): the
-    // width changes no sum, but in CAMBI's lanes shaders (Apple's), made for 32.
+    // 22.3 -> 33.0 pairs a second); and the HDR models' conversion at 16 (the
+    // driver chose 32: HDR VMAF's 4K pair, 3840x1608, 46.3 -> 42.9 ms, the
+    // median of 8 rounds on a busy PC 57.8 -> 43.4). The others at the
+    // driver's choice. Subgroup operations are only integer sums here (the
+    // same in any order): the width changes no sum, but in CAMBI's lanes
+    // shaders (Apple's), made for 32.
     if (gpu.subgroupSizeControl && gpu.properties.vendorID == 0x8086) {
         for (int i = 0; i < kShaderCount; ++i) {
             const char *name = shader_name(i);
             if (!strncmp(name, "adm_", 4))
                 pipelines.subgroupSizes[i] = !strncmp(name, "adm_dcm", 7) || !strcmp(name, "adm_csf_den_0")
                                              || !strcmp(name, "adm_csf_den") ? 16 : 8;
-            else if (!strncmp(name, "ms_ssim", 7))
+            else if (!strncmp(name, "ms_ssim", 7) || !strncmp(name, "convert_", 8))
                 pipelines.subgroupSizes[i] = 16;
         }
     }
