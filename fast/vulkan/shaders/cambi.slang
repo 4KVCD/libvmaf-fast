@@ -18,6 +18,9 @@
 //             sliding histograms hold for it -- and c_value_pixel, with the
 //             CPU's reciprocal table (its entries as written, not 1.0f/i)
 //   CVALUES_SLIDE  the same, the counts kept as the CPU keeps them
+//   FRONT_LANES  FRONT for a GPU whose subgroups have 32 lanes (Apple's): a
+//             tile of 32 columns is one subgroup, which needs no shared
+//             memory, atomics or barriers
 //   HIST      a level of the radix select of spatial_pooling's top k: the
 //             c-values' bits are ordered as the floats are (all >= 0); the
 //             five scales in one dispatch (as SELECT and SUM); level 0 adds
@@ -526,6 +529,105 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
         }
         GroupMemoryBarrierWithGroupSync();
     }
+}
+
+#elif STAGE == 15  // FRONT_LANES
+// FRONT's outputs, a subgroup going down a tile of 32 columns and pc[10] rows
+// of the picture: a row's zero derivatives are one ballot of the lanes, the
+// mask's 7 x 7 sum is kept in each lane as the window moves down. FRONT as it
+// is took 5.8 ms of a 3840x1608 picture on an M1 Pro, this 0.4.
+[[vk::binding(0, 0)]] StructuredBuffer<uint> picture;
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> imageOut;  // scale 0's filtered image and mask (MASKED)
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> acc;
+// pc: FRONT's (w, h, strideWords, bpc, antiDither, errorSlot, maskIndex, step, outW, outH), rows per workgroup
+#define TILE 32
+
+// The sample at (x, y), the picture's edges repeated; `seen` gathers the bits of those read.
+uint sample_at(int x, int y, inout uint seen)
+{
+    const int col = clamp(x, 0, int(pc[0]) - 1), row = clamp(y, 0, int(pc[1]) - 1);
+#if BPC16
+    const uint raw = (picture[row * int(pc[2]) + (col >> 1)] >> ((col & 1) * 16)) & 0xFFFFu;
+#else
+    const uint raw = (picture[row * int(pc[2]) + (col >> 2)] >> ((col & 3) * 8)) & 0xFFu;
+#endif
+    seen |= raw;
+    const uint bpc = pc[3];
+    return bpc <= 10 ? raw << (10 - bpc) : (raw + (1u << (bpc - 11))) >> (bpc - 10);
+}
+
+// PRE (anti_dithering_filter, if pc[4]) at (x, y), beyond the edges that of
+// the nearest pixel: the mean of the 2 x 2 samples, of which the last column
+// and row have two alike (the CPU's means of the two or one there are).
+uint pre_at(int x, int y, inout uint seen)
+{
+    x = clamp(x, 0, int(pc[0]) - 1);
+    y = clamp(y, 0, int(pc[1]) - 1);
+    const uint v = sample_at(x, y, seen);
+    if (pc[4] == 0) return v;
+    return (v + sample_at(x + 1, y, seen) + sample_at(x, y + 1, seen) + sample_at(x + 1, y + 1, seen)) >> 2;
+}
+
+// filter_mode across, at the outputs' column of picture column x.
+uint across(int x, int y, bool edge, inout uint seen)
+{
+    const uint v = pre_at(x, y, seen);
+    return edge ? v : mode3(pre_at(x - STEP, y, seen), v, pre_at(x + STEP, y, seen));
+}
+
+[shader("compute")]
+[numthreads(TILE, 1, 1)]
+void main(uint3 group : SV_GroupID)
+{
+    const uint lane = WaveGetLaneIndex();
+    const int w = int(pc[0]), h = int(pc[1]), outW = int(pc[8]), outH = int(pc[9]);
+    const int x = int(group.x) * TILE + int(lane), y0 = int(group.y * pc[10]), y1 = min(y0 + int(pc[10]), h);
+    const bool output = x < w && x % STEP == 0;
+    const bool edge = x == 0 || x / STEP == outW - 1;
+    // The lanes' columns of derivatives: the tile's and the 3 + 3 around it,
+    // from 3 to its left: 32, then 6 more by the first lanes.
+    const int left = x - 3, right = left + TILE;
+    const bool inLeft = left >= 0 && left < w, inRight = lane < 6 && right < w;
+    uint seen = 0;
+    uint ownLeft = pre_at(left, y0 - 3, seen), ownRight = inRight ? pre_at(right, y0 - 3, seen) : 0u;
+    uint counts = 0, sum = 0;  // the last 7 rows' flags in the lane's window, 3 bits each, and their sum
+    uint above = 0, middle = 0;
+    if (output) {
+        above = across(x, y0 - STEP, edge, seen);
+        middle = across(x, y0, edge, seen);
+    }
+    for (int row = y0 - 3; row < y1 + 3; ++row) {
+        // DERIV: equal to the right and lower neighbours (the last column and
+        // row to themselves, so always).
+        const uint belowLeft = pre_at(left, row + 1, seen);
+        bool zeroLeft = inLeft && ownLeft == belowLeft;
+        if (zeroLeft) zeroLeft = ownLeft == pre_at(left + 1, row, seen);
+        bool zeroRight = false;
+        if (inRight) {
+            const uint belowRight = pre_at(right, row + 1, seen);
+            zeroRight = ownRight == belowRight && ownRight == pre_at(right + 1, row, seen);
+            ownRight = belowRight;
+        }
+        ownLeft = belowLeft;
+        const bool inside = row >= 0 && row < h;
+        const uint low = WaveActiveBallot(inside && zeroLeft).x, high = WaveActiveBallot(inside && zeroRight).x;
+        const uint count = countbits(((low >> lane) | ((high << 1) << (31 - lane))) & 0x7Fu);
+        sum += count - ((counts >> 18) & 7u);
+        counts = (counts << 3) | count;
+        // MASK and MODE at the outputs of the row the window is around.
+        const int y = row - 3;
+        if (y >= y0 && output && y % STEP == 0) {  // (no `continue`: the lanes meet here for the next ballot)
+            const uint below = across(x, y + STEP, edge, seen);
+            const int outY = y / STEP;
+            const uint filtered = outY == 0 || outY == outH - 1 ? pre_at(x, y, seen) : mode3(above, middle, below);
+            imageOut[outY * outW + x / STEP] = filtered | (sum > pc[6] ? MASKED : 0u);
+            above = middle;
+            middle = below;
+        }
+    }
+    // A sample above the bit depth's: the frame fails.
+    const uint bpc = pc[3];
+    if (bpc > 8 && bpc < 16 && (WaveActiveBitOr(seen) >> bpc) != 0 && WaveIsFirstLane()) InterlockedOr(acc[2 * pc[5]], 1u);
 }
 
 #elif STAGE == 8 || STAGE == 10  // HIST, SUM

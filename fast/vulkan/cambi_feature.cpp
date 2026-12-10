@@ -11,6 +11,10 @@
 
 namespace vv {
 
+// FRONT_LANES' tiles: a column a lane, and the picture's rows a workgroup goes
+// down (a multiple of its STEP).
+constexpr int kLanes = 32, kLanesFrontRows = 64;
+
 // CAMBI's passes, after VMAF v1's (scored frames only), from the distorted
 // luma (picDis): the steps of cambi_score, one shader stage each
 // (shaders/cambi.slang), and spatial_pooling's top k found by a radix
@@ -96,19 +100,25 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
         const uint32_t outH = c.speedup ? (uint32_t)c.scale_h[0] : (uint32_t)h;
         const uint32_t constants[] = { (uint32_t)w, (uint32_t)h, strideBytes / 4, (uint32_t)bpc,
                                        bpc < 10 ? 1u : 0u, (uint32_t)kSlotCambiInvalid, (uint32_t)c.mask_index,
-                                       step, outW, outH };
-        const int front = pictures
-            ? (c.speedup ? (bpc > 8 ? kShader_cambi_front_16_img : kShader_cambi_front_8_img)
-                         : (bpc > 8 ? kShader_cambi_front_16_1_img : kShader_cambi_front_8_1_img))
-            : (c.speedup ? (bpc > 8 ? kShader_cambi_front_16 : kShader_cambi_front_8)
-                         : (bpc > 8 ? kShader_cambi_front_16_1 : kShader_cambi_front_8_1));
+                                       step, outW, outH, (uint32_t)kLanesFrontRows };
+        const bool lanes = gpu.appleLanes && !pictures;
+        // [from where][every pixel, or every other with the speedup][8 bits, or more]
+        static const int kFront[3][2][2] = {
+            { { kShader_cambi_front_8_1, kShader_cambi_front_16_1 }, { kShader_cambi_front_8, kShader_cambi_front_16 } },
+            { { kShader_cambi_front_8_1_img, kShader_cambi_front_16_1_img },
+              { kShader_cambi_front_8_img, kShader_cambi_front_16_img } },
+            { { kShader_cambi_front_lanes_8_1, kShader_cambi_front_lanes_16_1 },
+              { kShader_cambi_front_lanes_8, kShader_cambi_front_lanes_16 } },
+        };
+        const int front = kFront[pictures ? 1 : lanes ? 2 : 0][c.speedup ? 1 : 0][bpc > 8 ? 1 : 0];
         // (scale 0's MODE too: it writes scale 0's filtered image)
         uint32_t pushed[kPushBytes / 4] = {};
         memcpy(pushed, constants, sizeof constants);
         error = builder.add(scored, front,
                             { pictures ? kPictureBinding : Bound(&picDis), &cambiFiltered[0], &acc },
-                            pushed, pictures ? kPushBytes : (uint32_t)sizeof constants, groups((int)outW, 16),
-                            groups((int)outH, 16));
+                            pushed, pictures ? kPushBytes : (uint32_t)sizeof constants,
+                            lanes ? groups(w, kLanes) : groups((int)outW, 16),
+                            lanes ? groups(h, kLanesFrontRows) : groups((int)outH, 16));
         if (!error && direct)
             error = builder.per_slot(scored, slots, [&](Slot &slot) {
                 return std::vector<Bound>{ pictures ? kPictureBinding : env.slot_dis(slot), Bound(&cambiFiltered[0]),

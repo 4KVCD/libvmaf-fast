@@ -216,7 +216,7 @@ void vv_context::choose_subgroup_sizes(const Tuning &tuning)
     // MS-SSIM's two passes at 16 lanes (the driver chose 32: 4K 10-bit luma
     // 22.3 -> 33.0 pairs a second). The others at the driver's choice. Subgroup
     // operations are only integer sums here (the same in any order): the
-    // width changes no sum.
+    // width changes no sum, but in CAMBI's lanes shaders (Apple's), made for 32.
     if (gpu.subgroupSizeControl && gpu.properties.vendorID == 0x8086) {
         for (int i = 0; i < kShaderCount; ++i) {
             const char *name = shader_name(i);
