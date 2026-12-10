@@ -218,9 +218,15 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
     // 32-bit shared-memory adds: no 64-bit arithmetic, which Intel's GPUs
     // emulate (4K 10-bit luma on a Core Ultra 9 285K: 33.0 -> 46.3 pairs a
     // second), and no subgroup operations (any GPU, MoltenVK included).
-    for (uint t = pc[13] != 0 ? 0 : 1; t < 3; ++t) {
-        InterlockedAdd(gSums[t], low[t]);
-        InterlockedAdd(gSums[3 + t], uint(high[t]));
+    // l is tested inside the loop, not by where the loop starts: an index into
+    // high and low known only at run time made Intel's compiler keep them as
+    // arrays, and this pass take twice as long there (the same GPU: 16.9 -> 37.1
+    // ms a 3840x1608 pair). [unroll] is a hint Slang does not follow.
+    [ForceUnroll] for (uint t = 0; t < 3; ++t) {
+        if (t != 0 || pc[13] != 0) {
+            InterlockedAdd(gSums[t], low[t]);
+            InterlockedAdd(gSums[3 + t], uint(high[t]));
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     if (local == 0)
