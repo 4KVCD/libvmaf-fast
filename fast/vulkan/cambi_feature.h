@@ -26,10 +26,13 @@
 namespace vv {
 
 // VMAF v1's CAMBI: spatial pooling of the scales whose top k the GPU cannot
-// sum exactly in a double (scale 0 of most 4K frames), on worker threads, a
-// frame a job, from a copy of those scales' c-values. It is cambi.c's
-// quick-select and serial double sum, about 18 ms a 4K frame, which the
-// thread that submits the frames would otherwise spend while the GPU waits.
+// sum exactly in a double nor add up from its lanes (KEEP: a value not a
+// whole number of 2^-24, or more than k nonzero with the top k's sum past
+// 2^53 units, or a lane past 2^53; rare since the lanes), on worker threads, a frame a job, from a
+// copy of those scales' c-values. It is v1_cambi_pool: cambi.c's
+// spatial_pooling_sparse, else its quick-select and serial double sum (about
+// 18 ms a 4K scale 0), which the thread that submits the frames would
+// otherwise spend while the GPU waits.
 // The same code on the same values whichever thread runs it, so the scores
 // are identical. The threads start with the first job: contexts whose top k
 // is always exact (most below 4K) start none.

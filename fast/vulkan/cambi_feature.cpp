@@ -68,7 +68,8 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
         if (int error = env.upload(cambiHist, zeros.data(), zeros.size() * 4))
             return error;
     }
-    {   // level 0's sums start at 0 (SELECT puts them back to 0 for the next frame)
+    {   // the radix select's state starts at 0 (shaders/cambi.slang's: per scale the prefix
+        // and k's rest, the zeros, STATE_INEXACT, STATE_DONE; SELECT leaves them ready for the next frame)
         const uint32_t zeros[36] = {};
         if (int error = env.upload(cambiState, zeros, sizeof zeros))
             return error;
@@ -243,6 +244,9 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
 
 namespace {
 
+// A scale's flags, its 4th slot (shaders/cambi.slang's FLAG_*).
+constexpr uint64_t kFlagInexact = 1, kFlagKeep = 2, kFlagLanes = 8;
+
 // A c-value's bits as units of 2^-24, false when it is not a whole number of them.
 bool cambi_units(uint32_t bits, uint64_t &units)
 {
@@ -268,7 +272,7 @@ int CambiFeature::score(const uint64_t *sums, const double *pooled, unsigned poo
             continue;
         }
         const uint64_t *s = &sums[kSlotCambi + scale * 4];
-        if (s[3] & 8) {  // from its lanes (shaders/cambi.slang's FLAG_LANES): as spatial_pooling_sparse adds them
+        if (s[3] & kFlagLanes) {  // from its lanes: as spatial_pooling_sparse adds them
             const uint64_t *lanes = &sums[kSlotCambiLanes + scale * 8];
             double a[8];
             for (int lane = 0; lane < 8; ++lane) {
@@ -281,7 +285,7 @@ int CambiFeature::score(const uint64_t *sums, const double *pooled, unsigned poo
             continue;
         }
         uint64_t threshold;
-        const bool exact = (s[3] & 1) == 0 && cambi_units((uint32_t)s[1], threshold);
+        const bool exact = (s[3] & kFlagInexact) == 0 && cambi_units((uint32_t)s[1], threshold);
         const uint64_t total = exact ? s[0] + s[2] * threshold : 0;
         if (!exact || total >= (1ull << 53))
             return -6;
@@ -296,7 +300,7 @@ unsigned CambiFeature::pooled_scales(const uint64_t *sums) const
 {
     unsigned scales = 0;
     for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
-        if (sums[kSlotCambi + scale * 4 + 3] & 2)
+        if (sums[kSlotCambi + scale * 4 + 3] & kFlagKeep)
             scales |= 1u << scale;
     }
     return scales;

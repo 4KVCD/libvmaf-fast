@@ -187,10 +187,12 @@ void vv_context::record_turns(const Recording &r, const std::vector<Pass> *const
         if (lists[c])
             for (const Pass &pass : *lists[c]) chains[(size_t)c].push_back(&pass);
     size_t at[6] = {};
-    // The stage each chain starts at: CAMBI's first (CLEAR's), the rest after
-    // it (the best of the orders tried on a Radeon 780M, by a few percent);
-    // CIEDE2000's single pass and MS-SSIM's first turn with CAMBI's first.
-    const int offsets[6] = { 1, 1, 0, 2, 0, 0 };
+    // The stage each chain starts at: CIEDE2000's single pass and MS-SSIM's
+    // first turn alone, then motion, ADM and CAMBI's first pass (FRONT)
+    // together, SpEED with CAMBI's second (the best of the orders tried on a
+    // Radeon 780M, by a few percent; CAMBI then started with a CLEAR pass at
+    // stage 0, beside CIEDE2000 and MS-SSIM, since gone: the rest as tuned).
+    const int offsets[6] = { 1, 1, 1, 2, 0, 0 };
     int stage = 0;
     for (bool waiting = true; waiting; ++stage) {
         waiting = false;
