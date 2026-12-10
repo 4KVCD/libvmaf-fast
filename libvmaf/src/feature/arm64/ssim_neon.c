@@ -136,24 +136,26 @@ static inline void accumulate_scalar(SsimSums *sums, float rm, float cm, float r
     add_pixel(sums, l, c, s);
 }
 
-/* l and c of 2 pixels in double, from their float terms (lanes 0 and 1 of
- * the float vectors' low or high half, already widened). */
-static inline void lc_pair(float64x2_t rm, float64x2_t cm, float64x2_t srsc, float64x2_t l_den,
-                           float64x2_t c_den, double C1, double C2, float64x2_t *l,
-                           float64x2_t *c)
+/* l of 2 pixels in double, from their float terms (lanes 0 and 1 of the
+ * float vectors' low or high half, already widened).
+ * vfmaq_f64(a, b, c) = a + b * c, rounded once. */
+static inline float64x2_t l_pair(float64x2_t rm, float64x2_t cm, float64x2_t l_den, double C1)
 {
-    const float64x2_t two = vdupq_n_f64(2.0);
-    /* vfmaq_f64(a, b, c) = a + b * c, rounded once */
-    *l = vdivq_f64(vfmaq_f64(vdupq_n_f64(C1), vmulq_f64(two, rm), cm), l_den);
-    *c = vdivq_f64(vfmaq_f64(vdupq_n_f64(C2), two, srsc), c_den);
+    return vdivq_f64(vfmaq_f64(vdupq_n_f64(C1), vmulq_f64(vdupq_n_f64(2.0), rm), cm), l_den);
+}
+
+/* c of 2 pixels likewise */
+static inline float64x2_t c_pair(float64x2_t srsc, float64x2_t c_den, double C2)
+{
+    return vdivq_f64(vfmaq_f64(vdupq_n_f64(C2), vdupq_n_f64(2.0), srsc), c_den);
 }
 
 static inline void accumulate_pair(SsimSums *sums, float64x2_t rm, float64x2_t cm,
                                    float64x2_t srsc, float64x2_t l_den, float64x2_t c_den,
                                    float64x2_t s, double C1, double C2)
 {
-    float64x2_t l, c;
-    lc_pair(rm, cm, srsc, l_den, c_den, C1, C2, &l, &c);
+    const float64x2_t l = l_pair(rm, cm, l_den, C1);
+    const float64x2_t c = c_pair(srsc, c_den, C2);
     add_pixel(sums, vgetq_lane_f64(l, 0), vgetq_lane_f64(c, 0), vgetq_lane_f64(s, 0));
     add_pixel(sums, vgetq_lane_f64(l, 1), vgetq_lane_f64(c, 1), vgetq_lane_f64(s, 1));
 }
@@ -229,31 +231,38 @@ void ssim_terms_neon(const float *ref_mu, const float *cmp_mu, const float *ref_
     for (; i + 4 <= n; i += 4) {
         const FloatTerms t = float_terms(ref_mu, cmp_mu, ref_sigma_sqd, cmp_sigma_sqd,
                                          sigma_both, i, vC1, vC2, vC3);
-        float64x2_t lo_l, lo_c, hi_l, hi_c;
-        lc_pair(vcvt_f64_f32(vget_low_f32(t.rm)), vcvt_f64_f32(vget_low_f32(t.cm)),
-                vcvt_f64_f32(vget_low_f32(t.srsc)), vcvt_f64_f32(vget_low_f32(t.l_den)),
-                vcvt_f64_f32(vget_low_f32(t.c_den)), C1, C2, &lo_l, &lo_c);
-        lc_pair(vcvt_high_f64_f32(t.rm), vcvt_high_f64_f32(t.cm), vcvt_high_f64_f32(t.srsc),
-                vcvt_high_f64_f32(t.l_den), vcvt_high_f64_f32(t.c_den), C1, C2, &hi_l, &hi_c);
-        vst1q_f64(l + i, lo_l);
-        vst1q_f64(l + i + 2, hi_l);
-        vst1q_f64(c + i, lo_c);
-        vst1q_f64(c + i + 2, hi_c);
+        if (l) {
+            vst1q_f64(l + i, l_pair(vcvt_f64_f32(vget_low_f32(t.rm)),
+                                    vcvt_f64_f32(vget_low_f32(t.cm)),
+                                    vcvt_f64_f32(vget_low_f32(t.l_den)), C1));
+            vst1q_f64(l + i + 2, l_pair(vcvt_high_f64_f32(t.rm), vcvt_high_f64_f32(t.cm),
+                                        vcvt_high_f64_f32(t.l_den), C1));
+        }
+        vst1q_f64(c + i, c_pair(vcvt_f64_f32(vget_low_f32(t.srsc)),
+                                vcvt_f64_f32(vget_low_f32(t.c_den)), C2));
+        vst1q_f64(c + i + 2, c_pair(vcvt_high_f64_f32(t.srsc), vcvt_high_f64_f32(t.c_den), C2));
         vst1q_f32(s + i, t.s);
     }
-    for (; i < n; i++)
+    for (; i < n; i++) {
+        double l_i;
         scalar_terms(ref_mu[i], cmp_mu[i], ref_sigma_sqd[i], cmp_sigma_sqd[i], sigma_both[i], C1,
-                     C2, C3, l + i, c + i, s + i);
+                     C2, C3, &l_i, c + i, s + i);
+        if (l)
+            l[i] = l_i;
+    }
 }
 
-void ssim_add_terms_neon(const double *l, const double *c, const float *s, int n,
-                         double *ssim_sum, double *l_sum, double *c_sum, double *s_sum)
+void ssim_add_terms_neon(const double *l, const double *c, const float *s, int n, double *l_sum,
+                         double *c_sum, double *s_sum)
 {
-    SsimSums sums = { *ssim_sum, *l_sum, *c_sum, *s_sum };
-    for (int i = 0; i < n; i++)
-        add_pixel(&sums, l[i], c[i], s[i]);
-    *ssim_sum = sums.ssim;
-    *l_sum = sums.l;
-    *c_sum = sums.c;
-    *s_sum = sums.s;
+    double local_l = *l_sum, local_c = *c_sum, local_s = *s_sum;
+    for (int i = 0; i < n; i++) {
+        if (l)
+            local_l += l[i];
+        local_c += c[i];
+        local_s += s[i];
+    }
+    *l_sum = local_l;
+    *c_sum = local_c;
+    *s_sum = local_s;
 }

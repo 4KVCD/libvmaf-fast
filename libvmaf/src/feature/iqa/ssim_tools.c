@@ -52,6 +52,7 @@
 #define ssim_variance_simd ssim_variance_avx2
 #define ssim_accumulate_simd ssim_accumulate_avx2
 #define ssim_terms_simd ssim_terms_avx2
+#define ssim_add_terms_simd ssim_add_terms_avx2
 #elif ARCH_AARCH64
 #include "../arm64/ssim_neon.h"
 #define SSIM_SIMD_FLAG VMAF_ARM_CPU_FLAG_NEON
@@ -59,6 +60,7 @@
 #define ssim_variance_simd ssim_variance_neon
 #define ssim_accumulate_simd ssim_accumulate_neon
 #define ssim_terms_simd ssim_terms_neon
+#define ssim_add_terms_simd ssim_add_terms_neon
 #endif
 
 #define MAX(x, y) (((x) > (y)) ? (x) : (y))
@@ -268,13 +270,8 @@ void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, int with_
     float *s = (float *)(c + pixels);
 #ifdef SSIM_SIMD_FLAG
     if (ssim_simd()) {
-#if ARCH_X86
-        if (!with_l)
-            l = NULL;
-#endif
-        /* NEON's always makes l */
         ssim_terms_simd(ref_mu, cmp_mu, ref_sigma_sqd, cmp_sigma_sqd, sigma_both, pixels,
-                        C1, C2, C3, l, c, s);
+                        C1, C2, C3, with_l ? l : NULL, c, s);
         return;
     }
 #endif
@@ -296,15 +293,9 @@ void _iqa_ssim_add_pixel_terms(const void *terms, int pixels, int with_l, double
     const double *l = terms;
     const double *c = l + pixels;
     const float *s = (const float *)(c + pixels);
-#if ARCH_X86
+#ifdef SSIM_SIMD_FLAG
     if (ssim_simd()) {
-        ssim_add_terms_avx2(with_l ? l : NULL, c, s, pixels, l_sum, c_sum, s_sum);
-        return;
-    }
-#elif ARCH_AARCH64
-    if (ssim_simd()) {
-        double ssim_sum = 0.0; /* the sum of l * c * s, which nobody needs */
-        ssim_add_terms_neon(l, c, s, pixels, &ssim_sum, l_sum, c_sum, s_sum);
+        ssim_add_terms_simd(with_l ? l : NULL, c, s, pixels, l_sum, c_sum, s_sum);
         return;
     }
 #endif
