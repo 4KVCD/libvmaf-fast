@@ -2581,7 +2581,7 @@ void adm_dwt2_8(const uint8_t *src, const adm_dwt_band_t *dst,
     }
 }
 
-static void adm_dwt2_8_lo(const uint8_t *src, const adm_dwt_band_t *dst,
+void adm_dwt2_8_lo(const uint8_t *src, const adm_dwt_band_t *dst,
                        AdmBuffer *buf, int w, int h, int src_stride,
                        int dst_stride)
 {
@@ -2642,7 +2642,7 @@ static void adm_dwt2_8_lo(const uint8_t *src, const adm_dwt_band_t *dst,
     }
 }
 
-static void adm_dwt2_16_lo(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
+void adm_dwt2_16_lo(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
                         int src_stride, int dst_stride, int inp_size_bits)
 {
     //16 bit only low-pass filtering using DWT2 
@@ -3358,8 +3358,13 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 #elif ARCH_AARCH64
     unsigned flags = vmaf_get_cpu_flags();
     if (flags & VMAF_ARM_CPU_FLAG_NEON) {
-        if (!(s->region[0].w % 8)) s->dwt2_8 = adm_dwt2_8_neon;
+        s->dwt2_8 = s->adm_skip_scale0 ? adm_dwt2_8_lo_neon : adm_dwt2_8_neon;
+        s->dwt2_16 = s->adm_skip_scale0 ? adm_dwt2_16_lo_neon : adm_dwt2_16_neon;
         s->adm_decouple = adm_decouple_neon;
+        s->adm_csf = adm_csf_neon;
+        s->i4_adm_csf = i4_adm_csf_neon;
+        s->adm_csf_den_scale = adm_csf_den_scale_neon;
+        s->adm_csf_den_s123 = adm_csf_den_s123_neon;
         s->adm_cm = adm_cm_neon;
         s->i4_adm_cm = i4_adm_cm_neon;
         s->adm_decouple_s123 = adm_decouple_s123_neon;

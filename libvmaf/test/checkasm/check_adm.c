@@ -99,7 +99,8 @@ static adm_dwt2_8_fn get_dwt2_8(unsigned cpu_flags, int w)
         fn = adm_dwt2_8_avx512;
 #endif
 #elif ARCH_AARCH64
-    if ((cpu_flags & VMAF_ARM_CPU_FLAG_NEON) && !(w % 8))
+    (void) w;
+    if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
         fn = adm_dwt2_8_neon;
 #endif
     return fn;
@@ -116,6 +117,8 @@ static adm_dwt2_16_fn get_dwt2_16(unsigned cpu_flags)
         fn = adm_dwt2_16_avx512;
 #endif
     return fn;
+#elif ARCH_AARCH64
+    return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) ? adm_dwt2_16_neon : adm_dwt2_16;
 #else
     (void) cpu_flags;
     return 0;
@@ -151,6 +154,8 @@ static adm_csf_fn get_csf(unsigned cpu_flags)
         fn = adm_csf_avx512;
 #endif
     return fn;
+#elif ARCH_AARCH64
+    return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) ? adm_csf_neon : adm_csf;
 #else
     (void) cpu_flags;
     return 0;
@@ -226,6 +231,8 @@ static adm_csf_den_scale_fn get_csf_den_scale(unsigned cpu_flags)
         fn = adm_csf_den_scale_avx512;
 #endif
     return fn;
+#elif ARCH_AARCH64
+    return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) ? adm_csf_den_scale_neon : adm_csf_den_scale;
 #else
     (void) cpu_flags;
     return 0;
@@ -243,6 +250,8 @@ static adm_csf_den_s123_fn get_csf_den_s123(unsigned cpu_flags)
         fn = adm_csf_den_s123_avx512;
 #endif
     return fn;
+#elif ARCH_AARCH64
+    return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) ? adm_csf_den_s123_neon : adm_csf_den_s123;
 #else
     (void) cpu_flags;
     return 0;
@@ -260,6 +269,8 @@ static i4_adm_csf_fn get_i4_csf(unsigned cpu_flags)
         fn = i4_adm_csf_avx512;
 #endif
     return fn;
+#elif ARCH_AARCH64
+    return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) ? i4_adm_csf_neon : i4_adm_csf;
 #else
     (void) cpu_flags;
     return 0;
@@ -974,7 +985,9 @@ static void check_adm_decouple_s123(void)
                 }
             }
             for (size_t g = 0; g < sizeof(gains) / sizeof(*gains); g++) {
+#if !ARCH_AARCH64
                 if (pattern >= 2 && pattern <= 4 && g) continue;
+#endif
                 const double gain = gains[g];
                 if (checkasm_check_func(get_decouple_s123(checkasm_get_cpu_flags()),
                                          "adm_decouple_s123_%dx%d_gain%g_pattern%d", w, h, gain, pattern))

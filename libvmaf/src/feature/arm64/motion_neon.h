@@ -9,4 +9,10 @@ uint64_t motion_score_pipeline_8_neon(const uint8_t *prev, ptrdiff_t prev_stride
                                       int32_t *y_row, unsigned w, unsigned h,
                                       unsigned bpc);
 
+// For samples of 9 to 14 bits.
+uint64_t motion_score_pipeline_16_neon(const uint8_t *prev, ptrdiff_t prev_stride,
+                                       const uint8_t *cur, ptrdiff_t cur_stride,
+                                       int32_t *y_row, unsigned w, unsigned h,
+                                       unsigned bpc);
+
 #endif /* ARM64_MOTION_NEON_H_ */
