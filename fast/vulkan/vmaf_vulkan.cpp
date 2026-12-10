@@ -98,6 +98,7 @@ vv::Tuning vv::Tuning::read()
     on("VV_SUBGROUP_SUM64", t.subgroupSum64);
     on("VV_RESIZE_2D", t.resize2d);
     on("VV_COLOUR_ACROSS", t.colourAcross);
+    on("VV_NARROW_SCRATCH", t.narrowScratch);
     if (const char *text = getenv("VV_COPY_THREADS"))
         t.copyThreads = (unsigned)std::clamp(atoi(text), 1, 16);
     if (const char *text = getenv("VV_SUBGROUP"))
@@ -308,6 +309,9 @@ void vv_context::choose_routes(const CreateFlags &f, const Tuning &tuning)
     // source (UPSAMPLE's down step's taps; no room, no pass): the one place
     // to keep its pass.
     colourAcross = tuning.colourAcross;
+    // And scratch that holds only 16-bit samples kept two a word: the one
+    // place to keep a word each.
+    narrowScratch = tuning.narrowScratch;
     // vif_fused adds up its group's sums with subgroup arithmetic (Vulkan
     // 1.1's, optional): without it, VIF's two passes.
     vmaf.vifFused = tuning.vifFused && gpu.subgroupSums;
@@ -499,7 +503,7 @@ int vv_context::clear_buffers()
 BuildEnv vv_context::build_env()
 {
     return BuildEnv{ gpu, builder, slots, w, h, bpc, strideBytes, planeBytes, disOffset, skip, direct, split,
-                     pictures, shared, resize2d, colourAcross, sharedChroma, sharedChromaSpacing, sharedChromaStride,
+                     pictures, shared, resize2d, colourAcross, narrowScratch, sharedChroma, sharedChromaSpacing, sharedChromaStride,
                      picRef, picDis, acc, divTable, bandsRef, bandsDis, motion, scored,
                      [this](Buffer &target, const void *data, size_t bytes) { return upload(target, data, bytes); },
                      [this] { return compile_pipelines(); } };

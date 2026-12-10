@@ -60,6 +60,7 @@ struct Tuning {
     bool samples8 = true;          // VV_SAMPLES8=0: no 8-bit samples in the shaders
     bool subgroupSum64 = true;     // VV_SUBGROUP_SUM64=0: 64-bit subgroup sums made of 32-bit ones
     bool resize2d = true;          // VV_RESIZE_2D=0: HDR VMAF's conversion, a pass for each resize (no STEP 5)
+    bool narrowScratch = true;     // VV_NARROW_SCRATCH=0: HDR VMAF's conversion, its 16-bit scratch samples a word each
     bool colourAcross = true;      // VV_COLOUR_ACROSS=0: HDR VMAF's conversion, the chroma's resize across up in its own pass (a room)
     unsigned copyThreads = 0;      // VV_COPY_THREADS=N (1 to 16): the threads copying frames in (0: the default)
     std::string subgroups;         // VV_SUBGROUP="shader=16,shader=8" or "*=16": shaders' SIMD widths

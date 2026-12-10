@@ -55,6 +55,7 @@
 #define PLACE_SCRATCH 1
 #define PLACE_LUMA 2
 #define PLACE_CHROMA 3
+#define PLACE_SCRATCH16 4  // scratch of 16-bit samples, two a word (the low one first), from word `base` on
 
 // The step record (picture_gpu_plan.h's VMAF_GPU_PLAN_S_*).
 #define S_PLANES 1
@@ -140,12 +141,17 @@ uint load(Place p, uint index)
         const uint at = p.base + index;
         return (source[at >> 1] >> ((at & 1u) * 16u)) & 0xFFFFu;
     }
+    if (p.where == PLACE_SCRATCH16) {
+        const uint at = 2u * p.base + index;
+        return (scratch[at >> 1] >> ((at & 1u) * 16u)) & 0xFFFFu;
+    }
     return scratch[p.base + index];
 }
 
 // Samples x and x + 1 of row y (the second only if `both`) of a plan buffer
-// `width` wide. A target's base and stride are even (the host checks), so
-// that x, which is even, starts a word.
+// `width` wide. A target's base and stride are even (the host checks), and
+// so is a 16-bit scratch buffer's width, so that x, which is even, starts a
+// word.
 void store2(Place p, uint width, uint x, uint y, uint v0, uint v1, bool both)
 {
     if (p.where == PLACE_SCRATCH) {
@@ -155,8 +161,12 @@ void store2(Place p, uint width, uint x, uint y, uint v0, uint v1, bool both)
             scratch[at + 1] = v1;
         return;
     }
-    const uint word = (p.base + y * p.stride + x) >> 1;
     const uint packed = (v0 & 0xFFFFu) | (both ? (v1 << 16) : 0u);
+    if (p.where == PLACE_SCRATCH16) {
+        scratch[p.base + ((y * width + x) >> 1)] = packed;
+        return;
+    }
+    const uint word = (p.base + y * p.stride + x) >> 1;
     if (p.where == PLACE_LUMA)
         targetLuma[word] = packed;
     else

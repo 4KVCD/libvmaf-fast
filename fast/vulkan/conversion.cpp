@@ -286,7 +286,9 @@ int Conversion::load_plan(int side, const uint32_t *plan, size_t words, int w, i
         if (resize) {
             const bool vertical = kind == VMAF_GPU_PLAN_RESIZE_FLOAT_V || kind == VMAF_GPU_PLAN_RESIZE_INT16_V;
             const uint32_t dim = vertical ? outH : outW, inDim = vertical ? inH : inW;
-            if ((vertical ? outW != inW : outH != inH) || width < 1 || width > 64
+            // (an int16 resize's samples at most its limit: 16 bits, which PLACE_SCRATCH16 keeps)
+            const bool int16 = kind == VMAF_GPU_PLAN_RESIZE_INT16_H || kind == VMAF_GPU_PLAN_RESIZE_INT16_V;
+            if ((vertical ? outW != inW : outH != inH) || width < 1 || width > 64 || (int16 && s[VMAF_GPU_PLAN_S_LIMIT] > 65535)
                 || !table_fits(table, (uint64_t)dim * (1 + width)))
                 return fail(-3, "a conversion plan resize's filter runs past the plan or its picture");
             for (uint32_t k = 0; k < dim; ++k)
@@ -397,6 +399,34 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
     for (const Upsample::Room &room : up.room)
         if (room.elements && room.buffer >= 0)
             touched[(size_t)room.buffer] = 1;
+    // Scratch that only ever holds 16-bit samples kept as such, two a word
+    // (convert.slang's PLACE_SCRATCH16; half the memory and the traffic):
+    // where every pass that writes the buffer writes words (an int16 resize,
+    // or F2W) at an even width (so that each of store2's pairs is a word of
+    // its own), and no room is in it.
+    std::vector<char> narrow(buffers, 0);
+    if (env.narrowScratch) {
+        for (uint32_t b = 0; b < buffers; ++b) {
+            const uint32_t *record = c.words.data() + c.words[VMAF_GPU_PLAN_H_BUFFERS] + b * VMAF_GPU_PLAN_BUFFER_WORDS;
+            narrow[b] = record[VMAF_GPU_PLAN_B_KIND] == VMAF_GPU_PLAN_SCRATCH;
+        }
+        for (const Upsample::Room &room : up.room)
+            if (room.elements && room.buffer >= 0)
+                narrow[(size_t)room.buffer] = 0;
+        for (uint32_t i = 0; i < steps; ++i) {
+            if (skip[i] || paired[i])  // (a pair's first writes shared memory)
+                continue;
+            const uint32_t *s = c.words.data() + c.words[VMAF_GPU_PLAN_H_STEPS] + i * VMAF_GPU_PLAN_STEP_WORDS;
+            const uint32_t kind = s[VMAF_GPU_PLAN_S_KIND];
+            for (uint32_t p = 0; p < s[VMAF_GPU_PLAN_S_PLANES]; ++p) {
+                const uint32_t out = s[VMAF_GPU_PLAN_S_OUT + p];
+                const bool words = kind == VMAF_GPU_PLAN_RESIZE_INT16_H || kind == VMAF_GPU_PLAN_RESIZE_INT16_V
+                                   || s[VMAF_GPU_PLAN_S_WRITE + 4 * p] == VMAF_GPU_PLAN_WRITE_F2W;
+                if (out < buffers && (!words || s[VMAF_GPU_PLAN_S_OUT_W] % 2 != 0))
+                    narrow[out] = 0;
+            }
+        }
+    }
     std::vector<uint32_t> places;
     uint64_t scratchWords = 0;
     std::vector<uint64_t> scratchAt(buffers);
@@ -412,9 +442,9 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
                 break;
             case VMAF_GPU_PLAN_SCRATCH:  // the side's own, the same for every slot: commit's first two barriers
                                          // (compute -> transfer -> compute) order it after the last frame's passes
-                places.insert(places.end(), { 1u, (uint32_t)scratchWords, 0u });
+                places.insert(places.end(), { narrow[b] ? 4u : 1u, (uint32_t)scratchWords, 0u });
                 if (touched[b])
-                    scratchWords += record[VMAF_GPU_PLAN_B_ELEMENTS];
+                    scratchWords += narrow[b] ? (record[VMAF_GPU_PLAN_B_ELEMENTS] + 1) / 2 : record[VMAF_GPU_PLAN_B_ELEMENTS];
                 break;
             default:  // the target's: luma at the features' stride, chroma in SpEED's layout (ref U, ref V, dis U, dis V)
                 if (plane == 0)
