@@ -267,11 +267,35 @@ static char *test_decouple_s123_matches_c()
     return NULL;
 }
 
+static char *test_csf_den_s123_matches_c()
+{
+    for (int run = 0; run < 4 * 60; ++run) {
+        const int bits = 3 + run / 4 % 30, extremes = run >= 4 * 30;
+        // The last size is one of a 4K picture's.
+        for (int w = 2; w <= 35; ++w) {
+            const int large = w == 35 && run % 20 == 0, width = large ? 960 : w, height = large ? 540 : 4 + w % 9;
+            AdmBuffer buf[2];
+            mu_assert("no memory", same_noise(buf, width, height, bits > 31 ? 31 : bits, extremes));
+            const int pitch = (int) (buf[0].ind_size_x >> 2), rows = (height + 1) / 2;
+            int same = 1;
+            for (int scale = 1; scale <= 3; ++scale) {
+                const double weight = (run & 3) == ADM_CSF_MODE_BARTEN ? 0.001 : 1.0;
+                const float c = adm_csf_den_s123(&buf[0].i4_ref_dwt2, scale, width, rows, pitch, 3.0, 1080, run & 3, weight, weight, 0.03125);
+                const float neon = adm_csf_den_s123_neon(&buf[0].i4_ref_dwt2, scale, width, rows, pitch, 3.0, 1080, run & 3, weight, weight, 0.03125);
+                same &= !memcmp(&c, &neon, sizeof c);
+            }
+            mu_assert("the NEON denominator of scales 1 to 3 differs from the C one", same_bands_then_free(buf, height) && same);
+        }
+    }
+    return NULL;
+}
+
 char *run_tests()
 {
     mu_run_test(test_wavelet_matches_c);
     mu_run_test(test_csf_den_scale_matches_c);
     mu_run_test(test_csf_matches_c);
     mu_run_test(test_decouple_s123_matches_c);
+    mu_run_test(test_csf_den_s123_matches_c);
     return NULL;
 }

@@ -964,6 +964,72 @@ void adm_decouple_s123_neon(AdmBuffer *buf, int w, int h, int stride,
     }
 }
 
+// The sum of |row[j]|^3 for j from left to right - 1, each of them shifted right
+// by 31 (or 30 if quarter) after the square and by shift_cub after the cube.
+static inline uint64_t i4_adm_cubes(const int32_t *row, int left, int right, bool quarter,
+                                    int shift_cub)
+{
+    // The C code adds a whole unit, not half of one, to the squares. Doubled (or
+    // times four), their high halves are the shifted ones.
+    const uint64x2_t unit = vdupq_n_u64(1ull << 32);
+    const uint64x2_t round = vdupq_n_u64(1ull << (shift_cub - 1));
+    const int64x2_t shift = vdupq_n_s64(-shift_cub);
+    uint64x2_t sum_lo = vdupq_n_u64(0), sum_hi = vdupq_n_u64(0);
+    int j = left;
+    for (; j + 4 <= right; j += 4) {
+        const uint32x4_t a = vreinterpretq_u32_s32(vabsq_s32(vld1q_s32(row + j)));
+        const uint32x4_t twice = vaddq_u32(a, a), b = quarter ? twice : a;
+        const uint64x2_t square_lo = vmlal_u32(unit, vget_low_u32(twice), vget_low_u32(b));
+        const uint64x2_t square_hi = vmlal_high_u32(unit, twice, b);
+        const uint32x4_t square = vuzp2q_u32(vreinterpretq_u32_u64(square_lo), vreinterpretq_u32_u64(square_hi));
+        const uint64x2_t cube_lo = vmlal_u32(round, vget_low_u32(square), vget_low_u32(a));
+        const uint64x2_t cube_hi = vmlal_high_u32(round, square, a);
+        sum_lo = vaddq_u64(sum_lo, vshlq_u64(cube_lo, shift));
+        sum_hi = vaddq_u64(sum_hi, vshlq_u64(cube_hi, shift));
+    }
+    uint64_t sum = vaddvq_u64(vaddq_u64(sum_lo, sum_hi));
+    for (; j < right; ++j) {
+        const uint64_t a = (uint64_t) abs(row[j]);
+        sum += (((a * a >> (quarter ? 30 : 31)) + 1) * a + (1ull << (shift_cub - 1))) >> shift_cub;
+    }
+    return sum;
+}
+
+float adm_csf_den_s123_neon(const i4_adm_dwt_band_t *src, int scale, int w, int h, int src_stride,
+                            double adm_norm_view_dist, int adm_ref_display_height,
+                            int adm_csf_mode, double adm_csf_scale, double adm_csf_diag_scale,
+                            double adm_noise_weight)
+{
+    // Within the borders the score leaves out.
+    const int left = w * ADM_BORDER_FACTOR - 0.5, top = h * ADM_BORDER_FACTOR - 0.5;
+    const int right = w - left, bottom = h - top;
+    // (The C code's rounding terms need two of each.)
+    if (right - left < 2 || bottom - top < 2)
+        return adm_csf_den_s123(src, scale, w, h, src_stride, adm_norm_view_dist, adm_ref_display_height,
+                                adm_csf_mode, adm_csf_scale, adm_csf_diag_scale, adm_noise_weight);
+    float factor[2];
+    adm_csf_factors(scale, adm_norm_view_dist, adm_ref_display_height, adm_csf_mode,
+                    adm_csf_scale, adm_csf_diag_scale, factor);
+
+    const uint32_t shift_cub = (uint32_t) ceil(log2(right - left));
+    const uint32_t shift_row = (uint32_t) ceil(log2(bottom - top));
+    const uint64_t round = 1ull << (shift_row - 1);
+    static const uint32_t bits[3] = { 32, 27, 23 };
+    const double unit = pow(2, bits[scale - 1] - shift_row - shift_cub);
+
+    const int32_t *const bands[3] = { src->band_h, src->band_v, src->band_d };
+    const float noise = powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / 3.0f);
+    float den = 0.0f;
+    for (int band = 0; band < 3; ++band) {
+        uint64_t sum = 0;
+        for (int i = top; i < bottom; ++i)
+            sum += (i4_adm_cubes(bands[band] + (ptrdiff_t) i * src_stride, left, right, scale == 2, shift_cub) + round) >> shift_row;
+        const double cubes = (double) (sum / unit) * pow(factor[band / 2], 3);
+        den += powf(cubes, 1.0f / 3.0f) + noise;
+    }
+    return den;
+}
+
 static void i4_adm_cm_sum_row(const i4_adm_dwt_band_t *f, int row, int stride,
                              int left, int right, int32_t *sum)
 {
