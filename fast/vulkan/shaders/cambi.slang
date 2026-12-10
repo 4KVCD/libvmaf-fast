@@ -362,8 +362,9 @@ void main(uint3 id : SV_DispatchThreadID)
 // pixels are in: one or two where the picture is flat, which is where pixels
 // are masked. For pads up to 32 (CVALUES otherwise).
 // A thread loads and counts the four pixels of a row whose counts share a word:
-// loading and counting them one by one was half of the pass on an RTX 3070, of
-// which the atomics only 3 %.
+// loading and counting them one by one was half of the pass on an RTX 3070. Of
+// each window of values only the columns that its own pixels reach are counted:
+// a second window is often a few pixels at one side of the tile.
 [[vk::binding(0, 0)]] StructuredBuffer<uint4> image;  // filtered (MASKED), four pixels of a row
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> cValues;
 [[vk::binding(2, 0)]] StructuredBuffer<float> reciprocal;
@@ -382,6 +383,7 @@ void main(uint3 id : SV_DispatchThreadID)
 groupshared uint gCounts[VALUES * WORDS + 1];  // [value - the window's first][column], a byte each (+ 1: window_count)
 groupshared uint gWindows;                 // the windows the tile's pixels are in (bits)
 groupshared uint gRowWindows[MAX_ROWS];   // and each row's
+groupshared uint gFirst[32], gLast[32];   // the first and last of the tile's columns with pixels in each window
 
 // A pixel not counted (above every window's values: one compare tells).
 #define NONE 0x10000
@@ -455,6 +457,10 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
     const int rows = y1 - y0;
     if (t == 0) gWindows = 0;
     for (int i = int(t); i < rows; i += 64) gRowWindows[i] = 0;
+    if (t < 32) {
+        gFirst[t] = S;
+        gLast[t] = 0;
+    }
     GroupMemoryBarrierWithGroupSync();
     // The windows of values the tile's masked, in-band pixels are in, in all
     // and row by row; the other pixels' c-values are 0.
@@ -471,6 +477,10 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
         }
     }
     InterlockedOr(gWindows, windows);
+    for (uint own = windows; own != 0; own &= own - 1) {
+        InterlockedMin(gFirst[firstbitlow(own)], t);
+        InterlockedMax(gLast[firstbitlow(own)], t);
+    }
     GroupMemoryBarrierWithGroupSync();
     // The local columns start at `left`, on a multiple of 4: up to 3 of them
     // are in no window, which window_count leaves out.
@@ -491,23 +501,28 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
         }
         ys += y0;
         ye += y0;
+        // The words its pixels' windows reach: only those are counted.
+        const int from = int(gFirst[k] + uint(margin - pad)) >> 2;
+        const int across = (int(gLast[k] + uint(margin + pad)) >> 2) - from + 1;
         for (uint i = t; i < VALUES * WORDS; i += 64) gCounts[i] = 0;
         GroupMemoryBarrierWithGroupSync();
         // The window of row ys, word by word, four loads at a time.
-        const int words = 2 * pad * WORDS;
+        const int words = 2 * pad * across;
+        const uint perRow = (1u << 20) / uint(across) + 1;  // (i * perRow) >> 20: i / across, i < 2^12
         for (int i0 = int(t); i0 < words; i0 += 256) {
-            int4 v[4];
+            int4 v[4], at;
             [unroll] for (int j = 0; j < 4; ++j) {
-                const int i = i0 + 64 * j;
-                v[j] = i < words ? pixels_at(ys - pad + i / WORDS, left + 4 * (i % WORDS), right) : int4(NONE);
+                const int i = i0 + 64 * j, row = int((uint(i) * perRow) >> 20);
+                at[j] = from + i - row * across;
+                v[j] = i < words ? pixels_at(ys - pad + row, left + 4 * at[j], right) : int4(NONE);
             }
-            [unroll] for (int j = 0; j < 4; ++j) count_pixels(v[j], uint(i0 + 64 * j) % WORDS, first, false);
+            [unroll] for (int j = 0; j < 4; ++j) count_pixels(v[j], uint(at[j]), first, false);
         }
-        // Each row's step: the entering row's words by the first WORDS threads,
+        // Each row's step: the entering row's words by the first `across` threads,
         // the leaving row's by the next, and each thread's own pixel (the
         // tile's column), read one step ahead.
-        const bool remove = t >= WORDS, counts4 = t < 2 * WORDS;
-        const uint word = remove ? t - WORDS : t;
+        const bool remove = int(t) >= across, counts4 = int(t) < 2 * across;
+        const uint word = uint(from) + (remove ? t - uint(across) : t);
         const int col = left + 4 * int(word);
         int4 next = remove ? int4(NONE) : pixels_at(ys + pad, col, right);
         int own = pixel_at(x, ys);

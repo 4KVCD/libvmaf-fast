@@ -211,7 +211,8 @@ int vv_context::init_v1(int deviceIndex, int width, int height, int bitDepth, in
 void vv_context::choose_subgroup_sizes(const Tuning &tuning)
 {
     if (gpu.narrowSubgroup) {
-        for (int shader : { kShader_cambi_cvalues_slide_16, kShader_cambi_cvalues_slide_24,
+        for (int shader : { kShader_cambi_cvalues_slide_8, kShader_cambi_cvalues_slide_16,
+                            kShader_cambi_cvalues_slide_24,
                             kShader_cambi_cvalues_slide, kShader_adm_fused_0_8,
                             kShader_adm_fused_0_16, kShader_adm_fused, kShader_adm_fused_0_8_img,
                             kShader_adm_fused_0_16_img, kShader_adm_fused_0_8_skip, kShader_adm_fused_0_16_skip,

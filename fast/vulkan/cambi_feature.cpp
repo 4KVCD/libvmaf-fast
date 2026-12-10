@@ -152,24 +152,27 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
             // scale, 2.42 -> 2.30 ms a frame at 4K and 1.08 -> 0.89 at 1080p
             // (taller bands, with fewer rows of each band's first window
             // counted, were slower: 32 and 64 rows took 2.85 and 3.54 at 4K).
+            // Scale 0 takes 8 too up to pad 16: on an RTX 3070 that is 1 to
+            // 11 % less time for the five scales, the most at 1080p.
             // CVALUES_LANES: the fastest at each scale on an M1 Pro.
             static const uint32_t kRows[V1_CAMBI_SCALES] = { 16, 8, 8, 4, 4 };
             static const uint32_t kLanesRows[V1_CAMBI_SCALES] = { 32, 16, 16, 8, 8 };
             const bool lanes = gpu.appleLanes;
-            const uint32_t rows = (lanes ? kLanesRows : kRows)[scale];
-            uint32_t constants[15] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)(c.window_size >> 1),
+            const int pad = c.window_size >> 1;
+            const uint32_t rows = lanes ? kLanesRows[scale] : scale == 0 && pad <= 16 ? 8 : kRows[scale];
+            uint32_t constants[15] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)pad,
                                        (uint32_t)c.vlt_luma, (uint32_t)c.v_band_base, (uint32_t)c.v_band_size };
             for (int d = 0; d < 4; ++d) {
                 constants[6 + d] = (uint32_t)c.tvi_for_diff[d];
                 constants[10 + d] = (uint32_t)c.diff_weights[d];
             }
             constants[14] = rows;
-            const bool slide = (c.window_size >> 1) <= 32 && c.v_band_size <= 32 * 56 && !cambiBruteForce;
+            const bool slide = pad <= 32 && c.v_band_size <= 32 * 56 && !cambiBruteForce;
             // The variant of the smallest shared tile that takes the pad: HDR
             // VMAF's 5158x2160 pictures (a letterboxed 4K film scaled to the
             // model's 2160 rows) have pad 20.
-            const int pad = c.window_size >> 1;
             const int slideShader = lanes ? (pad <= 16 ? kShader_cambi_cvalues_lanes_16 : kShader_cambi_cvalues_lanes)
+                                    : pad <= 8 ? kShader_cambi_cvalues_slide_8
                                     : pad <= 16 ? kShader_cambi_cvalues_slide_16
                                     : pad <= 24 ? kShader_cambi_cvalues_slide_24
                                                 : kShader_cambi_cvalues_slide;

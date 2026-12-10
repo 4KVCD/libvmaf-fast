@@ -110,6 +110,9 @@ CASES = [
          banded=True),
     case("v1_cambi_pad_27_odd", v1=True, w=3201, h=1799, frames=3, flags=(1 << 16) | (1 << 18), cambi=0,
          banded="right"),
+    # windows of 17 and 33 pixels: the most that CVALUES_SLIDE's two smaller variants take
+    case("v1_cambi_pad_8", v1=True, w=1920, h=1080, bits=10, frames=3, flags=ALONE, cambi=0, speedup=1080),
+    case("v1_cambi_pad_16", v1=True, w=1920, h=1080, frames=3, flags=ALONE, cambi=0, banded=True),
     case("v1_cambi_k_edges", v1=True, bits=10, cambi=0, frames=1, banded="right", k_edges=True),
     case("v1_speed_8", v1=True, speed=True),
     case("v1_speed_10", v1=True, bits=10, speed=True, cambi=0),
