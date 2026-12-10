@@ -32,6 +32,7 @@
 
 #include "picture.h"
 #include "integer_vif.h"
+#include "merged_models.h"
 
 #if ARCH_X86
 #include "x86/vif_avx2.h"
@@ -50,6 +51,10 @@ typedef struct VifState {
     void (*subsample_rd_16)(VifBuffer buf, unsigned w, unsigned h, int scale, int bpc);
     void (*vif_statistic_8)(VifPublicState *s, float *num, float *den, unsigned w, unsigned h);
     void (*vif_statistic_16)(VifPublicState *s, float *num, float *den, unsigned w, unsigned h, int bpc, int scale);
+    /* libvmaf-fast: for two gain limits at once, NULL where there is no such code */
+    void (*vif_statistic_8_two_limits)(VifPublicState *s, const double gain_limits[2], float num[2], float *den, unsigned w, unsigned h);
+    void (*vif_statistic_16_two_limits)(VifPublicState *s, const double gain_limits[2], float num[2], float *den, unsigned w, unsigned h, int bpc, int scale);
+    VmafMergedModels models;
     VmafDictionary *feature_name_dict;
 } VifState;
 
@@ -647,6 +652,8 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         s->subsample_rd_16 = vif_subsample_rd_16_avx2;
         s->vif_statistic_8 = vif_statistic_8_avx2;
         s->vif_statistic_16 = vif_statistic_16_avx2;
+        s->vif_statistic_8_two_limits = vif_statistic_8_two_limits_avx2;
+        s->vif_statistic_16_two_limits = vif_statistic_16_two_limits_avx2;
     }
 #if HAVE_AVX512
     if (flags & VMAF_X86_CPU_FLAG_AVX512) {
@@ -654,6 +661,8 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         s->subsample_rd_16 = vif_subsample_rd_16_avx512;
         s->vif_statistic_8 = vif_statistic_8_avx512;
         s->vif_statistic_16 = vif_statistic_16_avx512;
+        s->vif_statistic_8_two_limits = NULL;
+        s->vif_statistic_16_two_limits = NULL;
     }
 #endif
 #elif ARCH_AARCH64
@@ -672,16 +681,13 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 
     if (vif_buffer_alloc(&s->public.buf, w, h, bpc)) goto fail;
 
-    s->feature_name_dict =
-        vmaf_feature_name_dict_from_provided_features(fex->provided_features,
-                fex->options, s);
-    if (!s->feature_name_dict) goto fail;
+    if (vmaf_merged_models_init(&s->models, fex, offsetof(VifState, feature_name_dict)))
+        goto fail;
 
     return 0;
 
 fail:
     vif_buffer_free(&s->public.buf);
-    vmaf_dictionary_free(&s->feature_name_dict);
     return -ENOMEM;
 }
 
@@ -793,6 +799,49 @@ static int write_scores(VmafFeatureCollector *feature_collector, unsigned index,
     return err;
 }
 
+/*
+ * libvmaf-fast: one scale's statistic for all models (merged_models.h). They differ in the gain limit alone,
+ * which only the numerator depends on.
+ */
+static void vif_statistic(VifState *s, VifScore *scores, unsigned w, unsigned h, int bpc, int scale)
+{
+    const VifState *const *models = (const VifState *const *) s->models.priv;
+    double limits[VMAF_FEATURE_EXTRACTOR_MAX_MERGED + 1];
+    float num[VMAF_FEATURE_EXTRACTOR_MAX_MERGED + 1], den = 0;
+    unsigned limit_of[VMAF_FEATURE_EXTRACTOR_MAX_MERGED + 1], cnt = 0;
+    for (unsigned i = 0; i < s->models.cnt; i++) {
+        const double limit = models[i]->public.vif_enhn_gain_limit;
+        unsigned l = 0;
+        while (l < cnt && limits[l] != limit) l++;
+        if (l == cnt) limits[cnt++] = limit;
+        limit_of[i] = l;
+    }
+
+    const bool first_8 = bpc == 8 && scale == 0;
+    for (unsigned l = 0; l < cnt;) {
+        if (cnt - l >= 2 && s->vif_statistic_16_two_limits) {
+            if (first_8)
+                s->vif_statistic_8_two_limits(&s->public, &limits[l], &num[l], &den, w, h);
+            else
+                s->vif_statistic_16_two_limits(&s->public, &limits[l], &num[l], &den, w, h, bpc, scale);
+            l += 2;
+        } else {
+            s->public.vif_enhn_gain_limit = limits[l];
+            if (first_8)
+                s->vif_statistic_8(&s->public, &num[l], &den, w, h);
+            else
+                s->vif_statistic_16(&s->public, &num[l], &den, w, h, bpc, scale);
+            l++;
+        }
+    }
+    s->public.vif_enhn_gain_limit = limits[0];  /* its own */
+
+    for (unsigned i = 0; i < s->models.cnt; i++) {
+        scores[i].scale[scale].num = num[limit_of[i]];
+        scores[i].scale[scale].den = den;
+    }
+}
+
 static int extract(VmafFeatureExtractor *fex,
                    VmafPicture *ref_pic, VmafPicture *ref_pic_90,
                    VmafPicture *dist_pic, VmafPicture *dist_pic_90,
@@ -826,7 +875,7 @@ static int extract(VmafFeatureExtractor *fex,
     if (s->vif_skip_scale0) {
         scale_start = 1;
     }
-    VifScore vif_score;
+    VifScore vif_scores[VMAF_FEATURE_EXTRACTOR_MAX_MERGED + 1];
     for (unsigned scale = scale_start; scale < 4; ++scale) {
         if (scale > 0) {
             if (ref_pic->bpc == 8 && scale == 1)
@@ -837,24 +886,29 @@ static int extract(VmafFeatureExtractor *fex,
             w /= 2; h /= 2;
         }
 
-        if (ref_pic->bpc == 8 && scale == 0) {
-            s->vif_statistic_8(&s->public, &vif_score.scale[scale].num, &vif_score.scale[scale].den, w, h);
-        }
-        else {
-            s->vif_statistic_16(&s->public, &vif_score.scale[scale].num, &vif_score.scale[scale].den, w, h, ref_pic->bpc, scale);
-        }
-
+        vif_statistic(s, vif_scores, w, h, ref_pic->bpc, scale);
     }
 
-    return write_scores(feature_collector, index, vif_score, s);
+    int err = 0;
+    for (unsigned i = 0; i < s->models.cnt; i++)
+        err |= write_scores(feature_collector, index, vif_scores[i], s->models.priv[i]);
+    return err;
 }
 
 static int close(VmafFeatureExtractor *fex)
 {
     VifState *s = fex->priv;
     vif_buffer_free(&s->public.buf);
-    vmaf_dictionary_free(&s->feature_name_dict);
+    vmaf_merged_models_close(&s->models);
     return 0;
+}
+
+/* libvmaf-fast: all but the gain limit, the names and the debug features is shared */
+static int merge(VmafFeatureExtractorContext *existing,
+                 VmafFeatureExtractorContext *incoming)
+{
+    const VifState *a = existing->fex->priv, *b = incoming->fex->priv;
+    return a->vif_skip_scale0 == b->vif_skip_scale0;
 }
 
 static const char *provided_features[] = {
@@ -871,6 +925,7 @@ VmafFeatureExtractor vmaf_fex_integer_vif = {
     .name = "vif",
     .init = init,
     .extract = extract,
+    .merge = merge,
     .options = options,
     .close = close,
     .priv_size = sizeof(VifState),

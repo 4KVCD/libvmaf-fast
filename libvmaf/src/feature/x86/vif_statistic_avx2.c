@@ -340,13 +340,16 @@ static FORCE_INLINE __m256i multiply_high_rounded(__m256i a, __m256i b)
 
 /* ---------------------------- The statistic ---------------------------- */
 
+/* VMAF's gain limit and NEG's: more are calculated in turn */
+#define MAX_LIMITS 2
+
 /* A row's sums: 8 x 32 bits, flat_dis 4 x 64 bits */
 typedef struct {
-    __m256i num_log, den_log, flat_dis, flat_count;
+    __m256i num_log[MAX_LIMITS], den_log, flat_dis, flat_count;
 } RowSums;
 
 typedef struct {
-    int64_t num_log, den_log, flat_dis, flat_count;
+    int64_t num_log[MAX_LIMITS], den_log, flat_dis, flat_count;
 } Sums;
 
 /* log2_32() of integer_vif.h, for x from 2^17 to 2^31 - 1 */
@@ -385,14 +388,15 @@ static FORCE_INLINE __m256d gain_term(__m256d g, __m256d sigma1_sq, double gain_
 
 /*
  * Adds 8 pixels, those where `inside` is set, to the sums; the comments in
- * vif_statistic_8 explain the formulas. All logarithms are of numbers below
- * 2^31. The variances stay below 2^30. g * g * sigma1_sq is sigma12 * sigma12 /
+ * vif_statistic_8 explain the formulas. The numerator's logarithm is all that
+ * depends on the gain limit. All logarithms are of numbers below 2^31. The
+ * variances stay below 2^30. g * g * sigma1_sq is sigma12 * sigma12 /
  * sigma1_sq: at most sigma2_sq with exact numbers, but the mean is rounded, which
  * can take 2^16 from sigma1_sq. That is at least 2^17 here, so at most a third of
  * the true one is gone, and the quotient at most about 1.5 * 2^30 = 1.63e9 with
  * what rounding adds to sigma12. With sigma_nsq it is still below 2^31.
  */
-static FORCE_INLINE void add_pixels(RowSums *sums, const uint16_t *log2_table, double gain_limit, __m256i inside,
+static FORCE_INLINE void add_pixels(RowSums *sums, const uint16_t *log2_table, const double *gain_limits, int n_limits, __m256i inside,
                                     __m256i sigma1_sq, __m256i sigma2_sq, __m256i sigma12)
 {
     const __m256i zero = _mm256_setzero_si256(), sigma_nsq = _mm256_set1_epi32(65536 << 1);
@@ -424,9 +428,11 @@ static FORCE_INLINE void add_pixels(RowSums *sums, const uint16_t *log2_table, d
     /* Other pixels get the logarithm of sigma_nsq, twice: numbers it can take */
     const __m256i noise = _mm256_add_epi32(sigma_nsq, _mm256_and_si256(related, _mm256_max_epi32(sv_sq, zero)));
     const __m256i log_noise = log2_avx2(log2_table, noise);
-    const __m256i gain = truncate(gain_term(g_lo, s1_lo, gain_limit), gain_term(g_hi, s1_hi, gain_limit));
-    const __m256i log_total = log2_avx2(log2_table, _mm256_add_epi32(noise, _mm256_and_si256(related, gain)));
-    sums->num_log = _mm256_add_epi32(sums->num_log, _mm256_sub_epi32(log_total, log_noise));
+    for (int l = 0; l < n_limits; l++) {
+        const __m256i gain = truncate(gain_term(g_lo, s1_lo, gain_limits[l]), gain_term(g_hi, s1_hi, gain_limits[l]));
+        const __m256i log_total = log2_avx2(log2_table, _mm256_add_epi32(noise, _mm256_and_si256(related, gain)));
+        sums->num_log[l] = _mm256_add_epi32(sums->num_log[l], _mm256_sub_epi32(log_total, log_noise));
+    }
 }
 
 static FORCE_INLINE int64_t sum_epi32(__m256i x)
@@ -446,12 +452,13 @@ static FORCE_INLINE int64_t sum_epi64(__m256i x)
 }
 
 /* The row in buf.tmp, filtered down and padded, filtered across and added up */
-static FORCE_INLINE void add_row(Sums *sums, const VifPublicState *s, unsigned w, const TapPairs *taps, int n_taps)
+static FORCE_INLINE void add_row(Sums *sums, const VifPublicState *s, const double *gain_limits, int n_limits, unsigned w,
+                                 const TapPairs *taps, int n_taps)
 {
     static const int32_t first_lanes[16] = { -1, -1, -1, -1, -1, -1, -1, -1 };
     const VifBuffer *buf = &s->buf;
     const __m256i zero = _mm256_setzero_si256();
-    RowSums row = { zero, zero, zero, zero };
+    RowSums row = { { zero, zero }, zero, zero, zero };
     Pairs mu1, mu2, ref[2], dis[2], ref_dis[2];  /* [0]: low halves, [1]: high */
 
     for (unsigned tile = 0; tile < w; tile += TILE) {
@@ -471,25 +478,28 @@ static FORCE_INLINE void add_row(Sums *sums, const VifPublicState *s, unsigned w
             const __m256i xx = filter_across_halves(&ref[0], &ref[1], j, taps, n_taps);
             const __m256i yy = filter_across_halves(&dis[0], &dis[1], j, taps, n_taps);
             const __m256i xy = filter_across_halves(&ref_dis[0], &ref_dis[1], j, taps, n_taps);
-            add_pixels(&row, s->log2_table, s->vif_enhn_gain_limit, inside,
+            add_pixels(&row, s->log2_table, gain_limits, n_limits, inside,
                        _mm256_sub_epi32(xx, multiply_high_rounded(m1, m1)),
                        _mm256_sub_epi32(yy, multiply_high_rounded(m2, m2)),
                        _mm256_sub_epi32(xy, multiply_high_rounded(m1, m2)));
         }
     }
-    sums->num_log += sum_epi32(row.num_log);
+    for (int l = 0; l < n_limits; l++) sums->num_log[l] += sum_epi32(row.num_log[l]);
     sums->den_log += sum_epi32(row.den_log);
     sums->flat_dis += sum_epi64(row.flat_dis);
     sums->flat_count += sum_epi32(row.flat_count);
 }
 
-static void store_scores(const Sums *sums, float *num, float *den)
+static void store_scores(const Sums *sums, int n_limits, float *num, float *den)
 {
-    num[0] = (float) (sums->num_log / 2048.0 + (sums->flat_count - ((sums->flat_dis) / 16384.0) / (65025.0)));
+    for (int l = 0; l < n_limits; l++)
+        num[l] = (float) (sums->num_log[l] / 2048.0 + (sums->flat_count - ((sums->flat_dis) / 16384.0) / (65025.0)));
     den[0] = (float) (sums->den_log / 2048.0 + sums->flat_count);
 }
 
-void vif_statistic_8_avx2(struct VifPublicState *s, float *num, float *den, unsigned w, unsigned h)
+/* n_limits and n_taps are constants where these are called: the loops over them unroll */
+static FORCE_INLINE void statistic_8(struct VifPublicState *s, const double *gain_limits, int n_limits, float *num, float *den,
+                                     unsigned w, unsigned h)
 {
     enum { N_TAPS = 17 };
     const TapPairs taps = pair_up_taps(vif_filter1d_table[0], N_TAPS);
@@ -497,14 +507,13 @@ void vif_statistic_8_avx2(struct VifPublicState *s, float *num, float *den, unsi
     for (unsigned i = 0; i < h; ++i) {
         for (unsigned j = 0; j < w; j += 16) filter_down_8(&s->buf, i, j);
         PADDING_SQ_DATA(s->buf, w, N_TAPS / 2);
-        add_row(&sums, s, w, &taps, N_TAPS);
+        add_row(&sums, s, gain_limits, n_limits, w, &taps, N_TAPS);
     }
-    store_scores(&sums, num, den);
+    store_scores(&sums, n_limits, num, den);
 }
 
-/* n_taps is a constant where this is called, so that the loops over taps unroll */
-static FORCE_INLINE void statistic_16(struct VifPublicState *s, float *num, float *den, unsigned w, unsigned h,
-                                      int bpc, int scale, int n_taps)
+static FORCE_INLINE void statistic_16_taps(struct VifPublicState *s, const double *gain_limits, int n_limits, float *num,
+                                           float *den, unsigned w, unsigned h, int bpc, int scale, int n_taps)
 {
     const int shift = scale ? 16 : bpc, shift_sq = scale ? 16 : 2 * (bpc - 8);
     const TapPairs taps = pair_up_taps(vif_filter1d_table[scale], n_taps);
@@ -512,17 +521,40 @@ static FORCE_INLINE void statistic_16(struct VifPublicState *s, float *num, floa
     for (unsigned i = 0; i < h; ++i) {
         for (unsigned j = 0; j < w; j += 16) filter_down_16(&s->buf, i, j, scale, n_taps, shift, shift_sq);
         PADDING_SQ_DATA(s->buf, w, n_taps / 2);
-        add_row(&sums, s, w, &taps, n_taps);
+        add_row(&sums, s, gain_limits, n_limits, w, &taps, n_taps);
     }
-    store_scores(&sums, num, den);
+    store_scores(&sums, n_limits, num, den);
+}
+
+static FORCE_INLINE void statistic_16(struct VifPublicState *s, const double *gain_limits, int n_limits, float *num,
+                                      float *den, unsigned w, unsigned h, int bpc, int scale)
+{
+    switch (scale) {
+    case 0: statistic_16_taps(s, gain_limits, n_limits, num, den, w, h, bpc, 0, 17); break;
+    case 1: statistic_16_taps(s, gain_limits, n_limits, num, den, w, h, bpc, 1, 9); break;
+    case 2: statistic_16_taps(s, gain_limits, n_limits, num, den, w, h, bpc, 2, 5); break;
+    default: statistic_16_taps(s, gain_limits, n_limits, num, den, w, h, bpc, 3, 3); break;
+    }
+}
+
+void vif_statistic_8_avx2(struct VifPublicState *s, float *num, float *den, unsigned w, unsigned h)
+{
+    statistic_8(s, &s->vif_enhn_gain_limit, 1, num, den, w, h);
 }
 
 void vif_statistic_16_avx2(struct VifPublicState *s, float *num, float *den, unsigned w, unsigned h, int bpc, int scale)
 {
-    switch (scale) {
-    case 0: statistic_16(s, num, den, w, h, bpc, 0, 17); break;
-    case 1: statistic_16(s, num, den, w, h, bpc, 1, 9); break;
-    case 2: statistic_16(s, num, den, w, h, bpc, 2, 5); break;
-    default: statistic_16(s, num, den, w, h, bpc, 3, 3); break;
-    }
+    statistic_16(s, &s->vif_enhn_gain_limit, 1, num, den, w, h, bpc, scale);
+}
+
+void vif_statistic_8_two_limits_avx2(struct VifPublicState *s, const double gain_limits[2], float num[2], float *den,
+                                     unsigned w, unsigned h)
+{
+    statistic_8(s, gain_limits, 2, num, den, w, h);
+}
+
+void vif_statistic_16_two_limits_avx2(struct VifPublicState *s, const double gain_limits[2], float num[2], float *den,
+                                      unsigned w, unsigned h, int bpc, int scale)
+{
+    statistic_16(s, gain_limits, 2, num, den, w, h, bpc, scale);
 }

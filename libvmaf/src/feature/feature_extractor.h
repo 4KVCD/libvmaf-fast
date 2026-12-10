@@ -50,6 +50,9 @@ enum VmafFeatureExtractorFlags {
 
 struct VmafFeatureExtractorContext;
 
+/* libvmaf-fast: how many contexts one can have merged into it */
+#define VMAF_FEATURE_EXTRACTOR_MAX_MERGED 15
+
 typedef struct VmafFeatureExtractor {
     const char *name; ///< Name of feature extractor.
     /**
@@ -100,12 +103,15 @@ typedef struct VmafFeatureExtractor {
      * Merge callback. Optional. During registration, when `incoming` would
      * otherwise be registered as a distinct instance of this same extractor,
      * the registry offers it to an already-registered instance through this
-     * callback. Return 1 if `existing` absorbed `incoming` (the registry then
-     * discards `incoming`, as with a dedup hit), 0 to decline, or a negative
-     * error code.
+     * callback. Return 1 if `existing` absorbs `incoming`: the registry then
+     * links it to `existing->fex->merged`, and `existing` has to calculate its
+     * scores as well (see merged_models.h). Return 0 to decline, or a negative
+     * error code. Not called once pictures were read, nor with more than
+     * VMAF_FEATURE_EXTRACTOR_MAX_MERGED.
      */
     int (*merge)(struct VmafFeatureExtractorContext *existing,
                  struct VmafFeatureExtractorContext *incoming);
+    struct VmafFeatureExtractorContext *merged; ///< Contexts merged into this one, linked by their own `merged`. Set and owned by the registry, for init() alone to read.
     const VmafOption *options; ///< Optional initialization options.
     void *priv; ///< Custom data.
     size_t priv_size; ///< sizeof private data.

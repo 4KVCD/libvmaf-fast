@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <checkasm/checkasm.h>
 #include <checkasm/test.h>
@@ -81,6 +82,49 @@ static vif_statistic_16_fn get_vif_statistic_16(unsigned cpu_flags)
         fn = vif_statistic_16_neon;
 #endif
     return fn;
+}
+
+typedef void (*vif_two_limits_fn)(struct VifPublicState *s,
+                                  const double gain_limits[2], float num[2],
+                                  float *den, unsigned w, unsigned h, int bpc,
+                                  int scale);
+
+/* Two gain limits at once, against the plain C for one after the other */
+static void vif_two_limits(struct VifPublicState *s,
+                           const double gain_limits[2], float num[2],
+                           float *den, unsigned w, unsigned h, int bpc,
+                           int scale)
+{
+    for (int l = 0; l < 2; l++) {
+        s->vif_enhn_gain_limit = gain_limits[l];
+        if (bpc == 8 && !scale)
+            vif_statistic_8(s, &num[l], den, w, h);
+        else
+            vif_statistic_16(s, &num[l], den, w, h, bpc, scale);
+    }
+}
+
+#if ARCH_X86
+static void vif_two_limits_avx2(struct VifPublicState *s,
+                                const double gain_limits[2], float num[2],
+                                float *den, unsigned w, unsigned h, int bpc,
+                                int scale)
+{
+    if (bpc == 8 && !scale)
+        vif_statistic_8_two_limits_avx2(s, gain_limits, num, den, w, h);
+    else
+        vif_statistic_16_two_limits_avx2(s, gain_limits, num, den, w, h, bpc,
+                                         scale);
+}
+#endif
+
+static vif_two_limits_fn get_vif_two_limits(unsigned cpu_flags)
+{
+    (void) cpu_flags;
+#if ARCH_X86
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2) return vif_two_limits_avx2;
+#endif
+    return vif_two_limits;
 }
 
 static subsample_rd_8_fn get_subsample_rd_8(unsigned cpu_flags)
@@ -247,6 +291,56 @@ static void check_vif_statistic_16(void)
     }
 }
 
+static void check_vif_two_limits(void)
+{
+    checkasm_declare(void, struct VifPublicState *, const double *, float *,
+                      float *, unsigned, unsigned, int, int);
+
+    if (!checkasm_check_func(get_vif_two_limits(checkasm_get_cpu_flags()),
+                              "vif_two_limits"))
+        return;
+
+    static const struct { int bpc, scale; } configs[] = {
+        { 8, 0 }, { 10, 0 }, { 8, 1 }, { 8, 2 }, { 8, 3 },
+    };
+
+    static VifPublicState s;
+    log_generate(s.log2_table);
+    for (unsigned w = first_statistic_w; w <= last_statistic_w; w += 7) {
+        const unsigned h = 17;
+        for (size_t j = 0; j < sizeof(configs) / sizeof(*configs); j++) {
+            const int bpc = configs[j].bpc, scale = configs[j].scale;
+            const int bytes = bpc == 8 && !scale ? 1 : 2;
+            const unsigned mask = scale ? 0xffff : (1u << bpc) - 1;
+            if (vif_buffer_alloc(&s.buf, w, h, bytes * 8)) continue;
+
+            for (unsigned r = 0; r < h; r++)
+                for (unsigned c = 0; c < w; c++) {
+                    const size_t at = r * s.buf.stride + c * bytes;
+                    unsigned x, y;
+                    random_samples(mask, 1, &x, &y);
+                    memcpy((char *) s.buf.ref + at, &x, bytes);
+                    memcpy((char *) s.buf.dis + at, &y, bytes);
+                }
+            pad_top_and_bottom(s.buf, h, vif_filter1d_width[scale]);
+
+            float num_c[2] = { 0 }, num_a[2] = { 0 }, den_c = 0, den_a = 0;
+            checkasm_call_ref(&s, gain_limits, num_c, &den_c, w, h, bpc, scale);
+            checkasm_call_new(&s, gain_limits, num_a, &den_a, w, h, bpc, scale);
+
+            if (num_c[0] != num_a[0] || num_c[1] != num_a[1] || den_c != den_a) {
+                if (checkasm_fail())
+                    fprintf(stderr,
+                            "%ux%u bpc=%d scale=%d: expected {%f,%f,%f}, got "
+                            "{%f,%f,%f}\n",
+                            w, h, bpc, scale, num_c[0], num_c[1], den_c,
+                            num_a[0], num_a[1], den_a);
+            }
+            vif_buffer_free(&s.buf);
+        }
+    }
+}
+
 static void check_subsample_rd_8(void)
 {
     checkasm_declare(void, VifBuffer, unsigned, unsigned);
@@ -364,6 +458,9 @@ void checkasm_check_vif(void)
 
     check_vif_statistic_16();
     checkasm_report("vif_statistic_16");
+
+    check_vif_two_limits();
+    checkasm_report("vif_two_limits");
 
     check_subsample_rd_8();
     checkasm_report("subsample_rd_8");

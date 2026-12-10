@@ -28,6 +28,10 @@ typedef struct {
 
 int feature_extractor_vector_init(RegisteredFeatureExtractors *rfe);
 
+enum FeatureExtractorVectorFlags {
+    FEX_VECTOR_PICTURES_READ = 1 << 0, ///< too late to merge: contexts may run
+};
+
 int feature_extractor_vector_append(RegisteredFeatureExtractors *rfe,
                                     VmafFeatureExtractorContext *fex_ctx,
                                     uint64_t flags);
