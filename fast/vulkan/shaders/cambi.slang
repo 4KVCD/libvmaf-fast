@@ -559,7 +559,25 @@ uint c_value(uint scale, uint i)
 
 #if STAGE == 8
 groupshared uint gHist[4096];
-groupshared uint64_t gLane[256];
+groupshared uint2 gLane[256];
+
+// The lanes' sums as two 32-bit words (low, high): no 64-bit arithmetic, which
+// Intel's GPUs emulate (the uint64_t sums took cambi_hist on a Core Ultra 9
+// 285K's iGPU from 1.27 to 2.35 ms at 4K). The same bits: whole numbers added
+// modulo 2^64 in any order.
+// A c-value's units of 2^-24, (bits' mantissa) << (e - 126) for e in
+// [126, 142): below 2^39, its low 32 bits and the rest.
+uint2 units_words(uint bits, uint e)
+{
+    const uint mantissa = (bits & 0x7FFFFFu) | 0x800000u, shift = e - 126;
+    return uint2(mantissa << shift, (mantissa >> 16) >> (16 - shift));
+}
+
+uint2 add_words(uint2 a, uint2 b)
+{
+    const uint low = a.x + b.x;
+    return uint2(low, a.y + b.y + (low < b.x ? 1u : 0u));
+}
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -579,7 +597,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     // thread's values are all in lane local & 7 (its own sum), but those last
     // ones, added to lane 0 at once.
     const uint whole = n & ~7u;
-    uint64_t sum = 0;
+    uint2 sum = uint2(0, 0);
     bool inexact = false;
     for (uint i = group.x * 256 + local; i < n; i += stride) {
         const uint bits = c_value(scale, i);
@@ -591,9 +609,9 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
             bin = bits >> 20;
             const uint e = bits >> 23;
             if (e >= 126 && e < 142) {
-                const uint64_t units = uint64_t((bits & 0x7FFFFFu) | 0x800000u) << (e - 126);
+                const uint2 units = units_words(bits, e);
                 if (i < whole)
-                    sum += units;
+                    sum = add_words(sum, units);
                 else
                     acc_add64(acc, pc[11] + scale * 8, units);
             } else {
@@ -612,10 +630,10 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         gLane[local] = sum;
         GroupMemoryBarrierWithGroupSync();
         for (uint step = 128; step >= 8; step >>= 1) {
-            if (local < step) gLane[local] += gLane[local + step];
+            if (local < step) gLane[local] = add_words(gLane[local], gLane[local + step]);
             GroupMemoryBarrierWithGroupSync();
         }
-        if (local < 8 && gLane[local] != 0) acc_add64(acc, pc[11] + scale * 8 + local, gLane[local]);
+        if (local < 8 && any(gLane[local] != 0)) acc_add64(acc, pc[11] + scale * 8 + local, gLane[local]);
         if (WaveActiveAnyTrue(inexact) && WaveIsFirstLane()) InterlockedOr(state[STATE_INEXACT + scale], 1u);
     }
     GroupMemoryBarrierWithGroupSync();
