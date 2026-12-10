@@ -59,9 +59,10 @@ static motion_pipeline_fn get_pipeline_8(unsigned cpu_flags)
     return fn;
 }
 
-static motion_pipeline_fn get_pipeline_16(unsigned cpu_flags)
+static motion_pipeline_fn get_pipeline_16(unsigned cpu_flags, unsigned bpc)
 {
 #if ARCH_X86
+    (void) bpc;
     motion_pipeline_fn fn = motion_score_pipeline_16;
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
         fn = motion_score_pipeline_16_avx2;
@@ -70,8 +71,12 @@ static motion_pipeline_fn get_pipeline_16(unsigned cpu_flags)
         fn = motion_score_pipeline_16_avx512;
 #endif
     return fn;
+#elif ARCH_AARCH64
+    return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) && bpc <= 14 ?
+        motion_score_pipeline_16_neon : motion_score_pipeline_16;
 #else
     (void) cpu_flags;
+    (void) bpc;
     return 0;
 #endif
 }
@@ -136,7 +141,7 @@ static void check_motion_16(unsigned bpc)
     checkasm_declare(uint64_t, const uint8_t *, ptrdiff_t, const uint8_t *,
                       ptrdiff_t, int32_t *, unsigned, unsigned, unsigned);
 
-    if (checkasm_check_func(get_pipeline_16(checkasm_get_cpu_flags()),
+    if (checkasm_check_func(get_pipeline_16(checkasm_get_cpu_flags(), bpc),
                              "motion_score_pipeline_16_%dbpc", bpc))
     {
         INITIALIZE_BUF(prev);
@@ -185,6 +190,7 @@ void checkasm_check_motion(void)
 
     check_motion_16(10);
     check_motion_16(12);
+    check_motion_16(14);
     check_motion_16(16);
     checkasm_report("motion_score_pipeline_16");
 }

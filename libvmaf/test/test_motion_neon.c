@@ -7,18 +7,28 @@
 #include "feature/feature_extractor.h"
 #include "feature/feature_collector.h"
 
-static void fill_random_luma(VmafPicture *pic, unsigned seed)
+enum { NOISE, ENDS, FLAT, CONTENTS };
+
+// Noise, only the two ends of the range, or one value everywhere: the largest
+// for an odd seed, else 0.
+static void fill_luma(VmafPicture *pic, unsigned seed, int content)
 {
+    const unsigned max = (1u << pic->bpc) - 1;
     srand(seed);
-    uint8_t *data = pic->data[0];
     for (unsigned i = 0; i < pic->h[0]; i++) {
+        uint8_t *row = (uint8_t *)pic->data[0] + i * pic->stride[0];
         for (unsigned j = 0; j < pic->w[0]; j++) {
-            data[i * pic->stride[0] + j] = (uint8_t)(rand() % 256);
+            const unsigned value = content == NOISE ? (unsigned)rand() % (max + 1) :
+                (content == ENDS ? (unsigned)rand() : seed) & 1 ? max : 0;
+            if (pic->bpc == 8)
+                row[j] = (uint8_t)value;
+            else
+                ((uint16_t *)row)[j] = (uint16_t)value;
         }
     }
 }
 
-static int compute_motion_sad(unsigned w, unsigned h,
+static int compute_motion_sad(unsigned w, unsigned h, unsigned bpc, int content,
                               unsigned seed_prev, unsigned seed_cur,
                               unsigned cpu_mask, double *score)
 {
@@ -33,13 +43,13 @@ static int compute_motion_sad(unsigned w, unsigned h,
     if (err) return err;
 
     VmafPicture prev_pic, cur_pic;
-    err = vmaf_picture_alloc(&prev_pic, VMAF_PIX_FMT_YUV420P, 8, w, h);
+    err = vmaf_picture_alloc(&prev_pic, VMAF_PIX_FMT_YUV420P, bpc, w, h);
     if (err) return err;
-    err = vmaf_picture_alloc(&cur_pic, VMAF_PIX_FMT_YUV420P, 8, w, h);
+    err = vmaf_picture_alloc(&cur_pic, VMAF_PIX_FMT_YUV420P, bpc, w, h);
     if (err) return err;
 
-    fill_random_luma(&prev_pic, seed_prev);
-    fill_random_luma(&cur_pic, seed_cur);
+    fill_luma(&prev_pic, seed_prev, content);
+    fill_luma(&cur_pic, seed_cur, content);
 
     VmafFeatureCollector *vfc;
     err = vmaf_feature_collector_init(&vfc);
@@ -84,25 +94,26 @@ static char *test_motion_neon_matches_scalar()
 
     vmaf_init_cpu();
 
-    for (unsigned s = 0; s < n_sizes; s++) {
-        for (unsigned seed = 0; seed < 3; seed++) {
-            double scalar_score = -1.0, neon_score = -1.0;
-            int err;
+    static const unsigned depths[] = { 8, 9, 10, 12, 14, 16 };
+    for (unsigned s = 0; s < n_sizes; s++)
+        for (unsigned d = 0; d < sizeof(depths) / sizeof(depths[0]); d++)
+            for (unsigned run = 0; run < 3 * CONTENTS; run++) {
+                const int content = (int)(run % CONTENTS);
+                const unsigned seed_prev = 100 + run / CONTENTS, seed_cur = seed_prev + 101;
+                double scalar_score = -1.0, neon_score = -1.0;
+                int err;
 
-            err = compute_motion_sad(sizes[s].w, sizes[s].h,
-                                     100 + seed, 200 + seed,
-                                     0, &scalar_score);
-            mu_assert("scalar motion extraction failed", !err);
+                err = compute_motion_sad(sizes[s].w, sizes[s].h, depths[d], content,
+                                         seed_prev, seed_cur, 0, &scalar_score);
+                mu_assert("scalar motion extraction failed", !err);
 
-            err = compute_motion_sad(sizes[s].w, sizes[s].h,
-                                     100 + seed, 200 + seed,
-                                     ~0u, &neon_score);
-            mu_assert("neon motion extraction failed", !err);
+                err = compute_motion_sad(sizes[s].w, sizes[s].h, depths[d], content,
+                                         seed_prev, seed_cur, ~0u, &neon_score);
+                mu_assert("neon motion extraction failed", !err);
 
-            mu_assert("NEON motion SAD score must bit-exactly match scalar",
-                      scalar_score == neon_score);
-        }
-    }
+                mu_assert("NEON motion SAD score must bit-exactly match scalar",
+                          scalar_score == neon_score);
+            }
 
     vmaf_set_cpu_flags_mask(~0u);
     return NULL;

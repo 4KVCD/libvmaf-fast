@@ -33,7 +33,8 @@ x_conv_row_sad_neon(const int32_t *y_row, unsigned w)
 
     // SIMD middle: need y_row[j-2]..y_row[j+5], so j+6 <= w
     int32x4_t sad_acc = vdupq_n_s32(0);
-    const int64x2_t round64 = vdupq_n_s64(1 << 15);
+    // The taps are shifted left by 16, so that a sum's high half is the result.
+    const int64x2_t half = vdupq_n_s64(1ll << 31);
     for (; j + 6 <= w; j += 4) {
         int32x4_t y0 = vld1q_s32(y_row + j - 2);
         int32x4_t y1 = vld1q_s32(y_row + j - 1);
@@ -41,24 +42,19 @@ x_conv_row_sad_neon(const int32_t *y_row, unsigned w)
         int32x4_t y3 = vld1q_s32(y_row + j + 1);
         int32x4_t y4 = vld1q_s32(y_row + j + 2);
 
-        int64x2_t acc_lo = vmull_n_s32(vget_low_s32(y0), (int32_t)filter[0]);
-        acc_lo = vmlal_n_s32(acc_lo, vget_low_s32(y1), (int32_t)filter[1]);
-        acc_lo = vmlal_n_s32(acc_lo, vget_low_s32(y2), (int32_t)filter[2]);
-        acc_lo = vmlal_n_s32(acc_lo, vget_low_s32(y3), (int32_t)filter[3]);
-        acc_lo = vmlal_n_s32(acc_lo, vget_low_s32(y4), (int32_t)filter[4]);
+        // The filter is symmetric: its outer and its inner pair of samples are
+        // added first (a row's values have 17 bits and a sign).
+        const int32x4_t outer = vaddq_s32(y0, y4), inner = vaddq_s32(y1, y3);
 
-        int64x2_t acc_hi = vmull_n_s32(vget_high_s32(y0), (int32_t)filter[0]);
-        acc_hi = vmlal_n_s32(acc_hi, vget_high_s32(y1), (int32_t)filter[1]);
-        acc_hi = vmlal_n_s32(acc_hi, vget_high_s32(y2), (int32_t)filter[2]);
-        acc_hi = vmlal_n_s32(acc_hi, vget_high_s32(y3), (int32_t)filter[3]);
-        acc_hi = vmlal_n_s32(acc_hi, vget_high_s32(y4), (int32_t)filter[4]);
+        int64x2_t acc_lo = vmlal_n_s32(half, vget_low_s32(outer), (int32_t)filter[0] << 16);
+        acc_lo = vmlal_n_s32(acc_lo, vget_low_s32(inner), (int32_t)filter[1] << 16);
+        acc_lo = vmlal_n_s32(acc_lo, vget_low_s32(y2), (int32_t)filter[2] << 16);
 
-        acc_lo = vshrq_n_s64(vaddq_s64(acc_lo, round64), 16);
-        acc_hi = vshrq_n_s64(vaddq_s64(acc_hi, round64), 16);
+        int64x2_t acc_hi = vmlal_high_n_s32(half, outer, (int32_t)filter[0] << 16);
+        acc_hi = vmlal_high_n_s32(acc_hi, inner, (int32_t)filter[1] << 16);
+        acc_hi = vmlal_high_n_s32(acc_hi, y2, (int32_t)filter[2] << 16);
 
-        int32x2_t res_lo = vmovn_s64(acc_lo);
-        int32x2_t res_hi = vmovn_s64(acc_hi);
-        int32x4_t result = vcombine_s32(res_lo, res_hi);
+        const int32x4_t result = vuzp2q_s32(vreinterpretq_s32_s64(acc_lo), vreinterpretq_s32_s64(acc_hi));
 
         sad_acc = vaddq_s32(sad_acc, vabsq_s32(result));
     }
@@ -78,12 +74,34 @@ x_conv_row_sad_neon(const int32_t *y_row, unsigned w)
     return row_sad;
 }
 
+// Eight columns of the vertical filter, from the pictures' differences in the
+// five rows (small enough that two of them added fit an int16_t), rounded and
+// shifted right by -shift, to out. Returns the results or'ed.
+static inline int32x4_t y_conv_8_columns(const int16x8_t d[5], int32x4_t shift, int32_t *out)
+{
+    const int16x8_t outer = vaddq_s16(d[0], d[4]), inner = vaddq_s16(d[1], d[3]);
+
+    int32x4_t lo = vmull_n_s16(vget_low_s16(outer), (int16_t)filter[0]);
+    lo = vmlal_n_s16(lo, vget_low_s16(inner), (int16_t)filter[1]);
+    lo = vmlal_n_s16(lo, vget_low_s16(d[2]), (int16_t)filter[2]);
+    int32x4_t hi = vmull_high_n_s16(outer, (int16_t)filter[0]);
+    hi = vmlal_high_n_s16(hi, inner, (int16_t)filter[1]);
+    hi = vmlal_high_n_s16(hi, d[2], (int16_t)filter[2]);
+
+    lo = vrshlq_s32(lo, shift);
+    hi = vrshlq_s32(hi, shift);
+    vst1q_s32(out, lo);
+    vst1q_s32(out + 4, hi);
+    return vorrq_s32(lo, hi);
+}
+
 uint64_t motion_score_pipeline_8_neon(const uint8_t *prev, ptrdiff_t prev_stride,
                                       const uint8_t *cur, ptrdiff_t cur_stride,
                                       int32_t *y_row, unsigned w, unsigned h,
                                       unsigned bpc)
 {
     (void)bpc;
+    const int32x4_t shift = vdupq_n_s32(-8);
     uint64_t sad = 0;
 
     for (unsigned i = 0; i < h; i++) {
@@ -97,66 +115,16 @@ uint64_t motion_score_pipeline_8_neon(const uint8_t *prev, ptrdiff_t prev_stride
         // Phase 1: diff + y_conv -> y_row (16 columns at a time, shift >>8)
         unsigned j;
         int32x4_t nz_acc = vdupq_n_s32(0);
-        const int32x4_t round8 = vdupq_n_s32(1 << 7);
         for (j = 0; j + 16 <= w; j += 16) {
-            uint8x16_t p0 = vld1q_u8(p[0] + j), c0 = vld1q_u8(c[0] + j);
-            uint8x16_t p1 = vld1q_u8(p[1] + j), c1 = vld1q_u8(c[1] + j);
-            uint8x16_t p2 = vld1q_u8(p[2] + j), c2 = vld1q_u8(c[2] + j);
-            uint8x16_t p3 = vld1q_u8(p[3] + j), c3 = vld1q_u8(c[3] + j);
-            uint8x16_t p4 = vld1q_u8(p[4] + j), c4 = vld1q_u8(c[4] + j);
-
-            int16x8_t d0_lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(p0), vget_low_u8(c0)));
-            int16x8_t d0_hi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(p0), vget_high_u8(c0)));
-            int16x8_t d1_lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(p1), vget_low_u8(c1)));
-            int16x8_t d1_hi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(p1), vget_high_u8(c1)));
-            int16x8_t d2_lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(p2), vget_low_u8(c2)));
-            int16x8_t d2_hi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(p2), vget_high_u8(c2)));
-            int16x8_t d3_lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(p3), vget_low_u8(c3)));
-            int16x8_t d3_hi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(p3), vget_high_u8(c3)));
-            int16x8_t d4_lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(p4), vget_low_u8(c4)));
-            int16x8_t d4_hi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(p4), vget_high_u8(c4)));
-
-            int32x4_t acc0 = vdupq_n_s32(0); // columns j+0..j+3
-            int32x4_t acc1 = vdupq_n_s32(0); // columns j+4..j+7
-            int32x4_t acc2 = vdupq_n_s32(0); // columns j+8..j+11
-            int32x4_t acc3 = vdupq_n_s32(0); // columns j+12..j+15
-
-            acc0 = vmlal_n_s16(acc0, vget_low_s16(d0_lo), (int16_t)filter[0]);
-            acc1 = vmlal_n_s16(acc1, vget_high_s16(d0_lo), (int16_t)filter[0]);
-            acc2 = vmlal_n_s16(acc2, vget_low_s16(d0_hi), (int16_t)filter[0]);
-            acc3 = vmlal_n_s16(acc3, vget_high_s16(d0_hi), (int16_t)filter[0]);
-
-            acc0 = vmlal_n_s16(acc0, vget_low_s16(d1_lo), (int16_t)filter[1]);
-            acc1 = vmlal_n_s16(acc1, vget_high_s16(d1_lo), (int16_t)filter[1]);
-            acc2 = vmlal_n_s16(acc2, vget_low_s16(d1_hi), (int16_t)filter[1]);
-            acc3 = vmlal_n_s16(acc3, vget_high_s16(d1_hi), (int16_t)filter[1]);
-
-            acc0 = vmlal_n_s16(acc0, vget_low_s16(d2_lo), (int16_t)filter[2]);
-            acc1 = vmlal_n_s16(acc1, vget_high_s16(d2_lo), (int16_t)filter[2]);
-            acc2 = vmlal_n_s16(acc2, vget_low_s16(d2_hi), (int16_t)filter[2]);
-            acc3 = vmlal_n_s16(acc3, vget_high_s16(d2_hi), (int16_t)filter[2]);
-
-            acc0 = vmlal_n_s16(acc0, vget_low_s16(d3_lo), (int16_t)filter[3]);
-            acc1 = vmlal_n_s16(acc1, vget_high_s16(d3_lo), (int16_t)filter[3]);
-            acc2 = vmlal_n_s16(acc2, vget_low_s16(d3_hi), (int16_t)filter[3]);
-            acc3 = vmlal_n_s16(acc3, vget_high_s16(d3_hi), (int16_t)filter[3]);
-
-            acc0 = vmlal_n_s16(acc0, vget_low_s16(d4_lo), (int16_t)filter[4]);
-            acc1 = vmlal_n_s16(acc1, vget_high_s16(d4_lo), (int16_t)filter[4]);
-            acc2 = vmlal_n_s16(acc2, vget_low_s16(d4_hi), (int16_t)filter[4]);
-            acc3 = vmlal_n_s16(acc3, vget_high_s16(d4_hi), (int16_t)filter[4]);
-
-            acc0 = vshrq_n_s32(vaddq_s32(acc0, round8), 8);
-            acc1 = vshrq_n_s32(vaddq_s32(acc1, round8), 8);
-            acc2 = vshrq_n_s32(vaddq_s32(acc2, round8), 8);
-            acc3 = vshrq_n_s32(vaddq_s32(acc3, round8), 8);
-
-            vst1q_s32(y_row + j, acc0);
-            vst1q_s32(y_row + j + 4, acc1);
-            vst1q_s32(y_row + j + 8, acc2);
-            vst1q_s32(y_row + j + 12, acc3);
-
-            nz_acc = vorrq_s32(nz_acc, vorrq_s32(vorrq_s32(acc0, acc1), vorrq_s32(acc2, acc3)));
+            int16x8_t d_lo[5], d_hi[5];
+            for (int k = 0; k < 5; k++) {
+                const uint8x16_t a = vld1q_u8(p[k] + j);
+                const uint8x16_t b = vld1q_u8(c[k] + j);
+                d_lo[k] = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(a), vget_low_u8(b)));
+                d_hi[k] = vreinterpretq_s16_u16(vsubl_high_u8(a, b));
+            }
+            nz_acc = vorrq_s32(nz_acc, y_conv_8_columns(d_lo, shift, y_row + j));
+            nz_acc = vorrq_s32(nz_acc, y_conv_8_columns(d_hi, shift, y_row + j + 8));
         }
 
         // Scalar tail for phase 1
@@ -176,6 +144,54 @@ uint64_t motion_score_pipeline_8_neon(const uint8_t *prev, ptrdiff_t prev_stride
 
         // Phase 2: SIMD x_conv + abs + accumulate
         sad += x_conv_row_sad_neon(y_row, w);
+    }
+
+    return sad;
+}
+
+// For samples of 9 to 14 bits: their differences stay below 2^14, as
+// y_conv_8_columns asks, and a column's sum fits an int32_t. (Samples above
+// what bpc allows, which no valid video has, would wrap and not score as in C.)
+uint64_t motion_score_pipeline_16_neon(const uint8_t *prev, ptrdiff_t prev_stride,
+                                       const uint8_t *cur, ptrdiff_t cur_stride,
+                                       int32_t *y_row, unsigned w, unsigned h,
+                                       unsigned bpc)
+{
+    const int32x4_t shift = vdupq_n_s32(-(int32_t)bpc);
+    uint64_t sad = 0;
+
+    for (unsigned i = 0; i < h; i++) {
+        const uint16_t *p[5], *c[5];
+        for (int k = 0; k < 5; k++) {
+            const int r = mirror((int)i - 2 + k, (int)h);
+            p[k] = (const uint16_t *)(prev + r * prev_stride);
+            c[k] = (const uint16_t *)(cur + r * cur_stride);
+        }
+
+        // Phase 1: diff + y_conv -> y_row (8 columns at a time, rounding shift by bpc)
+        unsigned j;
+        int32x4_t nonzero = vdupq_n_s32(0);
+        for (j = 0; j + 8 <= w; j += 8) {
+            int16x8_t d[5];
+            for (int k = 0; k < 5; k++) {
+                const uint16x8_t a = vld1q_u16(p[k] + j);
+                const uint16x8_t b = vld1q_u16(c[k] + j);
+                d[k] = vreinterpretq_s16_u16(vsubq_u16(a, b));
+            }
+            nonzero = vorrq_s32(nonzero, y_conv_8_columns(d, shift, y_row + j));
+        }
+
+        int32_t any_nonzero = vmaxvq_u32(vreinterpretq_u32_s32(nonzero)) != 0;
+        for (; j < w; j++) {
+            int32_t accum = 1 << (bpc - 1);
+            for (int k = 0; k < 5; k++)
+                accum += (int32_t)filter[k] * (p[k][j] - c[k][j]);
+            y_row[j] = accum >> bpc;
+            any_nonzero |= y_row[j];
+        }
+
+        if (any_nonzero)
+            sad += x_conv_row_sad_neon(y_row, w);
     }
 
     return sad;
