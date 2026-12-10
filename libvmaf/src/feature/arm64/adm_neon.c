@@ -2,6 +2,7 @@
 #include "feature/barten_csf_tools.h"
 
 #include <arm_neon.h>
+#include <stdlib.h>
 
 // Four taps over eight samples each, added to init (modulo 2^32, as the C code's
 // sums), as two int32x4_t.
@@ -370,6 +371,74 @@ static void adm_csf_factors(int scale, double adm_norm_view_dist,
         factor[0] = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], scale, 1, adm_norm_view_dist, adm_ref_display_height);
         factor[1] = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], scale, 2, adm_norm_view_dist, adm_ref_display_height);
     }
+}
+
+// |a|^3 of eight coefficients added to four sums.
+static inline void adm_add_cubes(uint64x2_t sum[4], int16x8_t a)
+{
+    const int16x8_t zero = vdupq_n_s16(0);
+    const uint32x4_t abs_lo = vreinterpretq_u32_s32(vabdl_s16(vget_low_s16(a), vget_low_s16(zero)));
+    const uint32x4_t abs_hi = vreinterpretq_u32_s32(vabdl_high_s16(a, zero));
+    const uint32x4_t square_lo = vreinterpretq_u32_s32(vmull_s16(vget_low_s16(a), vget_low_s16(a)));
+    const uint32x4_t square_hi = vreinterpretq_u32_s32(vmull_high_s16(a, a));
+    sum[0] = vmlal_u32(sum[0], vget_low_u32(square_lo), vget_low_u32(abs_lo));
+    sum[1] = vmlal_high_u32(sum[1], square_lo, abs_lo);
+    sum[2] = vmlal_u32(sum[2], vget_low_u32(square_hi), vget_low_u32(abs_hi));
+    sum[3] = vmlal_high_u32(sum[3], square_hi, abs_hi);
+}
+
+// The sum of |row[j]|^3 for j from left to right - 1. Sixteen at a time into
+// eight sums, so that no multiply-add waits for the one before it.
+static inline uint64_t adm_cubes(const int16_t *row, int left, int right)
+{
+    uint64x2_t sum[8];
+    for (int k = 0; k < 8; ++k)
+        sum[k] = vdupq_n_u64(0);
+    int j = left;
+    for (; j + 16 <= right; j += 16) {
+        adm_add_cubes(sum, vld1q_s16(row + j));
+        adm_add_cubes(sum + 4, vld1q_s16(row + j + 8));
+    }
+    for (int k = 1; k < 8; ++k)
+        sum[0] = vaddq_u64(sum[0], sum[k]);
+    uint64_t total = vaddvq_u64(sum[0]);
+    for (; j < right; ++j) {
+        const uint64_t a = (uint64_t) abs(row[j]);
+        total += a * a * a;
+    }
+    return total;
+}
+
+float adm_csf_den_scale_neon(const adm_dwt_band_t *src, int w, int h, int src_stride,
+                             double adm_norm_view_dist, int adm_ref_display_height,
+                             int adm_csf_mode, double adm_csf_scale, double adm_csf_diag_scale,
+                             double adm_noise_weight)
+{
+    float factor[2];
+    adm_csf_factors(0, adm_norm_view_dist, adm_ref_display_height, adm_csf_mode,
+                    adm_csf_scale, adm_csf_diag_scale, factor);
+
+    // Within the borders the score leaves out.
+    const int left = w * ADM_BORDER_FACTOR - 0.5, top = h * ADM_BORDER_FACTOR - 0.5;
+    const int right = w - left, bottom = h - top;
+
+    // A row's sum is shifted as far as the picture's size asks for, to fit 64 bits.
+    int shift = (int) ceil(log2((bottom - top) * (right - left)) - 20);
+    shift = shift > 0 ? shift : 0;
+    const uint64_t round = shift > 0 ? 1u << (shift - 1) : 0;
+
+    const int16_t *const bands[3] = { src->band_h, src->band_v, src->band_d };
+    const float noise = powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / 3.0f);
+    float den = 0.0f;
+    for (int band = 0; band < 3; ++band) {
+        uint64_t sum = 0;
+        for (int i = top; i < bottom; ++i)
+            sum += (adm_cubes(bands[band] + (ptrdiff_t) i * src_stride, left, right) + round) >> shift;
+        // The wavelet left 6 bits, 18 once cubed.
+        const double cubes = (double) (sum / pow(2, 18 - shift)) * pow(factor[band / 2], 3);
+        den += powf(cubes, 1.0f / 3.0f) + noise;
+    }
+    return den;
 }
 
 static void adm_cm_sum_row(const adm_dwt_band_t *f, int row, int stride,

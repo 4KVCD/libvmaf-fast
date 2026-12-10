@@ -229,6 +229,8 @@ static adm_csf_den_scale_fn get_csf_den_scale(unsigned cpu_flags)
         fn = adm_csf_den_scale_avx512;
 #endif
     return fn;
+#elif ARCH_AARCH64
+    return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) ? adm_csf_den_scale_neon : adm_csf_den_scale;
 #else
     (void) cpu_flags;
     return 0;

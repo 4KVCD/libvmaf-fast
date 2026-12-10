@@ -103,8 +103,40 @@ static char *test_wavelet_matches_c()
     return NULL;
 }
 
+static int denominators_match(int w, int h, int extremes)
+{
+    const int stride = w + 3;
+    const size_t samples = (size_t) stride * (h - 1) + w;
+    int16_t *bands[3];
+    for (int b = 0; b < 3; ++b) {
+        bands[b] = malloc(samples * sizeof **bands);
+        for (size_t k = 0; k < samples; ++k)
+            bands[b][k] = (int16_t) ((int) sample(65535, extremes) - 32768);
+    }
+    const adm_dwt_band_t src = { .band_h = bands[0], .band_v = bands[1], .band_d = bands[2] };
+    const float c = adm_csf_den_scale(&src, w, h, stride, 3.0, 1080, 0, 1.0, 1.0, 0.03125);
+    const float neon = adm_csf_den_scale_neon(&src, w, h, stride, 3.0, 1080, 0, 1.0, 1.0, 0.03125);
+    for (int b = 0; b < 3; ++b)
+        free(bands[b]);
+    return !memcmp(&c, &neon, sizeof c);
+}
+
+static char *test_csf_den_scale_matches_c()
+{
+    srand(2);
+    for (int extremes = 0; extremes < 2; ++extremes) {
+        for (int w = 16; w <= 66; ++w)
+            mu_assert("the NEON denominator differs from the C one", denominators_match(w, 16 + w % 5, extremes));
+        // A 4K picture's bands: large enough for each row's sum to be shifted.
+        mu_assert("the NEON denominator of a large picture differs from the C one",
+                  denominators_match(1920, 1080, extremes));
+    }
+    return NULL;
+}
+
 char *run_tests()
 {
     mu_run_test(test_wavelet_matches_c);
+    mu_run_test(test_csf_den_scale_matches_c);
     return NULL;
 }
