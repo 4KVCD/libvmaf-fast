@@ -135,6 +135,79 @@ static char *test_simd_matches_scalar()
     return NULL;
 }
 
+/* libvmaf-fast: the SIMD Lab colours are get_lab_color's, or marked as in
+ * doubt with a NaN, which is rare (check_ciede_colors.c compares all colours of
+ * a bit depth). Every number of colours at a time; the first five bring the
+ * ends of each channel's range. */
+static char *test_lab_colors()
+{
+    static const unsigned depths[] = { 8, 10, 12, 16 };
+    CiedeState s = { 0 };
+    VmafFeatureExtractor fex = { .priv = &s };
+    vmaf_init_cpu();
+    mu_assert("init failed", !init(&fex, VMAF_PIX_FMT_YUV444P, 10, 16, 1));
+    unsigned seed = 3, in_doubt = 0;
+    for (unsigned d = 0; d < 4; d++) {
+        const unsigned bpc = depths[d], peak = (1u << bpc) - 1;
+        for (unsigned round = 0; round < 40 * LAB_BATCH; round++) {
+            uint16_t yuv[3][LAB_BATCH] = { { 0 } };
+            float lab[3][LAB_BATCH];
+            const unsigned n = round % LAB_BATCH + 1;
+            for (unsigned p = 0; p < 3; p++)
+                for (unsigned k = 0; k < n; k++)
+                    yuv[p][k] = k < 5 ? (k >> p & 1 ? peak : 0) : (next_random(&seed) >> 4) & peak;
+            s.lab_colors((const uint16_t *const[3]) { yuv[0], yuv[1], yuv[2] }, n, bpc,
+                         (float *const[3]) { lab[0], lab[1], lab[2] });
+            for (unsigned k = 0; k < n; k++) {
+                if (isnan(lab[0][k])) {
+                    in_doubt++;
+                    continue;
+                }
+                const LABColor color = get_lab_color(yuv[0][k], yuv[1][k], yuv[2][k], bpc);
+                mu_assert("a SIMD Lab colour differs from get_lab_color's",
+                          lab[0][k] == color.l && lab[1][k] == color.a && lab[2][k] == color.b);
+            }
+        }
+    }
+    mu_assert("more than a few colours are in doubt", in_doubt < 100);
+    close(&fex);
+    return NULL;
+}
+
+/* libvmaf-fast: colours through the cache are get_lab_color's: 1000 at a time,
+ * by turns of a few colours (found, or several times in a batch), of random
+ * ones (100,000, which take each other's places) and of samples above 10 bits'
+ * maximum. The first are all (0, 0, 0), whose place and tag are 0, as an empty
+ * entry's. */
+static char *test_lab_cache()
+{
+    enum { N = 1000 };
+    CiedeState s = { 0 };
+    VmafFeatureExtractor fex = { .priv = &s };
+    vmaf_init_cpu();
+    mu_assert("init failed", !init(&fex, VMAF_PIX_FMT_YUV444P, 10, N, 1));
+    unsigned seed = 5;
+    for (unsigned round = 0; round < 200; round++) {
+        const unsigned range = round % 2 ? 1024 : round % 4 ? 65536 : 6;
+        for (unsigned p = 0; p < 3; p++)
+            for (unsigned k = 0; k < N; k++)
+                s.row_yuv[p][k] = round ? (next_random(&seed) >> 4) % range : 0;
+        if (range == 65536) { /* lab_colors_neon's b of this one would differ */
+            s.row_yuv[0][0] = 48979;
+            s.row_yuv[1][0] = 58754;
+            s.row_yuv[2][0] = 53985;
+        }
+        lab_colors_cached(&s, s.row_yuv, N, 10, s.row_lab);
+        for (unsigned k = 0; k < N; k++) {
+            const LABColor color = get_lab_color(s.row_yuv[0][k], s.row_yuv[1][k], s.row_yuv[2][k], 10);
+            mu_assert("a colour from the cache is wrong", s.row_lab[0][k] == color.l && s.row_lab[1][k] == color.a &&
+                                                              s.row_lab[2][k] == color.b);
+        }
+    }
+    close(&fex);
+    return NULL;
+}
+
 /* libvmaf-fast: a 4:2:0 picture of odd size (21x5: SIMD fours, their scalar
  * remainder, chroma 10x2) scores the mean of the scalar dE00 of every pixel,
  * the last row and column reading the last chroma row and column. Some pixels
@@ -195,6 +268,8 @@ char *run_tests()
     mu_run_test(test_ciede3);
     mu_run_test(test_ciede4);
     mu_run_test(test_simd_matches_scalar);
+    mu_run_test(test_lab_colors);
+    mu_run_test(test_lab_cache);
     mu_run_test(test_extract_odd_size);
     return NULL;
 }

@@ -499,3 +499,156 @@ void ciede2000_neon(const float *const lab[6], unsigned n, float k25_7, float *d
         differences(de00 + i, &s, at, k, m);
     }
 }
+
+/* --------------------------- Lab colours --------------------------- */
+
+/*
+ * ciede.c's get_lab_color() without pow: x^2.4 and the cube root are calculated
+ * from x^(-1/5) and x^(-1/3), which need only multiplications.
+ *
+ * get_lab_color() rounds three numbers to float, the cube roots (xyz_to_lab_map),
+ * and what follows is calculated the same way here. So a colour is the same if
+ * those three round the same, and they do unless a number lies next to the middle
+ * between two floats. Such a colour is left to get_lab_color() ("in doubt", one
+ * in 150,000). That holds for every C library whose pow is good to about an
+ * ulp, and leaves the order of the operations here free. Checked with
+ * test/check_ciede_colors.c and Apple's pow: all colours of 8, 10 and 12 bits,
+ * and 277 million of 16 bits.
+ */
+
+/* Four times what a cube root differed from ciede.c's at most (2^-48.3), for
+ * samples within the bit depth */
+#define DOUBT 0x1p-46
+
+/* y * (1 + a e + b e^2 + c e^3) */
+static inline float64x2_t root_step(float64x2_t y, float64x2_t e, double a, double b, double c)
+{
+    const float64x2_t p = vfmaq_f64(vdupq_n_f64(a), e, vfmaq_n_f64(vdupq_n_f64(b), e, c));
+    return vfmaq_f64(y, vmulq_f64(y, e), p);
+}
+
+/* About x^(-1/n), from the bits of x divided by n: `third_or_fifth` is 2^32 / n */
+static inline float64x2_t root_start(float64x2_t x, uint64_t one, uint32_t third_or_fifth)
+{
+    const uint32x2_t high = vshrn_n_u64(vreinterpretq_u64_f64(x), 32);
+    return vreinterpretq_f64_u64(vmlsl_n_u32(vdupq_n_u64(one), high, third_or_fifth));
+}
+
+/* x^(-1/3). With e = 1 - x y^3 it is y (1 - e)^(-1/3): first by a polynomial
+ * fitted to the start's e (good to 2.7e-5), then by the power series. */
+static inline float64x2_t inverse_cube_root(float64x2_t x)
+{
+    const float64x2_t one = vdupq_n_f64(1.0);
+    float64x2_t y = root_start(x, 0x5541C6A7DA4DB22D, 0x55555555);
+    float64x2_t e = vfmsq_f64(one, vmulq_f64(x, y), vmulq_f64(y, y));
+    const float64x2_t p = vfmaq_n_f64(vdupq_n_f64(0x1.26274cdda9a70p-2), e, 0x1.7c6b0c47012f4p-4);
+    y = vmulq_f64(y, vfmaq_f64(vdupq_n_f64(0x1.fce9b0b164ea8p-1), e, p));
+    e = vfmsq_f64(one, vmulq_f64(x, y), vmulq_f64(y, y));
+    return root_step(y, e, 1.0 / 3.0, 2.0 / 9.0, 14.0 / 81.0);
+}
+
+/* x^(-1/5), the same way: e = 1 - x y^5, the first step good to 7.2e-5 */
+static inline float64x2_t inverse_fifth_root(float64x2_t x)
+{
+    const float64x2_t one = vdupq_n_f64(1.0);
+    float64x2_t y = root_start(x, 0x4CB7AC08245D4FE0, 0x33333333);
+    float64x2_t y2 = vmulq_f64(y, y);
+    float64x2_t e = vfmsq_f64(one, vmulq_f64(x, y), vmulq_f64(y2, y2));
+    const float64x2_t p = vfmaq_n_f64(vdupq_n_f64(0x1.8045575f637d6p-3), e, 0x1.82b1ab6d4e7dap-3);
+    y = vmulq_f64(y, vfmaq_f64(vdupq_n_f64(0x1.002696c849b86p+0), e, p));
+    y2 = vmulq_f64(y, y);
+    e = vfmsq_f64(one, vmulq_f64(x, y), vmulq_f64(y2, y2));
+    return root_step(y, e, 1.0 / 5.0, 3.0 / 25.0, 11.0 / 125.0);
+}
+
+/* r, g and b of m colours */
+STEP void yuv_to_rgb(double rgb[3][BLOCK], const uint16_t *const yuv[3], unsigned bpc, unsigned m)
+{
+    const double y_scale = 1.0 / (219 << (bpc - 8));
+    const double uv_scale = 1.0 / (224 << (bpc - 8));
+    const int32x4_t black = vdupq_n_s32(16 << (bpc - 8));
+    const int32x4_t grey = vdupq_n_s32(128 << (bpc - 8));
+    for (unsigned i = 0; i < m; i += 4) {
+        const int32x4_t y4 = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vld1_u16(yuv[0] + i))), black);
+        const int32x4_t u4 = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vld1_u16(yuv[1] + i))), grey);
+        const int32x4_t v4 = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vld1_u16(yuv[2] + i))), grey);
+        for (int k = 0; k < 2; k++) {
+            const int64x2_t y2 = k ? vmovl_high_s32(y4) : vmovl_s32(vget_low_s32(y4));
+            const int64x2_t u2 = k ? vmovl_high_s32(u4) : vmovl_s32(vget_low_s32(u4));
+            const int64x2_t v2 = k ? vmovl_high_s32(v4) : vmovl_s32(vget_low_s32(v4));
+            const float64x2_t y = vmulq_n_f64(vcvtq_f64_s64(y2), y_scale);
+            const float64x2_t u = vmulq_n_f64(vcvtq_f64_s64(u2), uv_scale);
+            const float64x2_t v = vmulq_n_f64(vcvtq_f64_s64(v2), uv_scale);
+            vst1q_f64(rgb[0] + i + 2 * k, vfmaq_n_f64(y, v, 1.28033));
+            vst1q_f64(rgb[1] + i + 2 * k, vfmsq_n_f64(vfmsq_n_f64(y, u, 0.21482), v, 0.38059));
+            vst1q_f64(rgb[2] + i + 2 * k, vfmaq_n_f64(y, u, 2.12798));
+        }
+    }
+}
+
+/* rgb_to_xyz_map() of one channel, in place. Its two formulas do not meet at the
+ * limit: a colour next to it is in doubt. */
+STEP void linear_light(double *channel, uint64_t *doubt, unsigned m)
+{
+    const float64x2_t limit = vdupq_n_f64(10. / 255.);
+    EACH_PAIR(i, m) {
+        const float64x2_t c = vld1q_f64(channel + i);
+        const uint64x2_t at_limit = vcltq_f64(vabdq_f64(c, limit), vdupq_n_f64(0x1p-40));
+        /* x^2.4 = (x * x^(-1/5))^3; below the limit, where it is not used, the limit's */
+        const float64x2_t x = vmulq_n_f64(vaddq_f64(vmaxq_f64(c, limit), vdupq_n_f64(0.055)), 1.0 / 1.055);
+        const float64x2_t r = vmulq_f64(x, inverse_fifth_root(x));
+        const float64x2_t power = vmulq_f64(vmulq_f64(r, r), r);
+        vst1q_f64(channel + i, vbslq_f64(vcgtq_f64(c, limit), power, vmulq_n_f64(c, 1.0 / 12.92)));
+        vst1q_u64(doubt + i, vorrq_u64(vld1q_u64(doubt + i), at_limit));
+    }
+}
+
+/* xyz_to_lab_map() of r * red + g * green + b * blue */
+STEP void lab_map(double *mapped, double rgb[3][BLOCK], double red, double green, double blue, uint64_t *doubt,
+                  unsigned m)
+{
+    const float64x2_t limit = vdupq_n_f64(216.0 / 24389.0);
+    EACH_PAIR(i, m) {
+        const float64x2_t rg = vfmaq_n_f64(vmulq_n_f64(vld1q_f64(rgb[0] + i), red), vld1q_f64(rgb[1] + i), green);
+        const float64x2_t c = vfmaq_n_f64(rg, vld1q_f64(rgb[2] + i), blue);
+        const float64x2_t x = vmaxq_f64(c, limit);
+        const float64x2_t y = inverse_cube_root(x);
+        const float64x2_t root = vmulq_f64(vmulq_f64(x, y), y);
+        const float64x2_t line = vfmaq_n_f64(vdupq_n_f64(16.0 / 116.0), c, 24389.0 / 27.0 / 116.0);
+        const float64x2_t value = vbslq_f64(vcgtq_f64(c, limit), root, line);
+        const float64x2_t low = vcvt_f64_f32(vcvt_f32_f64(vsubq_f64(value, vdupq_n_f64(DOUBT))));
+        const float64x2_t high = vcvt_f64_f32(vcvt_f32_f64(vaddq_f64(value, vdupq_n_f64(DOUBT))));
+        vst1q_f64(mapped + i, low);
+        const uint64x2_t differ = veorq_u64(vreinterpretq_u64_f64(low), vreinterpretq_u64_f64(high));
+        vst1q_u64(doubt + i, vorrq_u64(vld1q_u64(doubt + i), differ));
+    }
+}
+
+void lab_colors_neon(const uint16_t *const yuv[3], unsigned n, unsigned bpc, float *const lab[3])
+{
+    for (unsigned start = 0; start < n; start += BLOCK) {
+        const uint16_t *const at[3] = { yuv[0] + start, yuv[1] + start, yuv[2] + start };
+        const unsigned m = n - start < BLOCK ? (n - start + 3) & ~3u : BLOCK;
+        double rgb[3][BLOCK], x[BLOCK], y[BLOCK], z[BLOCK];
+        uint64_t doubt[BLOCK] = { 0 }; /* not 0: the colour is in doubt */
+        yuv_to_rgb(rgb, at, bpc, m);
+        for (int k = 0; k < 3; k++)
+            linear_light(rgb[k], doubt, m);
+        lab_map(x, rgb, 0.4124564390896921 / 0.95047, 0.357576077643909 / 0.95047, 0.18043748326639894 / 0.95047,
+                doubt, m);
+        lab_map(y, rgb, 0.21267285140562248, 0.715152155287818, 0.07217499330655958, doubt, m);
+        lab_map(z, rgb, 0.019333895582329317 / 1.08883, 0.119192025881303 / 1.08883, 0.9503040785363677 / 1.08883,
+                doubt, m);
+        EACH_PAIR(i, m) {
+            const float64x2_t x2 = vld1q_f64(x + i);
+            const float64x2_t y2 = vld1q_f64(y + i);
+            const float64x2_t z2 = vld1q_f64(z + i);
+            const uint64x2_t in_doubt = vld1q_u64(doubt + i);
+            const uint32x2_t nan = vmovn_u64(vtstq_u64(in_doubt, in_doubt)); /* all bits set is a NaN */
+            const float32x2_t l = vcvt_f32_f64(vfmaq_n_f64(vdupq_n_f64(-16.0), y2, 116.0));
+            vst1_f32(lab[0] + start + i, vreinterpret_f32_u32(vorr_u32(vreinterpret_u32_f32(l), nan)));
+            vst1_f32(lab[1] + start + i, vcvt_f32_f64(vmulq_n_f64(vsubq_f64(x2, y2), 500.0)));
+            vst1_f32(lab[2] + start + i, vcvt_f32_f64(vmulq_n_f64(vsubq_f64(y2, z2), 200.0)));
+        }
+    }
+}

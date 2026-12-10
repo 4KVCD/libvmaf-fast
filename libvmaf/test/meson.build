@@ -99,6 +99,13 @@ test_feature = executable('test_feature',
     include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
 )
 
+# not a test: compares every colour of a bit depth, run by hand
+executable('check_ciede_colors', 'check_ciede_colors.c',
+    include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
+    link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
+    dependencies: [thread_lib, cuda_dependency, stdatomic_dependency]
+)
+
 test_ciede = executable('test_ciede',
     ['test.c', 'test_ciede.c'],
     include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
