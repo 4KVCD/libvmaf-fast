@@ -149,7 +149,8 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
                 const uint32_t disAt = scale ? msSsimScaleAt[plane][scale - 1][1] : 0;
                 const uint32_t ssim[] = { sw, sh, scale ? 1u : 0u, stride, refFirst, disFirst, (uint32_t)bpc, refAt, disAt,
                                           (uint32_t)(kSlotMsSsim + (plane * kMsSsimScales + scale) * 3),
-                                          constantBits[0], constantBits[1], constantBits[2] };
+                                          constantBits[0], constantBits[1], constantBits[2],
+                                          scale + 1 == kMsSsimScales ? 1u : 0u };  // (l: the last scale's only)
                 if (int error = env.builder.add(part.passes, wide ? kShader_ms_ssim_16 : kShader_ms_ssim_8,
                                             { ref, dis, &part.msSsimScales, &env.acc }, ssim, sizeof ssim,
                                             groups(sw - 10, 16), groups(sh - 10, 16)))
@@ -177,7 +178,8 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
 
 // A frame's MS-SSIM of a plane from its sums, as ms_ssim.c's ms_ssim_of: each
 // scale's l, c and s the float of the mean, the score the product of their
-// powers.
+// powers. Scales 0-3's l sums are 0 (the GPU leaves them out: their alpha is
+// 0, and pow(x, 0) is 1 for every x, 0 included).
 double ms_ssim_score(const uint64_t *sums, int plane, const uint32_t size[kMsSsimScales][2])
 {
     static const float alphas[kMsSsimScales] = { 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.1333f };

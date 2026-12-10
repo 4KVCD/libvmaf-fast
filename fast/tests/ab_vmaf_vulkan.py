@@ -539,6 +539,9 @@ def gpu_time_names(path):
 SLOT_CAMBI, CAMBI_SCALES = 73, 5  # frame_records.h's kSlotCambi (4 a scale: sum, threshold bits, remaining, flags)
 SLOT_LANES = 140                  # its kSlotCambiLanes (8 a scale)
 FLAG_LANES = 8                    # shaders/cambi.slang's: a scale pooled from its lanes
+SLOT_MS_SSIM = 95                 # its kSlotMsSsim ([plane][scale][l, c, s])
+# MS-SSIM's l sums of scales 0-3, which a build that leaves their l out (its alpha is 0) has at 0
+MS_SSIM_UNUSED_L = [SLOT_MS_SSIM + (plane * 5 + scale) * 3 for plane in range(3) for scale in range(4)]
 
 
 def old_inexact(row):
@@ -571,7 +574,8 @@ def flags_follow(base, new):
 def matches(c, base, new, key):
     """A result the same in both builds. Between a build without CAMBI's lanes (fewer slots) and one with them: the
     sums in the old slots only, the CAMBI flags as flags_follow allows, and the CAMBI scores bit for bit but where
-    the old top-k sum was inexact (old_inexact), there within 1e-12 of the old."""
+    the old top-k sum was inexact (old_inexact), there within 1e-12 of the old. MS-SSIM's l sums of scales 0-3
+    (MS_SSIM_UNUSED_L) are left out where the new build has them all at 0."""
     if "/info_" in key:
         return True
     if key not in base or key not in new:
@@ -584,6 +588,9 @@ def matches(c, base, new, key):
     if key.endswith("sums") and a.ndim == 2:
         used = min(int(base[prefix + "slots"]), int(new[prefix + "slots"]))
         a, b = a[:, :used], b[:, :used]
+        if used > max(MS_SSIM_UNUSED_L) and not b[:, MS_SSIM_UNUSED_L].any():  # (the new build leaves them out)
+            a = a.copy()
+            a[:, MS_SSIM_UNUSED_L] = 0
         if lanes_new:
             flags = [SLOT_CAMBI + 4 * scale + 3 for scale in range(CAMBI_SCALES)]
             if not all(flags_follow(int(x), int(y)) for x, y in zip(a[:, flags].ravel(), b[:, flags].ravel())):
