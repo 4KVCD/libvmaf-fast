@@ -40,7 +40,8 @@ int VulkanDevice::select(InstanceApi *instance, int index)
         api->vkGetPhysicalDeviceProperties2(physical, &query);
     const VkSubgroupFeatureFlags needed = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     subgroupSums = (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (subgroup.supportedOperations & needed) == needed;
-    appleLanes = subgroupSums && (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0
+    const VkSubgroupFeatureFlags lanesNeed = VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    appleLanes = subgroupSums && (subgroup.supportedOperations & lanesNeed) == lanesNeed
                  && subgroup.subgroupSize == 32 && properties.vendorID == 0x106B;
     return 0;
 }

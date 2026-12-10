@@ -211,8 +211,8 @@ struct CambiFeature {
     V1CambiOptions cambiOptions = {};
     V1CambiConstants cambiConst = {};
     Buffer cambiReciprocal, cambiHist, cambiState;
-    // A scale's filtered image, with its mask in bit 31 of each word (MASKED in shaders/cambi.slang) and
-    // its rows on a multiple of 4 words (filtered_stride), and its c-values, whose rows are not padded.
+    // A scale's filtered image, 16 bits a pixel with its mask in bit 15 (MASKED in shaders/cambi.slang) and
+    // its rows on a multiple of 4 pixels (filtered_stride), and its c-values, whose rows are not padded.
     Buffer cambiFiltered[V1_CAMBI_SCALES], cambiC[V1_CAMBI_SCALES];
     // Each slot's: the c-values of the scales the CPU pools (host-visible),
     // and the passes copying them there.

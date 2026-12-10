@@ -161,6 +161,8 @@ CASES = [
     case("fail_bits", bits=7, frames=0, expect_fail=True),
     case("fail_cambi_v0", cambi=0, frames=0, expect_fail=True),
     case("fail_destroy_in_flight", frames=3, expect_fail=True),
+    # (a sample above the bit depth's in the second frame: CAMBI has no score for it)
+    case("fail_cambi_sample", v1=True, bits=10, frames=3, flags=ALONE, cambi=0, expect_fail=True),
 ]
 # Each knob off, the cases of a knob in a process of their own (the environment the DLL was loaded with)
 for knob in ("VV_VIF_FUSED", "VV_ADM_FUSED", "VV_ADM_BOTH", "VV_SAMPLES16", "VV_SAMPLES8", "VV_DIRECT_FRAMES",
@@ -330,6 +332,8 @@ class Run:
         self.plans = conversion_plans(dist, c) if c["convert"] else None
         source = c["source"] if c["convert"] else (c["w"], c["h"], c["bits"])
         self.pairs = frames(*source, c["frames"], seed=zlib.crc32(c["name"].encode()), banded=c["banded"])
+        if c["name"] == "fail_cambi_sample":
+            self.pairs[1][1][0][c["h"] // 2, c["w"] // 2] = 1 << c["bits"]
         self.device, self.dist = device, dist
         self.topk = CAMBI_OPTIONS[3]  # (cambi_edges)
 

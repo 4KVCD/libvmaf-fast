@@ -60,9 +60,9 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     }
     for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
         const VkDeviceSize n = (VkDeviceSize)c.scale_w[scale] * c.scale_h[scale];
-        // (its rows on a multiple of 4 words: shaders/cambi.slang's filtered_stride)
+        // (two pixels a word, its rows on a multiple of 4 pixels: shaders/cambi.slang's filtered_stride)
         const VkDeviceSize filtered = (((VkDeviceSize)c.scale_w[scale] + 3) & ~(VkDeviceSize)3) * c.scale_h[scale];
-        if (int error = gpu.create_buffer(cambiFiltered[scale], filtered * 4, Memory::device))
+        if (int error = gpu.create_buffer(cambiFiltered[scale], filtered * 2, Memory::device))
             return error;
         if (int error = gpu.create_buffer(cambiC[scale], n * 4, Memory::device))
             return error;
@@ -131,7 +131,7 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
             scored.back().pictureRole = kPictureCambi;
     }
     // Each scale's image is the one before's filtered one decimated, with its
-    // mask bit (each word holds both): MODE reads it every other pixel and row.
+    // mask bit (its 16 bits hold both): MODE reads it every other pixel and row.
     Buffer *image = &cambiFiltered[0];  // (FRONT's)
     int inW = c.scale_w[0];
     // The scales' c-values (each from its filtered image and mask) after all
@@ -143,7 +143,7 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
         if (scale > 0) {  // (scale 0's: FRONT's)
             const uint32_t constants[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)inW, 2u };
             error = builder.add(scored, kShader_cambi_mode, { image, &cambiFiltered[scale] },
-                                constants, sizeof constants, groups(sw, 16), groups(sh, 16));
+                                constants, sizeof constants, groups(sw, 32), groups(sh, 16));
         }
         if (!error) {
             // The sliding counts (CVALUES_SLIDE) for windows of at most 65, in
