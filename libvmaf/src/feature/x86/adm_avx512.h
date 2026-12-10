@@ -49,9 +49,6 @@ void adm_dwt2_s123_combined_avx512(const int32_t *i4_ref_scale, const int32_t *i
                                    AdmBuffer *buf, int w, int h, int ref_stride,
                                    int dis_stride, int dst_stride, int scale);
 
-void adm_dwt2_16_avx512(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
-                        int src_stride, int dst_stride, int inp_size_bits);
-
 void adm_csf_avx512(AdmBuffer *buf, int w, int h, int stride,
                     double adm_norm_view_dist, int adm_ref_display_height,
                     int adm_csf_mode, double adm_csf_scale,
