@@ -31,8 +31,12 @@
 #include "log.h"
 #include "mem.h"
 #include "common/convolution.h"
+#include "mul_add.h"
 #include "vif_options.h"
 #include "vif_tools.h"
+#if ARCH_AARCH64
+#include "arm64/speed_neon.h"
+#endif
 
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
 #define MAX(x, y) (((x) > (y)) ? (x) : (y))
@@ -347,7 +351,7 @@ void vif_filter1d_s(const float *f, const float *src, float *dst, float *tmpbuf,
 
                 imgcoeff = src[ii * src_px_stride + j];
 
-                accum += fcoeff * imgcoeff;
+                ADD_MUL(accum, fcoeff, imgcoeff);
             }
 
             tmp[j] = accum;
@@ -365,7 +369,7 @@ void vif_filter1d_s(const float *f, const float *src, float *dst, float *tmpbuf,
 
                 imgcoeff = tmp[jj];
 
-                accum += fcoeff * imgcoeff;
+                ADD_MUL(accum, fcoeff, imgcoeff);
             }
 
             dst[i * dst_px_stride + j] = accum;
@@ -390,7 +394,7 @@ void vif_filter1d_dec16_scalar_s(const float *f, const float *src, float *dst,
             for (int fi = 0; fi < fwidth; fi++) {
                 int ii = i * 16 - fwidth / 2 + fi;
                 ii = ii < 0 ? -ii : (ii >= h ? 2 * h - ii - 2 : ii);
-                accum += f[fi] * src[ii * src_px_stride + j];
+                ADD_MUL(accum, f[fi], src[ii * src_px_stride + j]);
             }
             tmp[j] = accum;
         }
@@ -400,7 +404,7 @@ void vif_filter1d_dec16_scalar_s(const float *f, const float *src, float *dst,
             for (int fj = 0; fj < fwidth; fj++) {
                 int jj = j * 16 - fwidth / 2 + fj;
                 jj = jj < 0 ? -jj : (jj >= w ? 2 * w - jj - 2 : jj);
-                accum += f[fj] * tmp[jj];
+                ADD_MUL(accum, f[fj], tmp[jj]);
             }
             dst[i * dst_px_stride + j] = accum;
         }
@@ -417,6 +421,13 @@ void vif_filter1d_dec16_s(const float *f, const float *src, float *dst,
         convolution_f32_avx_dec16_s(f, fwidth, src, dst, tmp, w, h,
                                     src_stride / sizeof(float),
                                     dst_stride / sizeof(float));
+        return;
+    }
+#elif ARCH_AARCH64
+    if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) {
+        filter1d_dec16_neon(f, src, dst, tmp, w, h,
+                            src_stride / (ptrdiff_t) sizeof(float),
+                            dst_stride / (ptrdiff_t) sizeof(float), fwidth);
         return;
     }
 #endif
@@ -710,7 +721,7 @@ void vif_scale_frame_bilinear_precompute_columns_s(int src_w, int dst_w,
                                                    int *x1a, int *x2a, float *dxa) {
     float ratio_x = (float)src_w / dst_w;
     for (int x = 0; x < dst_w; x++) {
-        float xx = (x + 0.5) * ratio_x - 0.5;
+        float xx = MUL_SUB(x + 0.5, ratio_x, 0.5);
         x1a[x] = mirror(floor(xx), 0, src_w - 1);
         x2a[x] = mirror(ceil(xx), 0, src_w - 1);
         dxa[x] = xx - x1a[x];
@@ -723,7 +734,7 @@ static void vif_scale_frame_bilinear_apply_s(const float *src, float *dst,
                        const int *x1a, const int *x2a, const float *dxa) {
     float ratio_y = (float)src_h / dst_h;
     for (int y = 0; y < dst_h; y++) {
-        float yy = (y + 0.5) * ratio_y - 0.5;
+        float yy = MUL_SUB(y + 0.5, ratio_y, 0.5);
         int y1 = mirror(floor(yy), 0, src_h - 1);
         int y2 = mirror(ceil(yy), 0, src_h - 1);
         float dy = yy - y1;
@@ -733,10 +744,10 @@ static void vif_scale_frame_bilinear_apply_s(const float *src, float *dst,
         for (int x = 0; x < dst_w; x++) {
             int x1 = x1a[x], x2 = x2a[x];
             float dx = dxa[x];
-            drow[x] = (1 - dy) * (1 - dx) * r1[x1] +
-                      (1 - dy) *      dx  * r1[x2] +
-                           dy  * (1 - dx) * r2[x1] +
-                           dy  *      dx  * r2[x2];
+            float sum = MUL_ADD((1 - dy) * (1 - dx), r1[x1], (1 - dy) * dx * r1[x2]);
+            ADD_MUL(sum, dy * (1 - dx), r2[x1]);
+            ADD_MUL(sum, dy * dx, r2[x2]);
+            drow[x] = sum;
         }
     }
 }
