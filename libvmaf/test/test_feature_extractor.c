@@ -206,65 +206,63 @@ static char *test_psnr_is_in_order_for_apsnr_alone()
     return NULL;
 }
 
-static char *adm_ctx_with_opts(VmafFeatureExtractor *fex,
-                               VmafFeatureExtractorContext **ctx,
-                               const char *nvd, const char *csf_mode)
+/* Whether a context with an option merges into one with another */
+static char *merges(const char *name, const char *opt_a, const char *val_a,
+                    const char *opt_b, const char *val_b, int *merged)
 {
-    int err = 0;
-    VmafDictionary *opts_dict = NULL;
-    err = vmaf_dictionary_set(&opts_dict, "adm_norm_view_dist", nvd, 0);
-    mu_assert("problem during vmaf_dictionary_set", !err);
-    if (csf_mode) {
-        err = vmaf_dictionary_set(&opts_dict, "adm_csf_mode", csf_mode, 0);
+    VmafFeatureExtractor *fex = vmaf_get_feature_extractor_by_name(name);
+    mu_assert("could not find feature extractor", fex);
+    mu_assert("extractor should expose a merge hook", fex->merge);
+
+    const char *opts[2] = { opt_a, opt_b }, *vals[2] = { val_a, val_b };
+    VmafFeatureExtractorContext *ctx[2];
+    for (unsigned i = 0; i < 2; i++) {
+        VmafDictionary *opts_dict = NULL;
+        int err = vmaf_dictionary_set(&opts_dict, opts[i], vals[i], 0);
         mu_assert("problem during vmaf_dictionary_set", !err);
+        err = vmaf_feature_extractor_context_create(&ctx[i], fex, opts_dict);
+        mu_assert("problem during vmaf_feature_extractor_context_create", !err);
     }
-    err = vmaf_feature_extractor_context_create(ctx, fex, opts_dict);
-    mu_assert("problem during vmaf_feature_extractor_context_create", !err);
+    *merged = fex->merge(ctx[0], ctx[1]);
+    vmaf_feature_extractor_context_destroy(ctx[0]);
+    vmaf_feature_extractor_context_destroy(ctx[1]);
     return NULL;
 }
 
-static char *test_adm_view_dist_merge()
+/* Merged contexts share what does not depend on an option they differ in */
+static char *test_what_merges()
 {
-    char *msg;
-    VmafFeatureExtractor *fex = vmaf_get_feature_extractor_by_feature_name(
-            "VMAF_integer_feature_adm3_score", 0);
-    mu_assert("could not find adm feature extractor",
-              fex && !strcmp(fex->name, "adm"));
-    mu_assert("adm extractor should expose a merge hook", fex->merge);
-
-    // identical except adm_norm_view_dist (3 vs 5) -> should merge
-    VmafFeatureExtractorContext *ctx_a, *ctx_b;
-    msg = adm_ctx_with_opts(fex, &ctx_a, "3.0", NULL); if (msg) return msg;
-    msg = adm_ctx_with_opts(fex, &ctx_b, "5.0", NULL); if (msg) return msg;
-    mu_assert("adm extractors differing only in nvd should merge",
-              ctx_a->fex->merge(ctx_a, ctx_b) == 1);
-
-    // ctx_a now carries a secondary view distance; a third must not merge
-    VmafFeatureExtractorContext *ctx_c;
-    msg = adm_ctx_with_opts(fex, &ctx_c, "7.0", NULL); if (msg) return msg;
-    mu_assert("a third view distance must not merge",
-              ctx_a->fex->merge(ctx_a, ctx_c) == 0);
-
-    // a fresh existing at nvd=3 (default csf) vs incoming differing in
-    // a non-nvd param (csf_mode) -> must not merge
-    VmafFeatureExtractorContext *ctx_e, *ctx_d, *ctx_f;
-    msg = adm_ctx_with_opts(fex, &ctx_e, "3.0", NULL);  if (msg) return msg;
-    msg = adm_ctx_with_opts(fex, &ctx_d, "5.0", "1");   if (msg) return msg;
-    mu_assert("differing csf_mode must not merge",
-              ctx_e->fex->merge(ctx_e, ctx_d) == 0);
-
-    // identical nvd -> must not merge (handled by the regular dedup path)
-    msg = adm_ctx_with_opts(fex, &ctx_f, "3.0", NULL); if (msg) return msg;
-    mu_assert("identical nvd must not merge",
-              ctx_e->fex->merge(ctx_e, ctx_f) == 0);
-
-    vmaf_feature_extractor_context_destroy(ctx_a);
-    vmaf_feature_extractor_context_destroy(ctx_b);
-    vmaf_feature_extractor_context_destroy(ctx_c);
-    vmaf_feature_extractor_context_destroy(ctx_d);
-    vmaf_feature_extractor_context_destroy(ctx_e);
-    vmaf_feature_extractor_context_destroy(ctx_f);
-
+    static const struct {
+        const char *name, *opt_a, *val_a, *opt_b, *val_b;
+        int expected;
+    } cases[] = {
+        { "adm", "adm_norm_view_dist", "3.0", "adm_norm_view_dist", "5.0", 1 },
+        { "adm", "adm_norm_view_dist", "5.0", "adm_csf_mode", "1", 1 },
+        { "adm", "adm_enhn_gain_limit", "100", "adm_enhn_gain_limit", "1", 1 },
+        { "adm", "adm_skip_aim", "true", "adm_min_val", "0.5", 1 },
+        { "adm", "adm_skip_scale0", "true", "adm_skip_scale0", "true", 1 },
+        { "adm", "adm_skip_scale0", "true", "adm_csf_mode", "1", 0 },
+        { "adm", "adm_norm_view_dist_extra", "5.0", "adm_csf_mode", "1", 0 },
+        { "adm", "adm_csf_mode", "1", "adm_norm_view_dist_extra", "5.0", 0 },
+        { "vif", "vif_enhn_gain_limit", "100", "vif_enhn_gain_limit", "1", 1 },
+        { "vif", "vif_skip_scale0", "true", "vif_enhn_gain_limit", "1", 0 },
+        { "motion", "motion_max_val", "18", "motion_fps_weight", "2", 1 },
+        { "motion", "motion_moving_average", "true", "motion_blend_factor", "0.5", 1 },
+        { "motion", "motion_five_frame_window", "true", "motion_max_val", "18", 0 },
+        { "motion", "motion_force_zero", "true", "motion_max_val", "18", 0 },
+        { "motion", "motion_max_val", "18", "motion_force_zero", "true", 0 },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        int merged;
+        char *msg = merges(cases[i].name, cases[i].opt_a, cases[i].val_a,
+                           cases[i].opt_b, cases[i].val_b, &merged);
+        if (msg) return msg;
+        if (merged != cases[i].expected)
+            fprintf(stderr, "%s, %s and %s: ", cases[i].name, cases[i].opt_a,
+                    cases[i].opt_b);
+        mu_assert("merged what it should not, or the other way round",
+                  merged == cases[i].expected);
+    }
     return NULL;
 }
 
@@ -275,6 +273,6 @@ char *run_tests()
     mu_run_test(test_feature_extractor_flush);
     mu_run_test(test_feature_extractor_initialization_options);
     mu_run_test(test_psnr_is_in_order_for_apsnr_alone);
-    mu_run_test(test_adm_view_dist_merge);
+    mu_run_test(test_what_merges);
     return NULL;
 }

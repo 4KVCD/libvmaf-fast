@@ -34,4 +34,9 @@ void vif_statistic_8_avx2(struct VifPublicState *s, float *num, float *den, unsi
 
 void vif_statistic_16_avx2(struct VifPublicState *s, float *num, float *den, unsigned w, unsigned h, int bpc, int scale);
 
+/* The same with two gain limits, `gain_limits` in place of the state's */
+void vif_statistic_8_two_limits_avx2(struct VifPublicState *s, const double gain_limits[2], float num[2], float *den, unsigned w, unsigned h);
+
+void vif_statistic_16_two_limits_avx2(struct VifPublicState *s, const double gain_limits[2], float num[2], float *den, unsigned w, unsigned h, int bpc, int scale);
+
 #endif /* X86_AVX2_VIF_H_ */

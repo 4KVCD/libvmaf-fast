@@ -468,6 +468,12 @@ int vmaf_import_feature_score(VmafContext *vmaf, const char *feature_name,
                                          value, index);
 }
 
+/* libvmaf-fast: feature extractors merge only before the first picture */
+static uint64_t append_flags(const VmafContext *vmaf)
+{
+    return vmaf->pic_cnt ? FEX_VECTOR_PICTURES_READ : 0;
+}
+
 int vmaf_use_feature(VmafContext *vmaf, const char *feature_name,
                      VmafFeatureDictionary *opts_dict)
 {
@@ -499,7 +505,7 @@ int vmaf_use_feature(VmafContext *vmaf, const char *feature_name,
     if (err) return err;
 
     RegisteredFeatureExtractors *rfe = &(vmaf->registered_feature_extractors);
-    err = feature_extractor_vector_append(rfe, fex_ctx, 0);
+    err = feature_extractor_vector_append(rfe, fex_ctx, append_flags(vmaf));
     if (err)
         err |= vmaf_feature_extractor_context_destroy(fex_ctx);
 
@@ -549,7 +555,7 @@ int vmaf_use_features_from_model(VmafContext *vmaf, VmafModel *model)
 #endif
         err |= set_fex_framesync(fex_ctx, vmaf);
         if (err) return err;
-        err = feature_extractor_vector_append(rfe, fex_ctx, 0);
+        err = feature_extractor_vector_append(rfe, fex_ctx, append_flags(vmaf));
         if (err) {
             err |= vmaf_feature_extractor_context_destroy(fex_ctx);
             return err;

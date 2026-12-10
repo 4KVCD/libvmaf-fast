@@ -192,6 +192,20 @@ test_adm_csf = executable('test_adm_csf',
     dependencies : math_lib,
 )
 
+test_adm_region = executable('test_adm_region',
+    ['test.c', 'test_adm_region.c', '../src/picture.c', '../src/mem.c', '../src/ref.c'],
+    include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
+    link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
+    dependencies: [math_lib, thread_lib, cuda_dependency, stdatomic_dependency, builtin_clz_dependency]
+)
+
+test_merged_models = executable('test_merged_models',
+    ['test.c', 'test_merged_models.c'],
+    include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
+    link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
+    dependencies: [thread_lib, cuda_dependency, stdatomic_dependency]
+)
+
 test_barten_csf = executable('test_barten_csf',
     ['test.c', 'test_barten_csf.c'],
     include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
@@ -369,6 +383,8 @@ test('test_framesync', test_framesync)
 test('test_propagate_metadata', test_propagate_metadata)
 test('test_adm_width', test_adm_width)
 test('test_adm_csf', test_adm_csf)
+test('test_adm_region', test_adm_region)
+test('test_merged_models', test_merged_models)
 test('test_barten_csf', test_barten_csf)
 test('test_motion_blend', test_motion_blend)
 test('test_conversion_policy', test_conversion_policy)

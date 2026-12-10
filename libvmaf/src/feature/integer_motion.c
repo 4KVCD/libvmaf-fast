@@ -28,6 +28,7 @@
 #include "feature_extractor.h"
 #include "feature_name.h"
 #include "integer_motion.h"
+#include "merged_models.h"
 #include "motion_blend_tools.h"
 
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
@@ -61,6 +62,7 @@ typedef struct MotionState {
     bool motion_moving_average;
     bool motion_force_zero;
     bool debug;
+    VmafMergedModels models;
     VmafDictionary *feature_name_dict;
 } MotionState;
 
@@ -261,10 +263,8 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     s->h = h;
     s->bpc = bpc;
 
-    s->feature_name_dict =
-        vmaf_feature_name_dict_from_provided_features(fex->provided_features,
-                fex->options, s);
-    if (!s->feature_name_dict) return -ENOMEM;
+    int err = vmaf_merged_models_init(&s->models, fex, offsetof(MotionState, feature_name_dict));
+    if (err) return err;
 
     s->y_row = malloc(sizeof(*s->y_row) * w);
     if (!s->y_row) return -ENOMEM;
@@ -299,45 +299,16 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     return 0;
 }
 
-static int extract(VmafFeatureExtractor *fex,
-                   VmafPicture *ref_pic, VmafPicture *ref_pic_90,
-                   VmafPicture *dist_pic, VmafPicture *dist_pic_90,
-                   unsigned index, VmafFeatureCollector *feature_collector)
+/*
+ * libvmaf-fast: one model's score, out of extract(). `motion`: the difference to
+ * the earlier picture, the same for every model (merged_models.h).
+ */
+static int write_score(VmafFeatureCollector *feature_collector, unsigned index,
+                       double motion, MotionState *s)
 {
-    MotionState *s = fex->priv;
+    const double score = MIN(motion * s->motion_fps_weight, s->motion_max_val);
 
-    (void) dist_pic;
-    (void) ref_pic_90;
-    (void) dist_pic_90;
-
-    double score = 0.;
-    int err = 0;
-
-    if (s->motion_force_zero) goto write_score;
-
-    const unsigned min_idx = s->motion_five_frame_window ? 2 : 1;
-    if (index >= min_idx) {
-        const VmafPicture *prev = s->motion_five_frame_window
-    	    ? &fex->prev_prev_ref
-    	    : &fex->prev_ref;
-        if (!prev->ref)
-    	return -EINVAL;
-    
-        const unsigned w = s->w;
-        const unsigned h = s->h;
-        const uint8_t *prev_data = (const uint8_t *)prev->data[0];
-        const uint8_t *cur_data = (const uint8_t *)ref_pic->data[0];
-    
-        uint64_t sad = s->pipeline(prev_data, prev->stride[0],
-    			       cur_data, ref_pic->stride[0],
-    			       s->y_row, w, h, s->bpc);
-    
-        score = MIN((double)sad / 256. / (w * h) * s->motion_fps_weight,
-    		s->motion_max_val);
-    }
-
-write_score:
-    err = vmaf_feature_collector_append_with_dict(feature_collector,
+    int err = vmaf_feature_collector_append_with_dict(feature_collector,
             s->feature_name_dict,
             "VMAF_integer_feature_motion_sad_score", score, index);
     if (err) return err;
@@ -351,24 +322,68 @@ write_score:
     return 0;
 }
 
+static int extract(VmafFeatureExtractor *fex,
+                   VmafPicture *ref_pic, VmafPicture *ref_pic_90,
+                   VmafPicture *dist_pic, VmafPicture *dist_pic_90,
+                   unsigned index, VmafFeatureCollector *feature_collector)
+{
+    MotionState *s = fex->priv;
+
+    (void) dist_pic;
+    (void) ref_pic_90;
+    (void) dist_pic_90;
+
+    double motion = 0.;
+    int err = 0;
+
+    const unsigned min_idx = s->motion_five_frame_window ? 2 : 1;
+    if (!s->motion_force_zero && index >= min_idx) {
+        const VmafPicture *prev = s->motion_five_frame_window
+            ? &fex->prev_prev_ref
+            : &fex->prev_ref;
+        if (!prev->ref)
+            return -EINVAL;
+
+        const unsigned w = s->w;
+        const unsigned h = s->h;
+        const uint8_t *prev_data = (const uint8_t *)prev->data[0];
+        const uint8_t *cur_data = (const uint8_t *)ref_pic->data[0];
+
+        uint64_t sad = s->pipeline(prev_data, prev->stride[0],
+                                   cur_data, ref_pic->stride[0],
+                                   s->y_row, w, h, s->bpc);
+
+        motion = (double)sad / 256. / (w * h);
+    }
+
+    for (unsigned i = 0; i < s->models.cnt; i++)
+        err |= write_score(feature_collector, index, motion, s->models.priv[i]);
+    return err;
+}
+
 static int close_fex(VmafFeatureExtractor *fex)
 {
     MotionState *s = fex->priv;
     free(s->y_row);
-    return vmaf_dictionary_free(&s->feature_name_dict);
+    vmaf_merged_models_close(&s->models);
+    return 0;
 }
 
-static int flush(VmafFeatureExtractor *fex,
-                 VmafFeatureCollector *feature_collector)
+/*
+ * libvmaf-fast: the pictures compared have to be the same; what is made of their difference
+ * is each model's own.
+ */
+static int merge(VmafFeatureExtractorContext *existing,
+                 VmafFeatureExtractorContext *incoming)
 {
-    MotionState *s = fex->priv;
+    const MotionState *a = existing->fex->priv, *b = incoming->fex->priv;
+    return a->motion_five_frame_window == b->motion_five_frame_window &&
+           !a->motion_force_zero && !b->motion_force_zero;
+}
 
-    if (!s->feature_name_dict) {
-        s->feature_name_dict = vmaf_feature_name_dict_from_provided_features(
-                fex->provided_features, fex->options, s);
-        if (!s->feature_name_dict) return -ENOMEM;
-    }
-
+/* libvmaf-fast: flush() for one model */
+static int flush_model(MotionState *s, VmafFeatureCollector *feature_collector)
+{
     const VmafDictionaryEntry *sad_entry = vmaf_dictionary_get(
             &s->feature_name_dict, "VMAF_integer_feature_motion_sad_score", 0);
     if (!sad_entry) return -EINVAL;
@@ -380,10 +395,7 @@ static int flush(VmafFeatureExtractor *fex,
         n++;
     const unsigned stride = s->motion_five_frame_window ? 2 : 1;
     const unsigned min_idx = s->motion_five_frame_window ? 2 : 1;
-    if (!n) {
-        vmaf_dictionary_free(&s->feature_name_dict);
-        return 1;
-    }
+    if (!n) return 0;
 
     double stamp_value = 0.;
     if (n > min_idx) {
@@ -448,8 +460,24 @@ static int flush(VmafFeatureExtractor *fex,
             "VMAF_integer_feature_motion3_score", motion3, i);
     }
 
-    vmaf_dictionary_free(&s->feature_name_dict);
-    return 1;
+    return 0;
+}
+
+static int flush(VmafFeatureExtractor *fex,
+                 VmafFeatureCollector *feature_collector)
+{
+    MotionState *s = fex->priv;
+    int err = 0;
+
+    // With threads, this is the context no picture went through: not initialized
+    if (!s->models.cnt)
+        err = vmaf_merged_models_init(&s->models, fex, offsetof(MotionState, feature_name_dict));
+
+    for (unsigned i = 0; i < s->models.cnt && !err; i++)
+        err = flush_model(s->models.priv[i], feature_collector);
+
+    vmaf_merged_models_close(&s->models);
+    return err ? err : 1;
 }
 
 static const char *provided_features[] = {
@@ -465,6 +493,7 @@ VmafFeatureExtractor vmaf_fex_integer_motion = {
     .options = options,
     .init = init,
     .extract = extract,
+    .merge = merge,
     .flush = flush,
     .close = close_fex,
     .priv_size = sizeof(MotionState),

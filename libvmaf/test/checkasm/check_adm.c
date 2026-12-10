@@ -401,28 +401,31 @@ static void check_adm_dwt2(void)
         {
             checkasm_declare(void, const uint8_t *, const adm_dwt_band_t *,
                               AdmBuffer *, int, int, int, int, int);
+            static const int depths[] = { 12, 16, 10 };
             uint16_t *src = malloc((size_t) h * w * sizeof(uint16_t));
-            for (int i2 = 0; i2 < h * w; i2++)
-                src[i2] = (uint16_t) checkasm_rand_uint32() & 0x3ff;
 
             if (checkasm_check_func(get_dwt2_16(checkasm_get_cpu_flags()),
                                      "adm_dwt2_16_%dx%d", w, h))
             {
-                checkasm_call_ref((const uint8_t *) src, &buf.ref_dwt2, &buf,
-                                   w, h, w,
-                                   dst_stride, 10);
-                checkasm_call_new((const uint8_t *) src, &buf.dis_dwt2, &buf,
-                                   w, h, w,
-                                   dst_stride, 10);
+                for (size_t d = 0; d < sizeof(depths) / sizeof(*depths); d++) {
+                    const unsigned top = (1u << depths[d]) - 1;
+                    for (int i2 = 0; i2 < h * w; i2++)
+                        src[i2] = (uint16_t) (checkasm_rand_uint32() & top);
 
-                check2d_band(buf.ref_dwt2.band_a, buf.dis_dwt2.band_a,
-                             w_half, h_half, dst_stride, "band_a");
-                check2d_band(buf.ref_dwt2.band_h, buf.dis_dwt2.band_h,
-                             w_half, h_half, dst_stride, "band_h");
-                check2d_band(buf.ref_dwt2.band_v, buf.dis_dwt2.band_v,
-                             w_half, h_half, dst_stride, "band_v");
-                check2d_band(buf.ref_dwt2.band_d, buf.dis_dwt2.band_d,
-                             w_half, h_half, dst_stride, "band_d");
+                    checkasm_call_ref((const uint8_t *) src, &buf.ref_dwt2,
+                                       &buf, w, h, w, dst_stride, depths[d]);
+                    checkasm_call_new((const uint8_t *) src, &buf.dis_dwt2,
+                                       &buf, w, h, w, dst_stride, depths[d]);
+
+                    check2d_band(buf.ref_dwt2.band_a, buf.dis_dwt2.band_a,
+                                 w_half, h_half, dst_stride, "band_a");
+                    check2d_band(buf.ref_dwt2.band_h, buf.dis_dwt2.band_h,
+                                 w_half, h_half, dst_stride, "band_h");
+                    check2d_band(buf.ref_dwt2.band_v, buf.dis_dwt2.band_v,
+                                 w_half, h_half, dst_stride, "band_v");
+                    check2d_band(buf.ref_dwt2.band_d, buf.dis_dwt2.band_d,
+                                 w_half, h_half, dst_stride, "band_d");
+                }
 
                 checkasm_bench_new((const uint8_t *) src, &buf.dis_dwt2, &buf,
                                     w, h, w,
@@ -453,19 +456,21 @@ static void check_adm_decouple(void)
         { 33, 21 }, { 65, 49 }, { 32, 20 }, { 64, 48 },
     };
 #if ARCH_AARCH64
-    const int patterns = 5;
+    static const int patterns[] = { 0, 1, 2, 3, 4 };
     static const double gains[] = {
         1.0, 1.1, 1.5, 2.0, 3.0, DEFAULT_ADM_ENHN_GAIN_LIMIT,
     };
 #else
-    const int patterns = 1;
-    static const double gains[] = { DEFAULT_ADM_ENHN_GAIN_LIMIT };
+    /* not 2: where oh, ov, th and tv are all -32768, x86 differs from C. Nor
+     * gain limits that are no whole numbers: it rounds where C cuts off. */
+    static const int patterns[] = { 0, 1, 3, 4 };
+    static const double gains[] = { 1.0, 2.0, DEFAULT_ADM_ENHN_GAIN_LIMIT };
 #endif
-    for (int pattern = 0; pattern < patterns; pattern++)
+    for (size_t p = 0; p < sizeof(patterns) / sizeof(*patterns); p++)
     for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes);
          i++)
     {
-        const int w = sizes[i].w, h = sizes[i].h;
+        const int w = sizes[i].w, h = sizes[i].h, pattern = patterns[p];
 
         AdmBuffer buf_c, buf_a;
         if (adm_buffer_alloc(&buf_c, w, h)) continue;
@@ -1199,16 +1204,11 @@ static void check_adm_i4_csf(void)
 
 static void check_adm_i4_cm(void)
 {
-#if ARCH_AARCH64
     const struct adm_test_size sizes[] = {
         { 33, 21 }, { 61, 33 }, { 63, 31 }, { 65, 33 }, { 67, 35 }, { 69, 37 },
         { 127, 93 }, { 257, 193 }, { 514, 386 },
     };
     const size_t nb_sizes = sizeof(sizes) / sizeof(*sizes);
-#else
-    const struct adm_test_size *sizes = post_dwt_sizes;
-    const size_t nb_sizes = sizeof(post_dwt_sizes) / sizeof(*post_dwt_sizes);
-#endif
     for (size_t i = 0; i < nb_sizes; i++) {
         const int w = sizes[i].w, h = sizes[i].h;
 
@@ -1229,17 +1229,12 @@ static void check_adm_i4_cm(void)
                                            &buf_a.i4_decouple_a,
                                            &buf_a.i4_csf_f, &buf_a.i4_csf_a };
         for (int b = 0; b < 4; b++) {
-            fill_band_i32(c_bands[b]->band_h, h_half, stride);
-            fill_band_i32(c_bands[b]->band_v, h_half, stride);
-            fill_band_i32(c_bands[b]->band_d, h_half, stride);
-#if ARCH_AARCH64
             for (int k = 0; k < h_half * stride; k++) {
                 int32_t *bands[] = { c_bands[b]->band_h, c_bands[b]->band_v, c_bands[b]->band_d };
                 for (int band = 0; band < 3; band++)
-                    bands[band][k] = b >= 2 ? checkasm_rand_uint32() & 4095 :
+                    bands[band][k] = b >= 2 ? (int32_t)(checkasm_rand_uint32() & 4095) :
                         (int32_t)(checkasm_rand_uint32() & 0x1ffffff) - 0x1000000;
             }
-#endif
             copy_band_i32(a_bands[b]->band_h, c_bands[b]->band_h, h_half,
                           stride);
             copy_band_i32(a_bands[b]->band_v, c_bands[b]->band_v, h_half,
@@ -1270,12 +1265,7 @@ static void check_adm_i4_cm(void)
                         DEFAULT_ADM_CSF_SCALE, DEFAULT_ADM_CSF_DIAG_SCALE,
                         DEFAULT_ADM_NOISE_WEIGHT, (bool) aim);
 
-#if ARCH_AARCH64
                     const bool different = memcmp(&ref, &new, sizeof(ref)) != 0;
-#else
-                    const float tol = 1e-4f * (fabsf(ref) + 1.0f);
-                    const bool different = fabsf(ref - new) > tol;
-#endif
                     if (different) {
                         if (checkasm_fail())
                             fprintf(stderr, "expected %f, got %f\n", ref,

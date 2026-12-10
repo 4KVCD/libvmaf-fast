@@ -24,6 +24,7 @@
 #include "feature_name.h"
 #include "integer_adm.h"
 #include "log.h"
+#include "merged_models.h"
 
 #if ARCH_X86
 #include "x86/adm_avx2.h"
@@ -37,8 +38,25 @@
 
 #define MAX(x, y) (((x) > (y)) ? (x) : (y))
 
+/*
+ * libvmaf-fast: the smallest width and height. The contrast masking takes a coefficient's
+ * neighbours, mirrored at the first one, and adds up the first and the last row
+ * and column apart: a band with less than 2 of them has no score. The last
+ * scale's band has a sixteenth of the picture's, rounded up.
+ */
+#define ADM_MIN_SIZE 17
+
+/*
+ * libvmaf-fast: the part of a scale's input that is transformed. The scores are made of the
+ * middle of the bands: at each side, ADM_BORDER_FACTOR of them is left out.
+ */
+typedef struct AdmRegion {
+    int x, y, w, h;
+} AdmRegion;
+
 typedef struct AdmState {
     AdmBuffer buf;
+    AdmRegion region[4];
     bool debug;
     bool adm_skip_aim;
     bool adm_skip_scale0;
@@ -98,12 +116,8 @@ typedef struct AdmState {
                        int adm_csf_mode, double adm_csf_scale,
                        double adm_csf_diag_scale, double adm_noise_weight,
                        bool measure_aim);
+    VmafMergedModels models;
     VmafDictionary *feature_name_dict;
-    // secondary feature-name dictionary, rendered as if adm_norm_view_dist ==
-    // adm_norm_view_dist_extra; used to register the secondary viewing-distance
-    // scores under the exact names a second model (at that viewing distance)
-    // looks up. Only allocated when adm_norm_view_dist_extra > 0.
-    VmafDictionary *feature_name_dict_extra;
 } AdmState;
 
 static const VmafOption options[] = {
@@ -724,12 +738,13 @@ dwt_quant_step(const struct dwt_model_params *params, int lambda, int theta,
     accum_inner += val; \
 }
 
+/* For 3 samples at least, what ADM_MIN_SIZE leaves for the last scale */
 void dwt2_src_indices_filt(int **src_ind_y, int **src_ind_x, int w, int h)
 {
     int ind0, ind1, ind2, ind3;
-    const unsigned h_half = (h + 1) / 2;
-    const unsigned w_half = (w + 1) / 2;
-    unsigned i, j;
+    const int h_half = (h + 1) / 2;
+    const int w_half = (w + 1) / 2;
+    int i, j;
     /* Vertical pass */
     {   /* i : 0 */
         src_ind_y[0][0] = 1;
@@ -747,7 +762,7 @@ void dwt2_src_indices_filt(int **src_ind_y, int **src_ind_x, int w, int h)
         src_ind_y[2][i] = ind2;
         src_ind_y[3][i] = ind3;
     }
-    for (i = h_half - 2; i < h_half; ++i) { /* i : h_half - 3 to  h_half */
+    for (i = MAX(h_half - 2, 1); i < h_half; ++i) { /* i : h_half - 3 to  h_half */
         ind1 = 2 * i;
         ind0 = ind1 - 1;
         ind2 = ind1 + 1;
@@ -787,7 +802,7 @@ void dwt2_src_indices_filt(int **src_ind_y, int **src_ind_x, int w, int h)
         src_ind_x[2][j] = ind2;
         src_ind_x[3][j] = ind3;
     }
-    for (j = w_half - 2; j < w_half; ++j) { /* j : w_half - 3 to  w_half */
+    for (j = MAX(w_half - 2, 1); j < w_half; ++j) { /* j : w_half - 3 to  w_half */
         ind1 = 2 * j;
         ind0 = ind1 - 1;
         ind2 = ind1 + 1;
@@ -2377,6 +2392,97 @@ static void i16_to_i32(adm_dwt_band_t *src, i4_adm_dwt_band_t *dst,
     }
 }
 
+/*
+ * libvmaf-fast, down to adm_region_view(): which part of a scale's input the
+ * scores need, and the buffers as the transform of that part sees them.
+ */
+
+/* Some of a band's columns, or rows: from `from` to `to` - 1 */
+typedef struct AdmSpan {
+    int from, to;
+} AdmSpan;
+
+/* What adm_decouple() and adm_csf() read of a band; the sums read less */
+static AdmSpan adm_scored_span(int size)
+{
+    const int from = MAX((int)(size * ADM_BORDER_FACTOR - 0.5 - 1), 0);
+    return (AdmSpan) { from, MIN(size - from + 2, size) };
+}
+
+/*
+ * The input, `size` long, to transform for `bands`. A coefficient i is made of
+ * the samples 2 * i - 1 to 2 * i + 2. The first and the last of a transform read
+ * mirrored samples instead, so it starts one early and ends one late, unless
+ * there the picture ends as well.
+ */
+static AdmSpan adm_input_span(AdmSpan bands, int size)
+{
+    const int from = MAX(2 * (bands.from - 1), 0);
+    return (AdmSpan) { from, MIN(2 * (bands.to + 1), size) };
+}
+
+/*
+ * `input` made longer until the SIMD code, which takes up to 32 columns at
+ * once, has none left over, if the picture has room for it: so never more than
+ * with the whole picture. Nothing reads the coefficients this adds.
+ */
+static AdmSpan adm_whole_blocks(AdmSpan input, int size)
+{
+    const int length = (input.to - input.from + 31) / 32 * 32;
+    const int beyond = input.from + length - size;
+    if (beyond <= 0) return (AdmSpan) { input.from, input.from + length };
+    return (AdmSpan) { MAX(input.from - beyond, 0) / 2 * 2, size };
+}
+
+static void adm_regions_init(AdmRegion region[4], int w, int h)
+{
+    int width[5] = { w }, height[5] = { h };  /* of the scales' inputs */
+    for (int scale = 0; scale < 4; ++scale) {
+        width[scale + 1] = (width[scale] + 1) / 2;
+        height[scale + 1] = (height[scale] + 1) / 2;
+    }
+
+    AdmSpan x = { w, 0 }, y = { h, 0 };  /* what the scale after needs */
+    for (int scale = 3; scale >= 0; --scale) {
+        const AdmSpan scored_x = adm_scored_span(width[scale + 1]);
+        const AdmSpan scored_y = adm_scored_span(height[scale + 1]);
+        x = (AdmSpan) { MIN(x.from, scored_x.from), MAX(x.to, scored_x.to) };
+        y = (AdmSpan) { MIN(y.from, scored_y.from), MAX(y.to, scored_y.to) };
+        x = adm_input_span(x, width[scale]);
+        y = adm_input_span(y, height[scale]);
+        const AdmSpan columns = adm_whole_blocks(x, width[scale]);
+        region[scale] = (AdmRegion) { columns.from, y.from, columns.to - columns.from, y.to - y.from };
+    }
+}
+
+static void shift_bands(adm_dwt_band_t *band, i4_adm_dwt_band_t *i4_band,
+                        ptrdiff_t offset)
+{
+    band->band_a += offset;
+    band->band_h += offset;
+    band->band_v += offset;
+    band->band_d += offset;
+    i4_band->band_a += offset;
+    i4_band->band_h += offset;
+    i4_band->band_v += offset;
+    i4_band->band_d += offset;
+}
+
+/*
+ * `buf` as the transform of `region` sees it, as if the region were a picture:
+ * the bands begin where its coefficients belong.
+ */
+static AdmBuffer adm_region_view(const AdmBuffer *buf, const AdmRegion *region,
+                                 ptrdiff_t stride)
+{
+    AdmBuffer view = *buf;
+    const ptrdiff_t offset = region->y / 2 * stride + region->x / 2;
+    shift_bands(&view.ref_dwt2, &view.i4_ref_dwt2, offset);
+    shift_bands(&view.dis_dwt2, &view.i4_dis_dwt2, offset);
+    dwt2_src_indices_filt(view.ind_y, view.ind_x, region->w, region->h);
+    return view;
+}
+
 void adm_dwt2_8(const uint8_t *src, const adm_dwt_band_t *dst,
                        AdmBuffer *buf, int w, int h, int src_stride,
                        int dst_stride)
@@ -2860,24 +2966,120 @@ typedef struct {
     double scores[8];             // per-scale num/den pairs (scale0..3)
 } AdmScore;
 
-void integer_compute_adm(AdmState *s, VmafPicture *ref_pic, VmafPicture *dis_pic,
-                         AdmBuffer *buf, AdmScore out[2])
+/*
+ * libvmaf-fast, down to integer_compute_adm(): the scores of several models at
+ * once (merged_models.h).
+ */
+
+static bool adm_same_gain_limit(const AdmState *a, const AdmState *b)
 {
-    // Evaluate ADM at one or two viewing distances (the second is used only
-    // when adm_norm_view_dist_extra > 0). The DWT + decouple stages are
-    // view-distance-independent, so they run once per scale; only the CSF
-    // weighting + pooling is repeated per distance, reusing the shared buffers.
-    // Everything below is derived from s; named locals keep the inner loop terse.
-    const double nvd[2] = { s->adm_norm_view_dist, s->adm_norm_view_dist_extra };
-    const int n_vd = (s->adm_norm_view_dist_extra > 0.0) ? 2 : 1;
-    const double adm_enhn_gain_limit = s->adm_enhn_gain_limit;
-    const double adm_csf_scale = s->adm_csf_scale;
-    const double adm_csf_diag_scale = s->adm_csf_diag_scale;
-    const double adm_noise_weight = s->adm_noise_weight;
-    const int adm_ref_display_height = s->adm_ref_display_height;
-    const int adm_csf_mode = s->adm_csf_mode;
-    const bool adm_skip_aim = s->adm_skip_aim;
+    return a->adm_enhn_gain_limit == b->adm_enhn_gain_limit;
+}
+
+/* What the denominator depends on */
+static bool adm_same_den(const AdmState *a, const AdmState *b)
+{
+    return a->adm_norm_view_dist == b->adm_norm_view_dist &&
+           a->adm_ref_display_height == b->adm_ref_display_height &&
+           a->adm_csf_mode == b->adm_csf_mode &&
+           a->adm_csf_scale == b->adm_csf_scale &&
+           a->adm_csf_diag_scale == b->adm_csf_diag_scale &&
+           a->adm_noise_weight == b->adm_noise_weight;
+}
+
+/*
+ * CSF weighting + pooling of one scale for model `m`, decoupled with its gain
+ * limit. CSF only writes csf_a/csf_f and leaves the decouple buffers it reads
+ * unchanged, so this can be done for one model after the other.
+ */
+static void adm_score_scale(const AdmState *s, const AdmState *m, AdmBuffer *buf,
+                            int scale, int w, int h, size_t buf_stride,
+                            float *num_scale, float *den_scale,
+                            float *aim_num_scale)
+{
+    const double nvd = m->adm_norm_view_dist;
+    const double adm_csf_scale = m->adm_csf_scale;
+    const double adm_csf_diag_scale = m->adm_csf_diag_scale;
+    const double adm_noise_weight = m->adm_noise_weight;
+    const int adm_ref_display_height = m->adm_ref_display_height;
+    const int adm_csf_mode = m->adm_csf_mode;
+
+    if (scale == 0) {
+        if (den_scale)
+            *den_scale = s->adm_csf_den_scale(&buf->ref_dwt2, w, h, buf_stride,
+                                nvd, adm_ref_display_height,
+                                adm_csf_mode, adm_csf_scale,
+                                adm_csf_diag_scale, adm_noise_weight);
+
+        s->adm_csf(buf, w, h, buf_stride, nvd,
+                   adm_ref_display_height, adm_csf_mode, adm_csf_scale,
+                   adm_csf_diag_scale, false);
+
+        *num_scale = s->adm_cm(buf, w, h, buf_stride, buf_stride,
+                        nvd, adm_ref_display_height,
+                        adm_csf_mode, adm_csf_scale,
+                        adm_csf_diag_scale, adm_noise_weight, false);
+
+        if (m->adm_skip_aim) return;
+
+        s->adm_csf(buf, w, h, buf_stride, nvd,
+                   adm_ref_display_height, adm_csf_mode,
+                   adm_csf_scale, adm_csf_diag_scale, true);
+
+        *aim_num_scale = s->adm_cm(buf, w, h, buf_stride, buf_stride,
+                            nvd, adm_ref_display_height,
+                            adm_csf_mode, adm_csf_scale,
+                            adm_csf_diag_scale, 0.0, true);
+    }
+    else {
+        if (den_scale)
+            *den_scale = s->adm_csf_den_s123(
+                    &buf->i4_ref_dwt2, scale, w, h, buf_stride,
+                    nvd, adm_ref_display_height,
+                    adm_csf_mode, adm_csf_scale, adm_csf_diag_scale,
+                    adm_noise_weight);
+
+        s->i4_adm_csf(buf, scale, w, h, buf_stride, nvd,
+                      adm_ref_display_height, adm_csf_mode, adm_csf_scale,
+                      adm_csf_diag_scale, false);
+
+        *num_scale = s->i4_adm_cm(buf, w, h, buf_stride, buf_stride, scale,
+                         nvd, adm_ref_display_height,
+                         adm_csf_mode, adm_csf_scale, adm_csf_diag_scale,
+                         adm_noise_weight, false);
+
+        if (m->adm_skip_aim) return;
+
+        s->i4_adm_csf(buf, scale, w, h, buf_stride,
+                      nvd, adm_ref_display_height, adm_csf_mode,
+                      adm_csf_scale, adm_csf_diag_scale, true);
+
+        *aim_num_scale = s->i4_adm_cm(buf, w, h, buf_stride, buf_stride,
+                         scale, nvd, adm_ref_display_height,
+                         adm_csf_mode, adm_csf_scale, adm_csf_diag_scale,
+                         0.0, true);
+    }
+}
+
+/* The first model that is the same as model `v`, in the sense of `same` */
+static unsigned adm_first_like(const VmafMergedModels *models, unsigned v,
+                               bool (*same)(const AdmState *, const AdmState *))
+{
+    unsigned i = 0;
+    while (i < v && !same(models->priv[i], models->priv[v])) i++;
+    return i;
+}
+
+/* The scores of all of s->models, into out[0 .. s->models.cnt - 1] */
+void integer_compute_adm(AdmState *s, VmafPicture *ref_pic, VmafPicture *dis_pic,
+                         AdmBuffer *buf, AdmScore *out)
+{
+    // libvmaf-fast: the DWT depends on none of the options in which models can
+    // differ, so it runs once per scale; the decouple stage runs once per gain
+    // limit. Only the CSF weighting + pooling is repeated per model, reusing the shared
+    // buffers.
     const bool adm_skip_scale0 = s->adm_skip_scale0;
+    const unsigned n_models = s->models.cnt;
 
     int w = ref_pic->w[0];
     int h = ref_pic->h[0];
@@ -2900,140 +3102,73 @@ void integer_compute_adm(AdmState *s, VmafPicture *ref_pic, VmafPicture *dis_pic
         curr_dis_stride = dis_pic->stride[0] >> 1;
     }
 
-    double num[2] = { 0, 0 };
-    double den[2] = { 0, 0 };
-    double aim_num[2] = { 0, 0 };
+    memset(out, 0, sizeof(*out) * n_models);
 
     for (unsigned scale = 0; scale < 4; ++scale) {
-        dwt2_src_indices_filt(buf->ind_y, buf->ind_x, w, h);
+        const AdmRegion *region = &s->region[scale];
+        const ptrdiff_t ref_offset = region->y * (ptrdiff_t)curr_ref_stride + region->x;
+        const ptrdiff_t dis_offset = region->y * (ptrdiff_t)curr_dis_stride + region->x;
+        AdmBuffer view = adm_region_view(buf, region, buf_stride);
 
-        // DWT (and decouple) once per scale -- view-distance-independent.
+        // libvmaf-fast: the transforms get the region. The sizes from here on
+        // are the whole band's.
+        w = (w + 1) / 2;
+        h = (h + 1) / 2;
         if (scale == 0) {
-            if (adm_skip_scale0) {
-                // skip scale 0 by downsampling by 2 using low-pass filters in DWT2
-                if (ref_pic->bpc == 8) {
-                    adm_dwt2_8_lo(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                            curr_ref_stride, buf_stride);
-                    adm_dwt2_8_lo(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                            curr_dis_stride, buf_stride);
-                }
-                else {
-                    adm_dwt2_16_lo(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                                curr_ref_stride, buf_stride, ref_pic->bpc);
-                    adm_dwt2_16_lo(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                                curr_dis_stride, buf_stride, dis_pic->bpc);
-                }
-
-                i16_to_i32(&buf->ref_dwt2, &buf->i4_ref_dwt2, w, h, buf_stride);
-                i16_to_i32(&buf->dis_dwt2, &buf->i4_dis_dwt2, w, h, buf_stride);
-
-                w = (w + 1) / 2;
-                h = (h + 1) / 2;
+            if (ref_pic->bpc == 8) {
+                s->dwt2_8((const uint8_t *)ref_pic->data[0] + ref_offset, &view.ref_dwt2,
+                          &view, region->w, region->h, curr_ref_stride, buf_stride);
+                s->dwt2_8((const uint8_t *)dis_pic->data[0] + dis_offset, &view.dis_dwt2,
+                          &view, region->w, region->h, curr_dis_stride, buf_stride);
             }
             else {
-                if (ref_pic->bpc == 8) {
-                    s->dwt2_8(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                              curr_ref_stride, buf_stride);
-                    s->dwt2_8(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                              curr_dis_stride, buf_stride);
-                }
-                else {
-                    s->dwt2_16(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                                curr_ref_stride, buf_stride, ref_pic->bpc);
-                    s->dwt2_16(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                                curr_dis_stride, buf_stride, dis_pic->bpc);
-                }
-
-                i16_to_i32(&buf->ref_dwt2, &buf->i4_ref_dwt2, w, h, buf_stride);
-                i16_to_i32(&buf->dis_dwt2, &buf->i4_dis_dwt2, w, h, buf_stride);
-
-                w = (w + 1) / 2;
-                h = (h + 1) / 2;
-
-                s->adm_decouple(buf, w, h, buf_stride, adm_enhn_gain_limit, div_lookup);
+                s->dwt2_16((const uint16_t *)ref_pic->data[0] + ref_offset, &view.ref_dwt2,
+                           &view, region->w, region->h, curr_ref_stride, buf_stride, ref_pic->bpc);
+                s->dwt2_16((const uint16_t *)dis_pic->data[0] + dis_offset, &view.dis_dwt2,
+                           &view, region->w, region->h, curr_dis_stride, buf_stride, dis_pic->bpc);
             }
+
+            i16_to_i32(&view.ref_dwt2, &view.i4_ref_dwt2, region->w, region->h, buf_stride);
+            i16_to_i32(&view.dis_dwt2, &view.i4_dis_dwt2, region->w, region->h, buf_stride);
         }
         else {
-            s->adm_dwt2_s123_combined(i4_curr_ref_scale, i4_curr_dis_scale, buf, w, h, curr_ref_stride,
-                                   curr_dis_stride, buf_stride, scale);
-
-            w = (w + 1) / 2;
-            h = (h + 1) / 2;
-
-            s->adm_decouple_s123(buf, w, h, buf_stride, adm_enhn_gain_limit, div_lookup);
+            s->adm_dwt2_s123_combined(i4_curr_ref_scale + ref_offset, i4_curr_dis_scale + dis_offset,
+                                      &view, region->w, region->h, curr_ref_stride,
+                                      curr_dis_stride, buf_stride, scale);
         }
 
-        // CSF weighting + pooling, once per viewing distance. Running the passes
-        // back-to-back is safe: CSF only writes csf_a/csf_f and leaves the
-        // decouple buffers it reads unchanged, so the passes are independent.
-        for (int v = 0; v < n_vd; v++) {
-            float num_scale = 0.0;
-            float den_scale = 0.0;
-            float aim_num_scale = 0.0;
+        for (unsigned first = 0; first < n_models; first++) {
+            if (adm_first_like(&s->models, first, adm_same_gain_limit) != first) continue;
 
-            if (scale == 0 && adm_skip_scale0) {
-                den_scale = 1e-10;  // avoid divide by zero
+            const bool skipped = scale == 0 && adm_skip_scale0;
+            const double gain_limit = ((AdmState *)s->models.priv[first])->adm_enhn_gain_limit;
+            if (!skipped && scale == 0)
+                s->adm_decouple(buf, w, h, buf_stride, gain_limit, div_lookup);
+            else if (!skipped)
+                s->adm_decouple_s123(buf, w, h, buf_stride, gain_limit, div_lookup);
+
+            for (unsigned v = first; v < n_models; v++) {
+                if (adm_first_like(&s->models, v, adm_same_gain_limit) != first) continue;
+
+                float num_scale = 0.0;
+                float den_scale = 1e-10;  // scale skipped: avoid divide by zero
+                float aim_num_scale = 0.0;
+
+                // an earlier model's denominator, if its gain limit had its turn
+                const unsigned same = adm_first_like(&s->models, v, adm_same_den);
+                const bool den_known = same < v && out[same].scores[2 * scale + 1] != 0.0;
+                if (!skipped)
+                    adm_score_scale(s, s->models.priv[v], buf, scale, w, h, buf_stride,
+                                    &num_scale, den_known ? NULL : &den_scale, &aim_num_scale);
+                if (den_known) den_scale = out[same].scores[2 * scale + 1];
+
+                out[v].num += num_scale;
+                out[v].den += den_scale;
+                out[v].aim += aim_num_scale;
+
+                out[v].scores[2 * scale + 0] = num_scale;
+                out[v].scores[2 * scale + 1] = den_scale;
             }
-            else if (scale == 0) {
-                den_scale = s->adm_csf_den_scale(&buf->ref_dwt2, w, h, buf_stride,
-                                    nvd[v], adm_ref_display_height,
-                                    adm_csf_mode, adm_csf_scale,
-                                    adm_csf_diag_scale, adm_noise_weight);
-
-                s->adm_csf(buf, w, h, buf_stride, nvd[v],
-                           adm_ref_display_height, adm_csf_mode, adm_csf_scale,
-                           adm_csf_diag_scale, false);
-
-                num_scale = s->adm_cm(buf, w, h, buf_stride, buf_stride,
-                                nvd[v], adm_ref_display_height,
-                                adm_csf_mode, adm_csf_scale,
-                                adm_csf_diag_scale, adm_noise_weight, false);
-
-                if (!adm_skip_aim) {
-                    s->adm_csf(buf, w, h, buf_stride, nvd[v],
-                               adm_ref_display_height, adm_csf_mode,
-                               adm_csf_scale, adm_csf_diag_scale, true);
-
-                    aim_num_scale = s->adm_cm(buf, w, h, buf_stride, buf_stride,
-                                    nvd[v], adm_ref_display_height,
-                                    adm_csf_mode, adm_csf_scale,
-                                    adm_csf_diag_scale, 0.0, true);
-                }
-            }
-            else {
-                den_scale = s->adm_csf_den_s123(
-                        &buf->i4_ref_dwt2, scale, w, h, buf_stride,
-                        nvd[v], adm_ref_display_height,
-                        adm_csf_mode, adm_csf_scale, adm_csf_diag_scale,
-                        adm_noise_weight);
-
-                s->i4_adm_csf(buf, scale, w, h, buf_stride, nvd[v],
-                              adm_ref_display_height, adm_csf_mode, adm_csf_scale,
-                              adm_csf_diag_scale, false);
-
-                num_scale = s->i4_adm_cm(buf, w, h, buf_stride, buf_stride, scale,
-                                 nvd[v], adm_ref_display_height,
-                                 adm_csf_mode, adm_csf_scale, adm_csf_diag_scale,
-                                 adm_noise_weight, false);
-
-                if (!adm_skip_aim) {
-                    s->i4_adm_csf(buf, scale, w, h, buf_stride,
-                                  nvd[v], adm_ref_display_height, adm_csf_mode,
-                                  adm_csf_scale, adm_csf_diag_scale, true);
-
-                    aim_num_scale = s->i4_adm_cm(buf, w, h, buf_stride, buf_stride,
-                                 scale, nvd[v], adm_ref_display_height,
-                                 adm_csf_mode, adm_csf_scale, adm_csf_diag_scale,
-                                 0.0, true);
-                }
-            }
-
-            num[v] += num_scale;
-            den[v] += den_scale;
-            aim_num[v] += aim_num_scale;
-
-            out[v].scores[2 * scale + 0] = num_scale;
-            out[v].scores[2 * scale + 1] = den_scale;
         }
 
         i4_curr_ref_scale = buf->i4_ref_dwt2.band_a;
@@ -3043,18 +3178,14 @@ void integer_compute_adm(AdmState *s, VmafPicture *ref_pic, VmafPicture *dis_pic
         curr_dis_stride = buf_stride;
     }
 
-    for (int v = 0; v < n_vd; v++) {
-        double num_v = num[v] < numden_limit ? 0 : num[v];
-        double den_v = den[v] < numden_limit ? 0 : den[v];
+    for (unsigned v = 0; v < n_models; v++) {
+        const double num_v = out[v].num < numden_limit ? 0 : out[v].num;
+        const double den_v = out[v].den < numden_limit ? 0 : out[v].den;
+        const double aim_num_v = out[v].aim;
 
-        if (den_v == 0.0) {
-            out[v].score = 1.0f;
-        }
-        else {
-            // normalize AIM score by the DLM denominator
-            out[v].aim = aim_num[v] / den_v;
-            out[v].score = num_v / den_v;
-        }
+        // normalize AIM score by the DLM denominator
+        out[v].aim = den_v == 0.0 ? 0.0 : aim_num_v / den_v;
+        out[v].score = den_v == 0.0 ? 1.0f : num_v / den_v;
         out[v].num = num_v;
         out[v].den = den_v;
     }
@@ -3173,6 +3304,15 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     (void) pix_fmt;
     (void) bpc;
 
+    if (w < ADM_MIN_SIZE || h < ADM_MIN_SIZE) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "adm: a picture of %ux%u is too small, %dx%d is the least\n",
+                 w, h, ADM_MIN_SIZE, ADM_MIN_SIZE);
+        return -EINVAL;
+    }
+
+    adm_regions_init(s->region, w, h);  // libvmaf-fast
+
     s->dwt2_8 = adm_dwt2_8;
     s->dwt2_16 = adm_dwt2_16;
     s->adm_decouple = adm_decouple;
@@ -3188,7 +3328,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 #if ARCH_X86
     unsigned flags = vmaf_get_cpu_flags();
     if (flags & VMAF_X86_CPU_FLAG_AVX2) {
-        if (!(w % 8)) s->dwt2_8 = adm_dwt2_8_avx2;
+        if (!(s->region[0].w % 8)) s->dwt2_8 = adm_dwt2_8_avx2;
         s->dwt2_16 = adm_dwt2_16_avx2;
         s->adm_decouple = adm_decouple_avx2;
         s->adm_decouple_s123 = adm_decouple_s123_avx2;
@@ -3218,7 +3358,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 #elif ARCH_AARCH64
     unsigned flags = vmaf_get_cpu_flags();
     if (flags & VMAF_ARM_CPU_FLAG_NEON) {
-        if (!(w % 8)) s->dwt2_8 = adm_dwt2_8_neon;
+        if (!(s->region[0].w % 8)) s->dwt2_8 = adm_dwt2_8_neon;
         s->adm_decouple = adm_decouple_neon;
         s->adm_cm = adm_cm_neon;
         s->i4_adm_cm = i4_adm_cm_neon;
@@ -3227,99 +3367,68 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     }
 #endif
 
+    // libvmaf-fast: without scale 0, its transform only halves the picture: of
+    // the bands, band_a alone is read. SIMD code for all four is faster than C
+    // for one.
+    if (s->adm_skip_scale0) {
+        if (s->dwt2_8 == adm_dwt2_8) s->dwt2_8 = adm_dwt2_8_lo;
+        if (s->dwt2_16 == adm_dwt2_16) s->dwt2_16 = adm_dwt2_16_lo;
+    }
+
     if (adm_buffer_alloc(&s->buf, w, h)) goto fail;
 
-    s->feature_name_dict =
-        vmaf_feature_name_dict_from_provided_features(fex->provided_features,
-                fex->options, s);
-    if (!s->feature_name_dict) goto fail;
+    if (vmaf_merged_models_init(&s->models, fex, offsetof(AdmState, feature_name_dict)))
+        goto fail;
 
-    // When a secondary viewing distance is requested, build a second
-    // feature-name dictionary rendered as if adm_norm_view_dist were
-    // adm_norm_view_dist_extra. The secondary scores are then registered under the
-    // same base feature names, so they carry the nvd suffix a second model at
-    // that viewing distance expects to look up.
+    // libvmaf-fast: a secondary viewing distance is one more model. Its feature
+    // names carry the nvd suffix a second model at that viewing distance
+    // expects to look up.
     if (s->adm_norm_view_dist_extra > 0.0) {
-        const double primary_nvd = s->adm_norm_view_dist;
-        s->adm_norm_view_dist = s->adm_norm_view_dist_extra;
-        s->feature_name_dict_extra =
-            vmaf_feature_name_dict_from_provided_features(fex->provided_features,
-                    fex->options, s);
-        s->adm_norm_view_dist = primary_nvd;
-        if (!s->feature_name_dict_extra) goto fail;
+        AdmState extra = *s;
+        extra.adm_norm_view_dist = s->adm_norm_view_dist_extra;
+        extra.debug = false;  // debug features: primary distance only
+        if (vmaf_merged_models_add(&s->models, fex, &extra)) goto fail;
     }
 
     return 0;
 
 fail:
     adm_buffer_free(&s->buf);
-    vmaf_dictionary_free(&s->feature_name_dict);
-    vmaf_dictionary_free(&s->feature_name_dict_extra);
+    vmaf_merged_models_close(&s->models);
     return -ENOMEM;
 }
 
-static int extract(VmafFeatureExtractor *fex,
-                   VmafPicture *ref_pic, VmafPicture *ref_pic_90,
-                   VmafPicture *dist_pic, VmafPicture *dist_pic_90,
-                   unsigned index, VmafFeatureCollector *feature_collector)
+/* libvmaf-fast: one model's scores, out of extract() */
+static int write_scores(VmafFeatureCollector *feature_collector, unsigned index,
+                        const AdmScore *p, AdmState *s)
 {
-    AdmState *s = fex->priv;
     int err = 0;
 
-    (void) ref_pic_90;
-    (void) dist_pic_90;
+    err |= vmaf_feature_collector_append_with_dict(feature_collector,
+            s->feature_name_dict, "VMAF_integer_feature_adm2_score", p->score, index);
 
-    // One or two viewing distances: nvd[0] primary, nvd[1] secondary (when set).
-    // Each registers under the same base feature names via its own dictionary;
-    // dict[1] renders the names with the adm_norm_view_dist_extra suffix that a
-    // second model at that distance looks up.
-    // One or two viewing distances. Each registers under the same base feature
-    // names via its own dictionary; dict[1] renders the names with the
-    // adm_norm_view_dist_extra suffix that a second model at that distance
-    // looks up. (n_vd / nvd here mirror what integer_compute_adm derives.)
-    const int n_vd = (s->adm_norm_view_dist_extra > 0.0) ? 2 : 1;
-    const double nvd[2] = { s->adm_norm_view_dist, s->adm_norm_view_dist_extra };
-    VmafDictionary *dict[2] = { s->feature_name_dict, s->feature_name_dict_extra };
-    AdmScore out[2] = {{ 0 }};
+    err |= vmaf_feature_collector_append_with_dict(feature_collector,
+            s->feature_name_dict, "VMAF_integer_feature_aim_score", p->aim, index);
 
-    // current implementation is limited by the 16-bit data pipeline, thus
-    // cannot handle an angular frequency smaller than 1080p * 3H
-    for (int v = 0; v < n_vd; v++) {
-        if (nvd[v] * s->adm_ref_display_height <
-            DEFAULT_ADM_NORM_VIEW_DIST * DEFAULT_ADM_REF_DISPLAY_HEIGHT)
-            return -EINVAL;
-    }
+    err |= vmaf_feature_collector_append_with_dict(feature_collector,
+            s->feature_name_dict, "VMAF_integer_feature_adm3_score",
+            MAX(p->score * s->adm_dlm_weight + (1 - p->aim) * (1 - s->adm_dlm_weight), s->adm_min_val),
+            index);
 
-    integer_compute_adm(s, ref_pic, dist_pic, &s->buf, out);
+    err |= vmaf_feature_collector_append_with_dict(feature_collector,
+            s->feature_name_dict, "integer_adm_scale0", p->scores[0] / p->scores[1], index);
 
-    for (int v = 0; v < n_vd; v++) {
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "VMAF_integer_feature_adm2_score", out[v].score, index);
+    err |= vmaf_feature_collector_append_with_dict(feature_collector,
+            s->feature_name_dict, "integer_adm_scale1", p->scores[2] / p->scores[3], index);
 
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "VMAF_integer_feature_aim_score", out[v].aim, index);
+    err |= vmaf_feature_collector_append_with_dict(feature_collector,
+            s->feature_name_dict, "integer_adm_scale2", p->scores[4] / p->scores[5], index);
 
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "VMAF_integer_feature_adm3_score",
-                MAX(out[v].score * s->adm_dlm_weight + (1 - out[v].aim) * (1 - s->adm_dlm_weight), s->adm_min_val),
-                index);
-
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "integer_adm_scale0", out[v].scores[0] / out[v].scores[1], index);
-
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "integer_adm_scale1", out[v].scores[2] / out[v].scores[3], index);
-
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "integer_adm_scale2", out[v].scores[4] / out[v].scores[5], index);
-
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "integer_adm_scale3", out[v].scores[6] / out[v].scores[7], index);
-    }
+    err |= vmaf_feature_collector_append_with_dict(feature_collector,
+            s->feature_name_dict, "integer_adm_scale3", p->scores[6] / p->scores[7], index);
 
     if (!s->debug) return err;
 
-    const AdmScore *p = &out[0];  // debug features: primary distance only
     err |= vmaf_feature_collector_append_with_dict(feature_collector,
             s->feature_name_dict, "integer_adm", p->score, index);
 
@@ -3356,13 +3465,40 @@ static int extract(VmafFeatureExtractor *fex,
     return err;
 }
 
+static int extract(VmafFeatureExtractor *fex,
+                   VmafPicture *ref_pic, VmafPicture *ref_pic_90,
+                   VmafPicture *dist_pic, VmafPicture *dist_pic_90,
+                   unsigned index, VmafFeatureCollector *feature_collector)
+{
+    AdmState *s = fex->priv;
+    int err = 0;
+
+    (void) ref_pic_90;
+    (void) dist_pic_90;
+
+    // current implementation is limited by the 16-bit data pipeline, thus
+    // cannot handle an angular frequency smaller than 1080p * 3H
+    for (unsigned v = 0; v < s->models.cnt; v++) {
+        const AdmState *m = s->models.priv[v];
+        if (m->adm_norm_view_dist * m->adm_ref_display_height <
+            DEFAULT_ADM_NORM_VIEW_DIST * DEFAULT_ADM_REF_DISPLAY_HEIGHT)
+            return -EINVAL;
+    }
+
+    AdmScore out[VMAF_FEATURE_EXTRACTOR_MAX_MERGED + 1];
+    integer_compute_adm(s, ref_pic, dist_pic, &s->buf, out);
+
+    for (unsigned v = 0; v < s->models.cnt; v++)
+        err |= write_scores(feature_collector, index, &out[v], s->models.priv[v]);
+    return err;
+}
+
 static int close(VmafFeatureExtractor *fex)
 {
     AdmState *s = fex->priv;
 
     adm_buffer_free(&s->buf);
-    vmaf_dictionary_free(&s->feature_name_dict);
-    vmaf_dictionary_free(&s->feature_name_dict_extra);
+    vmaf_merged_models_close(&s->models);
 
     return 0;
 }
@@ -3377,67 +3513,24 @@ static const char *provided_features[] = {
     NULL
 };
 
-// Merge hook (see VmafFeatureExtractor.merge): fold a second adm extractor that
-// is identical except for adm_norm_view_dist into this one, so both viewing
-// distances are evaluated from a single shared DWT/decouple.
-static int adm_try_merge_view_dist(VmafFeatureExtractorContext *existing,
-                                   VmafFeatureExtractorContext *incoming)
+// libvmaf-fast's merge hook (see VmafFeatureExtractor.merge): all models share
+// the DWT, and those with the same gain limit the decouple stage. What follows is done for
+// each model with its own options. With a second viewing distance of its own, a
+// context stays alone.
+static int merge(VmafFeatureExtractorContext *existing,
+                 VmafFeatureExtractorContext *incoming)
 {
-    AdmState *e = existing->fex->priv;
-    AdmState *n = incoming->fex->priv;
-    if (!e || !n) return 0;
-
-    // At most two viewing distances per shared extractor, and the distances
-    // must differ (identical configs are handled by the registry's dedup).
-    if (e->adm_norm_view_dist_extra > 0.0 || n->adm_norm_view_dist_extra > 0.0)
-        return 0;
-    if (e->adm_norm_view_dist == n->adm_norm_view_dist) return 0;
-
-    // Mergeable only if the two configurations are identical apart from the
-    // viewing distance, since the fused extractor applies one parameter set to
-    // the shared DWT/decouple and CSF stages. Reuse the framework's option
-    // serialization -- the same basis the registry uses to dedup extractors --
-    // by rendering both names with the viewing distance neutralized and
-    // requiring a match. adm_skip_aim affects adm3 but is not a feature-param
-    // (absent from the rendered name), so compare it explicitly.
-    if (e->adm_skip_aim != n->adm_skip_aim) return 0;
-
-    const double se = e->adm_norm_view_dist, sn = n->adm_norm_view_dist;
-    e->adm_norm_view_dist = n->adm_norm_view_dist = DEFAULT_ADM_NORM_VIEW_DIST;
-    char *fa = vmaf_feature_name_from_options(existing->fex->name,
-                                              existing->fex->options, e);
-    char *fb = vmaf_feature_name_from_options(incoming->fex->name,
-                                              incoming->fex->options, n);
-    e->adm_norm_view_dist = se;
-    n->adm_norm_view_dist = sn;
-    const int same = fa && fb && !strcmp(fa, fb);
-    free(fa);
-    free(fb);
-    if (!same) return 0;
-
-    // Fold the incoming viewing distance into the existing context: the parsed
-    // private state for the synchronous path, and opts_dict so per-thread
-    // worker contexts -- cloned by re-parsing opts_dict, not by copying priv --
-    // inherit it. init() builds the secondary feature-name dictionary from it.
-    e->adm_norm_view_dist_extra = n->adm_norm_view_dist;
-
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%.17g", n->adm_norm_view_dist);
-    int err = vmaf_dictionary_set(&existing->opts_dict,
-                                  "adm_norm_view_dist_extra", buf, 0);
-    if (err) {
-        e->adm_norm_view_dist_extra = 0.0;
-        return err;
-    }
-
-    return 1;
+    const AdmState *a = existing->fex->priv, *b = incoming->fex->priv;
+    return a->adm_skip_scale0 == b->adm_skip_scale0 &&
+           !(a->adm_norm_view_dist_extra > 0.0) &&
+           !(b->adm_norm_view_dist_extra > 0.0);
 }
 
 VmafFeatureExtractor vmaf_fex_integer_adm = {
     .name = "adm",
     .init = init,
     .extract = extract,
-    .merge = adm_try_merge_view_dist,
+    .merge = merge,
     .options = options,
     .close = close,
     .priv_size = sizeof(AdmState),
