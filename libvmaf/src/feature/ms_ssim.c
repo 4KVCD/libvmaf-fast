@@ -189,13 +189,14 @@ static float *stripe_input(const struct Scale *pic, int y, int rows, int w, floa
     return buf;
 }
 
-/* One scale's stripes as a parallel job (parallel.h): the scale, and the
- * running sums the stripes add to in turn. */
+/* One scale's stripes as a parallel job (parallel.h): the scale, whether its
+ * l is wanted, and the running sums the stripes add to in turn. */
 struct Stripes {
     const struct Scale *pics;
     int w, out_h;
     const struct _kernel *window;
-    double ssim_sum, l_sum, c_sum, s_sum;
+    bool with_l;
+    double l_sum, c_sum, s_sum;
 };
 
 /* A stripe's addition, run in its turn: its terms into the scale's sums. */
@@ -209,7 +210,7 @@ static void add_stripe(void *arg)
 {
     const struct StripeSums *a = arg;
     struct Stripes *st = a->st;
-    _iqa_ssim_add_pixel_terms(a->terms, a->pixels, &st->ssim_sum, &st->l_sum, &st->c_sum,
+    _iqa_ssim_add_pixel_terms(a->terms, a->pixels, st->with_l, &st->l_sum, &st->c_sum,
                               &st->s_sum);
 }
 
@@ -231,7 +232,7 @@ static int ssim_stripe(void *ctx, unsigned chunk, void *scratch, VmafParallelJob
                                       stripe_input(&st->pics[1], y, in_rows, st->w,
                                                    in + map_floats),
                                       st->w, in_rows, st->window, maps);
-    _iqa_ssim_terms(maps, st->w, in_rows, pixels, terms);
+    _iqa_ssim_terms(maps, st->w, in_rows, pixels, st->with_l, terms);
     struct StripeSums sums = { st, terms, pixels };
     vmaf_parallel_in_turn(job, chunk, add_stripe, &sums);
     return 0;
@@ -239,20 +240,21 @@ static int ssim_stripe(void *ctx, unsigned chunk, void *scratch, VmafParallelJob
 
 /* One scale's l, c and s: _iqa_ssim's means over the w x h pictures,
  * calculated in stripes of STRIPE_ROWS output rows, shared with the helper
- * threads. */
+ * threads. l stays as it is without with_l. */
 static int ssim_in_stripes(const struct Scale pics[2], int w, int h, const struct _kernel *window,
-                           MsSsimWorkspace *ws, float *l, float *c, float *s)
+                           MsSsimWorkspace *ws, bool with_l, float *l, float *c, float *s)
 {
     const int out_w = w - window->w + 1;
     const int out_h = h - window->h + 1;
-    struct Stripes st = { .pics = pics, .w = w, .out_h = out_h, .window = window };
+    struct Stripes st = { .pics = pics, .w = w, .out_h = out_h, .window = window, .with_l = with_l };
     const unsigned n_stripes = (unsigned)((out_h + STRIPE_ROWS - 1) / STRIPE_ROWS);
     const int err = vmaf_parallel_for(n_stripes, ssim_stripe, &st,
                                       stripe_scratch_floats(w) * sizeof(float), ws->scratch,
                                       true);
     if (err)
         return err;
-    *l = (float)(st.l_sum / (double)(out_w * out_h));
+    if (with_l)
+        *l = (float)(st.l_sum / (double)(out_w * out_h));
     *c = (float)(st.c_sum / (double)(out_w * out_h));
     *s = (float)(st.s_sum / (double)(out_w * out_h));
     return 0;
@@ -343,16 +345,19 @@ static int ms_ssim_of(const struct Scale pics[2], int w, int h, MsSsimWorkspace 
     int cur_w = w, cur_h = h;
     double msssim = 1.0;
     for (int idx = 0; idx < SCALES; ++idx) {
-        float l, c, s;
+        /* where its exponent is 0, the luminance only goes to l_scores */
+        const bool with_l = l_scores || g_alphas[idx] != 0.0f;
+        float l = 1.0f, c, s;
         /* fails only where a helper thread cannot get its stripe scratch */
-        if (ssim_in_stripes(cur, cur_w, cur_h, &window, ws, &l, &c, &s)) {
+        if (ssim_in_stripes(cur, cur_w, cur_h, &window, ws, with_l, &l, &c, &s)) {
             printf("error: unable to allocate the ms_ssim stripe buffers.\n");
             fflush(stdout);
             return 1;
         }
 
         msssim *= pow(l, g_alphas[idx]) * pow(c, g_betas[idx]) * pow(s, g_gammas[idx]);
-        l_scores[idx] = l;
+        if (l_scores)
+            l_scores[idx] = l;
         c_scores[idx] = c;
         s_scores[idx] = s;
 

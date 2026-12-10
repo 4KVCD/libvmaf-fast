@@ -257,6 +257,10 @@ static char *test_picture_path_is_the_float_path()
                 vmaf_set_cpu_flags_mask(masks[m]);
                 err |= compute_ms_ssim_picture(&ref, &dis, 0, ws, &got[0], &got[1], &got[6], &got[11]);
                 same &= !memcmp(got, want, sizeof got);
+                /* without the luminance terms: the same score, c and s */
+                memcpy(&got[1], &want[1], 5 * sizeof got[0]);
+                err |= compute_ms_ssim_picture(&ref, &dis, 0, ws, &got[0], NULL, &got[6], &got[11]);
+                same &= !memcmp(got, want, sizeof got);
             }
             vmaf_set_cpu_flags_mask(~0u);
             picture_copy(ref_f, fw * sizeof(float), &ref, 0, bpc, 0);

@@ -18,7 +18,7 @@
 
 /*
  * libvmaf-fast's NEON code for CAMBI's kernels, each the scalar code of
- * cambi.c lane by lane (x86/cambi_avx2.c is upstream's AVX2 of the same).
+ * cambi.c lane by lane (x86/cambi_avx2.c has the AVX2 ones).
  * All but the c-values are integer work. A c-value is the largest of a few
  * float products, each one IEEE multiply of the same two floats as the
  * scalar code's, so the same float; NEON has no gather, so the histogram
@@ -29,9 +29,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "libvmaf/picture.h"
 #include "cambi_neon.h"
+#include "cambi.h"
 
 /* dst[i, j] = src[2i, 2j] in place: reads stay ahead of writes, within a
  * row and from row to row. vld2 splits 16 samples into the even and odd
@@ -102,101 +104,113 @@ void filter_mode_neon(const VmafPicture *image, int width, int height, uint16_t 
     }
 }
 
-void cambi_increment_range_neon(uint16_t *arr, int left, int right)
+static const uint16_t lane_numbers[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+
+static inline void add_8(uint16_t *counts, uint16x8_t added, uint16x8_t signs)
 {
-    const uint16x8_t one = vdupq_n_u16(1);
-    int col = left;
-    for (; col + 8 <= right; col += 8)
-        vst1q_u16(&arr[col], vaddq_u16(vld1q_u16(&arr[col]), one));
-    for (; col < right; col++)
-        arr[col]++;
+    vst1q_u16(counts, vmlaq_u16(vld1q_u16(counts), added, signs));
 }
 
-void cambi_decrement_range_neon(uint16_t *arr, int left, int right)
+/* cambi.c's update_run, 16 windows at a time: a window has as many of the
+ * run's columns as it reaches from the run's left end and from its right one,
+ * but never more than the run or the window has. */
+void cambi_update_run_neon(uint16_t *counts, int first, int last, int pad_size, int width, int sign)
 {
-    const uint16x8_t one = vdupq_n_u16(1);
-    int col = left;
-    for (; col + 8 <= right; col += 8)
-        vst1q_u16(&arr[col], vsubq_u16(vld1q_u16(&arr[col]), one));
-    for (; col < right; col++)
-        arr[col]--;
+    const uint16x8_t lanes_lo = vld1q_u16(lane_numbers), lanes_hi = vld1q_u16(lane_numbers + 8);
+    const uint16x8_t step = vdupq_n_u16(16), signs = vdupq_n_u16((uint16_t)sign);
+    const uint16x8_t most = vdupq_n_u16((uint16_t)MIN(last - first + 1, 2 * pad_size + 1));
+    const int end = MIN(last + pad_size + 1, width);
+    int col = MAX(first - pad_size, 0);
+    const uint16x8_t left = vdupq_n_u16((uint16_t)(col - (first - pad_size) + 1));
+    const uint16x8_t right = vdupq_n_u16((uint16_t)(last + pad_size + 1 - col));
+    uint16x8_t left_lo = vaddq_u16(left, lanes_lo), left_hi = vaddq_u16(left, lanes_hi);
+    uint16x8_t right_lo = vsubq_u16(right, lanes_lo), right_hi = vsubq_u16(right, lanes_hi);
+    for (; end - col > 16; col += 16) {
+        add_8(&counts[col], vminq_u16(vminq_u16(left_lo, right_lo), most), signs);
+        add_8(&counts[col + 8], vminq_u16(vminq_u16(left_hi, right_hi), most), signs);
+        left_lo = vaddq_u16(left_lo, step);
+        left_hi = vaddq_u16(left_hi, step);
+        right_lo = vsubq_u16(right_lo, step);
+        right_hi = vsubq_u16(right_hi, step);
+    }
+    /* the last 1 to 16 windows, nothing from column `end` on */
+    const uint16x8_t n = vdupq_n_u16((uint16_t)(end - col));
+    const uint16x8_t lo = vminq_u16(vminq_u16(left_lo, right_lo), most);
+    const uint16x8_t hi = vminq_u16(vminq_u16(left_hi, right_hi), most);
+    add_8(&counts[col], vandq_u16(lo, vcltq_u16(lanes_lo, n)), signs);
+    add_8(&counts[col + 8], vandq_u16(hi, vcltq_u16(lanes_hi, n)), signs);
 }
 
-/* 1 where a sample equals its right neighbour and (except on the last row)
- * the one below; the last column counts as equal to its right */
-void get_derivative_data_for_row_neon(const uint16_t *image_data, uint16_t *derivative_buffer,
-                                      int width, int height, int row, int stride)
+/* cambi.c's histogram_row of 8 pixels: all ones is CAMBI_NO_VALUE */
+static inline uint16x8_t histogram_rows(const uint16_t *image, const uint16_t *mask,
+                                        uint16x8_t v_band_base, uint16x8_t v_band_size)
 {
-    const uint16_t *cur = &image_data[row * stride];
-    const bool last_row = row == height - 1;
-    const uint16_t *below = last_row ? cur : &image_data[(row + 1) * stride];
-    const uint16x8_t one = vdupq_n_u16(1);
-    int col = 0;
-    for (; col + 8 < width; col += 8) {  /* reads col + 8 <= width - 1 */
-        const uint16x8_t v = vld1q_u16(&cur[col]);
-        const uint16x8_t equal = vandq_u16(vceqq_u16(v, vld1q_u16(&cur[col + 1])),
-                                           vceqq_u16(v, vld1q_u16(&below[col])));
-        vst1q_u16(&derivative_buffer[col], vandq_u16(equal, one));
-    }
-    for (; col < width; col++) {
-        const bool horizontal = col == width - 1 || cur[col] == cur[col + 1];
-        const bool vertical = last_row || cur[col] == below[col];
-        derivative_buffer[col] = horizontal && vertical;
+    const uint16x8_t rows = vsubq_u16(vld1q_u16(image), v_band_base);
+    /* vornq_u16(a, b) = a | ~b */
+    return vornq_u16(rows, vtstq_u16(vld1q_u16(mask), vcltq_u16(rows, v_band_size)));
+}
+
+/* A bit (of four) for each of 16 columns whose row is not the one before's;
+ * `before` is the 8 columns before. */
+static inline uint64_t run_starts(uint16x8x2_t rows, uint16x8_t before)
+{
+    const uint16x8_t same_lo = vceqq_u16(rows.val[0], vextq_u16(before, rows.val[0], 7));
+    const uint16x8_t same_hi = vceqq_u16(rows.val[1], vextq_u16(rows.val[0], rows.val[1], 7));
+    const uint8x16_t same = vuzp1q_u8(vreinterpretq_u8_u16(same_lo), vreinterpretq_u8_u16(same_hi));
+    const uint8x8_t bits = vshrn_n_u16(vreinterpretq_u16_u8(same), 4);
+    return ~vget_lane_u64(vreinterpret_u64_u8(bits), 0) & 0x1111111111111111;
+}
+
+/* Goes on with the run over 16 columns from j on, and updates the histograms
+ * with those that end there. */
+static inline void continue_runs(CambiRun *run, uint16x8x2_t rows, uint64_t starts, int j,
+                                 uint16_t *histograms, int width, uint16_t pad_size, int sign)
+{
+    uint16_t row[16];
+    vst1q_u16(row, rows.val[0]);
+    vst1q_u16(row + 8, rows.val[1]);
+    for (; starts; starts &= starts - 1) {
+        const int k = __builtin_ctzll(starts) >> 2;
+        cambi_continue_run(run, row[k], j + k, histograms, width, pad_size, sign, cambi_update_run_neon);
     }
 }
 
-/* the running sums of 4 lanes: lane i = x[0] + ... + x[i] (mod 2^32, as
- * the scalar uint32_t sums) */
-static inline uint32x4_t inclusive_prefix_u32(uint32x4_t x)
+/* cambi.c's update_histograms: it looks at 16 columns at once and stops only
+ * where a run starts. */
+void cambi_update_histograms_neon(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
+                                  int leaving, int entering, int width, ptrdiff_t stride,
+                                  uint16_t pad_size, uint16_t v_band_base, uint16_t v_band_size)
 {
-    const uint32x4_t zero = vdupq_n_u32(0);
-    x = vaddq_u32(x, vextq_u32(zero, x, 3));  /* + the lane before */
-    return vaddq_u32(x, vextq_u32(zero, x, 2)); /* + the sums two lanes before */
-}
-
-void compute_dp_row_neon(uint32_t *dp_curr, const uint32_t *dp_prev,
-                         const uint16_t *deriv, int width, int pad_size, bool deriv_valid)
-{
-    const int dp_offset = pad_size + 1;
-    const int actual_width = deriv_valid ? width : 0;
-    int j = 0;
-    uint32x4_t carry = vdupq_n_u32(0);  /* the row's sum so far, in every lane */
-    for (; j + 4 <= actual_width; j += 4) {
-        const uint32x4_t scan = vaddq_u32(inclusive_prefix_u32(vmovl_u16(vld1_u16(&deriv[j]))), carry);
-        vst1q_u32(&dp_curr[dp_offset + j], vaddq_u32(vld1q_u32(&dp_prev[dp_offset + j]), scan));
-        carry = vdupq_laneq_u32(scan, 3);
+    const uint16x8_t base = vdupq_n_u16(v_band_base), size = vdupq_n_u16(v_band_size);
+    const uint16x8_t no_values = vdupq_n_u16(CAMBI_NO_VALUE);
+    CambiRun removed = { CAMBI_NO_VALUE, 0 }, added = { CAMBI_NO_VALUE, 0 };
+    uint16x8_t removed_before = no_values, added_before = no_values;
+    for (int j = 0; j < width; j += 16) {
+        uint16x8x2_t old_rows = { { no_values, no_values } }, new_rows = old_rows;
+        for (int i = 0; i < 2; i++) {
+            const int col = j + 8 * i;
+            if (leaving != CAMBI_NO_ROW)
+                old_rows.val[i] = histogram_rows(&image[leaving * stride + col], &mask[leaving * stride + col], base, size);
+            if (entering != CAMBI_NO_ROW)
+                new_rows.val[i] = histogram_rows(&image[entering * stride + col], &mask[entering * stride + col], base, size);
+            uint16x8_t unchanged = vceqq_u16(old_rows.val[i], new_rows.val[i]);
+            if (width - j < 16)  /* nothing from column `width` on */
+                unchanged = vorrq_u16(unchanged, vcgeq_u16(vld1q_u16(lane_numbers + 8 * i),
+                                                           vdupq_n_u16((uint16_t)(width - j))));
+            old_rows.val[i] = vorrq_u16(old_rows.val[i], unchanged);
+            new_rows.val[i] = vorrq_u16(new_rows.val[i], unchanged);
+        }
+        const uint64_t removed_starts = run_starts(old_rows, removed_before);
+        const uint64_t added_starts = run_starts(new_rows, added_before);
+        removed_before = old_rows.val[1];
+        added_before = new_rows.val[1];
+        if (removed_starts)
+            continue_runs(&removed, old_rows, removed_starts, j, histograms, width, pad_size, -1);
+        if (added_starts)
+            continue_runs(&added, new_rows, added_starts, j, histograms, width, pad_size, 1);
     }
-    uint32_t prefix = vgetq_lane_u32(carry, 0);
-    for (; j < actual_width; j++) {
-        prefix += deriv[j];
-        dp_curr[dp_offset + j] = dp_prev[dp_offset + j] + prefix;
-    }
-    const uint32x4_t vprefix = vdupq_n_u32(prefix);
-    const int n = width + pad_size;
-    for (; j + 4 <= n; j += 4)
-        vst1q_u32(&dp_curr[dp_offset + j], vaddq_u32(vld1q_u32(&dp_prev[dp_offset + j]), vprefix));
-    for (; j < n; j++)
-        dp_curr[dp_offset + j] = dp_prev[dp_offset + j] + prefix;
-}
-
-/* mask_row[j] = (the box sum from the four corners > mask_index), the sum
- * and the comparison unsigned as in cambi.c */
-void compute_mask_row_neon(uint16_t *mask_row, const uint32_t *dp_bottom, const uint32_t *dp_top,
-                           int width, int pad_size, uint32_t mask_index)
-{
-    const int delta = 2 * pad_size + 1;
-    const uint32x4_t midx = vdupq_n_u32(mask_index);
-    const uint32x4_t one = vdupq_n_u32(1);
-    int j = 0;
-    for (; j + 4 <= width; j += 4) {
-        const uint32x4_t sum = vsubq_u32(vaddq_u32(vld1q_u32(&dp_bottom[j + delta]), vld1q_u32(&dp_top[j])),
-                                         vaddq_u32(vld1q_u32(&dp_bottom[j]), vld1q_u32(&dp_top[j + delta])));
-        vst1_u16(&mask_row[j], vmovn_u32(vandq_u32(vcgtq_u32(sum, midx), one)));
-    }
-    for (; j < width; j++) {
-        const uint32_t sum = dp_bottom[j + delta] + dp_top[j] - dp_bottom[j] - dp_top[j + delta];
-        mask_row[j] = (uint16_t)(sum > mask_index);
-    }
+    cambi_continue_run(&removed, CAMBI_NO_VALUE, width, histograms, width, pad_size, -1, cambi_update_run_neon);
+    cambi_continue_run(&added, CAMBI_NO_VALUE, width, histograms, width, pad_size, 1, cambi_update_run_neon);
 }
 
 /* base[idx] of the 4 lanes, one lane at a time */
@@ -373,6 +387,35 @@ void cambi_u16_round_shr_row_neon(const uint16_t *src, uint16_t *dst, int width,
     }
     for (; j < width; j++)
         dst[j] = (src[j] + (1 << (shift - 1))) >> shift;
+}
+
+/* cambi_mask_row of 32 columns */
+static inline void mask_32(uint16_t *mask, const uint8_t *counts, int filter_size, uint8x16_t mask_index)
+{
+    uint8x16_t sums[2] = { vld1q_u8(counts), vld1q_u8(&counts[16]) };
+    for (int k = 1; k < filter_size; k++) {
+        sums[0] = vaddq_u8(sums[0], vld1q_u8(&counts[k]));
+        sums[1] = vaddq_u8(sums[1], vld1q_u8(&counts[k + 16]));
+    }
+    for (int i = 0; i < 2; i++) {
+        const uint8x16_t bytes = vandq_u8(vcgtq_u8(sums[i], mask_index), vdupq_n_u8(1));
+        vst1q_u16(&mask[16 * i], vmovl_u8(vget_low_u8(bytes)));
+        vst1q_u16(&mask[16 * i + 8], vmovl_high_u8(bytes));
+    }
+}
+
+/* CAMBI_MASK_COUNTS_STRIDE leaves room to read 32 counts from every column */
+void cambi_mask_row_neon(uint16_t *mask, const uint8_t *counts, int width, int filter_size, int mask_index)
+{
+    const uint8x16_t index = vdupq_n_u8((uint8_t)mask_index);
+    int j = 0;
+    for (; j + 32 <= width; j += 32)
+        mask_32(&mask[j], &counts[j], filter_size, index);
+    if (j < width) {
+        uint16_t last[32];
+        mask_32(last, &counts[j], filter_size, index);
+        memcpy(&mask[j], last, (width - j) * sizeof(*mask));
+    }
 }
 
 /* The largest sample of a row, two running maxima for 16 samples a step. */

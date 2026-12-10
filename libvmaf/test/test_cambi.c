@@ -338,11 +338,8 @@ static char *test_get_spatial_mask_for_index()
     VmafPicture image, mask;
     uint16_t filter_size = 3;
     unsigned width = 4, height = 4;
-    // dp_width = width + 2 * (filter_size >> 2) + 1
-    // dp_height = 2 * (filter_size >> 2) + 2
-    uint32_t mask_dp[7*4];
+    uint8_t counts[(3 + 1) * CAMBI_MASK_COUNTS_STRIDE(4)];
     int err = 0;
-    uint16_t derivative_buffer[4];
 
     err |= get_sample_image(&image, 3);
     mu_assert("test_get_spatial_mask_for_index alloc #1 error", !err);
@@ -350,11 +347,11 @@ static char *test_get_spatial_mask_for_index()
     err |= get_sample_image(&mask, 3);
     mu_assert("test_get_spatial_mask_for_index alloc #2 error", !err);
 
-    get_spatial_mask_for_index(&image, &mask, mask_dp, derivative_buffer, 2, filter_size, width, height, get_derivative_data_for_row, compute_dp_row, compute_mask_row);
+    get_spatial_mask_for_index(&image, &mask, counts, 2, filter_size, width, height, cambi_count_equal_row, cambi_mask_row);
     mu_assert("spatial_mask_for_index wrong mask for index=2, image=3", data_pic_sum(&mask)==14);
-    get_spatial_mask_for_index(&image, &mask, mask_dp, derivative_buffer, 1, filter_size, width, height, get_derivative_data_for_row, compute_dp_row, compute_mask_row);
+    get_spatial_mask_for_index(&image, &mask, counts, 1, filter_size, width, height, cambi_count_equal_row, cambi_mask_row);
     mu_assert("spatial_mask_for_index wrong mask for index=1, image=3", data_pic_sum(&mask)==16);
-    get_spatial_mask_for_index(&image, &mask, mask_dp, derivative_buffer, 0, filter_size, width, height, get_derivative_data_for_row, compute_dp_row, compute_mask_row);
+    get_spatial_mask_for_index(&image, &mask, counts, 0, filter_size, width, height, cambi_count_equal_row, cambi_mask_row);
     mu_assert("spatial_mask_for_index wrong mask for index=0, image=3", data_pic_sum(&mask)==16);
 
     vmaf_picture_unref(&image);
@@ -362,11 +359,11 @@ static char *test_get_spatial_mask_for_index()
     err |= get_sample_image(&image, 4);
     mu_assert("test_get_spatial_mask_for_index alloc #3 error", !err);
 
-    get_spatial_mask_for_index(&image, &mask, mask_dp, derivative_buffer, 3, filter_size, width, height, get_derivative_data_for_row, compute_dp_row, compute_mask_row);
+    get_spatial_mask_for_index(&image, &mask, counts, 3, filter_size, width, height, cambi_count_equal_row, cambi_mask_row);
     mu_assert("spatial_mask_for_index wrong mask for index=3, image=4", data_pic_sum(&mask)==0);
-    get_spatial_mask_for_index(&image, &mask, mask_dp, derivative_buffer, 2, filter_size, width, height, get_derivative_data_for_row, compute_dp_row, compute_mask_row);
+    get_spatial_mask_for_index(&image, &mask, counts, 2, filter_size, width, height, cambi_count_equal_row, cambi_mask_row);
     mu_assert("spatial_mask_for_index wrong mask for index=2, image=4", data_pic_sum(&mask)==6);
-    get_spatial_mask_for_index(&image, &mask, mask_dp, derivative_buffer, 1, filter_size, width, height, get_derivative_data_for_row, compute_dp_row, compute_mask_row);
+    get_spatial_mask_for_index(&image, &mask, counts, 1, filter_size, width, height, cambi_count_equal_row, cambi_mask_row);
     mu_assert("spatial_mask_for_index wrong mask for index=1, image=4", data_pic_sum(&mask)==9);
 
     vmaf_picture_unref(&image);
@@ -386,7 +383,7 @@ static char *test_calculate_c_values()
     uint16_t vlt_luma = 0;
     uint16_t window_size = 3;
     const uint16_t num_diffs = 4;
-    uint16_t histograms[4*1032];
+    uint16_t histograms[4*1032 + CAMBI_HISTOGRAM_SPARE];
 
     uint16_t *diffs_to_consider = NULL;
     int *diff_weights = NULL;
@@ -414,7 +411,7 @@ static char *test_calculate_c_values()
     err |= get_sample_image_8x8(&mask_8x8, 1);
     mu_assert("test_calculate_c_values alloc #4 error", !err);
     window_size = 9;
-    uint16_t histograms_8x8[8*1032];
+    uint16_t histograms_8x8[8*1032 + CAMBI_HISTOGRAM_SPARE];
     calculate_c_values(&input_8x8, &mask_8x8, combined_c_values_8x8, histograms_8x8,
                        window_size, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, 8, 8);
 
@@ -433,6 +430,116 @@ static char *test_calculate_c_values()
     aligned_free(diff_weights);
     aligned_free(all_diffs);
 
+    return NULL;
+}
+
+static unsigned run_random(unsigned *state)
+{
+    *state = *state * 1103515245u + 12345u;
+    return *state >> 8;
+}
+
+/* The SIMD search for runs counts what plain C does, with every row of the
+ * windows: rows of runs of 1 to 40 columns, a third of them as in the first
+ * row, with masked columns and values on both sides of the band. */
+static char *test_update_histograms()
+{
+    static const int widths[] = { 5, 16, 31, 48, 100, 127 };
+    enum { STRIDE = 128, BAND_BASE = 100, BAND_SIZE = 6, SIZE = 127 * BAND_SIZE + CAMBI_HISTOGRAM_SPARE };
+    uint16_t image[2 * STRIDE], mask[2 * STRIDE], expected[SIZE], counts[SIZE];
+    unsigned state = 1;
+    vmaf_init_cpu();
+    VmafHistogramUpdater simd = NULL;
+#if ARCH_X86
+    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2) simd = cambi_update_histograms_avx2;
+#elif ARCH_AARCH64
+    if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) simd = cambi_update_histograms_neon;
+#endif
+    if (!simd) return NULL;
+    for (int n = 0; n < 3000; n++) {
+        for (int row = 0; row < 2; row++) {
+            for (int j = 0; j < STRIDE;) {
+                const int length = 1 + run_random(&state) % 40, end = MIN(j + length, STRIDE);
+                const int value = BAND_BASE - 2 + run_random(&state) % (BAND_SIZE + 4);
+                const int masked = run_random(&state) % 4 == 0, as_above = row && run_random(&state) % 3 == 0;
+                for (; j < end; j++) {
+                    image[row * STRIDE + j] = as_above ? image[j] : value;
+                    mask[row * STRIDE + j] = as_above ? mask[j] : !masked;
+                }
+            }
+        }
+        const int width = widths[n % 6], pad_size = n % 4 ? 16 : 32;
+        const int leaving = n % 5 == 1 ? CAMBI_NO_ROW : 0, entering = n % 5 == 2 ? CAMBI_NO_ROW : 1;
+        for (int i = 0; i < SIZE; i++)
+            counts[i] = expected[i] = run_random(&state);
+        update_histograms(expected, image, mask, leaving, entering, width, STRIDE, pad_size, BAND_BASE, BAND_SIZE);
+        simd(counts, image, mask, leaving, entering, width, STRIDE, pad_size, BAND_BASE, BAND_SIZE);
+        mu_assert("the SIMD update_histograms is not update_histograms", !memcmp(counts, expected, sizeof(counts)));
+    }
+    return NULL;
+}
+
+/* A picture with fewer rows or columns than half the window, as a very wide or
+ * narrow one has at the small scales (354x16's last scale has 1 row, the window
+ * 3 pixels on each side): nothing is written outside its c-values, and they are
+ * those of the same pixels in a larger picture that is masked around them. The
+ * pixels below and right of the picture, left from the scale before, do not
+ * count. */
+static char *test_smaller_than_half_the_window()
+{
+    enum { LARGE = 24, SMALL = 9, GUARD = 8 * LARGE, NUM_DIFFS = 4 };
+    const uint16_t tvi_for_diff[NUM_DIFFS] = { 178, 305, 432, 559 };
+    uint16_t *diffs = NULL, *histograms = malloc((LARGE * 560 + CAMBI_HISTOGRAM_SPARE) * sizeof(uint16_t));
+    int *weights = NULL, *all_diffs = NULL;
+    float expected[LARGE * LARGE], buffer[GUARD + LARGE * LARGE + GUARD];
+    VmafPicture image, mask, large_mask;
+    VmafCalcCValues passes[2] = { calculate_c_values };
+    int err = set_contrast_arrays(NUM_DIFFS, &diffs, &weights, &all_diffs);
+    err |= vmaf_picture_alloc(&image, VMAF_PIX_FMT_YUV400P, 10, LARGE, LARGE);
+    err |= vmaf_picture_alloc(&mask, VMAF_PIX_FMT_YUV400P, 10, LARGE, LARGE);
+    err |= vmaf_picture_alloc(&large_mask, VMAF_PIX_FMT_YUV400P, 10, LARGE, LARGE);
+    mu_assert("test_smaller_than_half_the_window alloc error", !err && histograms);
+    vmaf_init_cpu();
+#if ARCH_X86
+    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2) passes[1] = calculate_c_values_avx2;
+#elif ARCH_AARCH64
+    if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) passes[1] = calculate_c_values_neon;
+#endif
+    const ptrdiff_t stride = image.stride[0] / 2;
+    for (int i = 0; i < LARGE * stride; i++) {
+        ((uint16_t *) image.data[0])[i] = 100 + i % stride % 3;
+        ((uint16_t *) mask.data[0])[i] = 1;
+    }
+    for (int n = 0; n < 2 * SMALL; n++) {
+        const int width = n < SMALL ? LARGE : n - SMALL + 1, height = n < SMALL ? n + 1 : LARGE;
+        memset(large_mask.data[0], 0, LARGE * large_mask.stride[0]);
+        for (int i = 0; i < height; i++)
+            memcpy((uint16_t *) large_mask.data[0] + i * stride, mask.data[0], width * sizeof(uint16_t));
+        for (int window_size = 3; window_size <= 2 * SMALL + 7; window_size += 2) {
+            calculate_c_values(&image, &large_mask, expected, histograms, window_size, NUM_DIFFS, tvi_for_diff, 0,
+                               weights, all_diffs, LARGE, LARGE);
+            mu_assert("no banding to compare", width == 1 || expected[0] > 0.0f);
+            for (int p = 0; p < 2 && passes[p]; p++) {
+                for (int i = 0; i < GUARD + LARGE * LARGE + GUARD; i++)
+                    buffer[i] = -1.0f;
+                passes[p](&image, &mask, &buffer[GUARD], histograms, window_size, NUM_DIFFS, tvi_for_diff, 0, weights,
+                          all_diffs, width, height);
+                for (int i = 0; i < height; i++)
+                    mu_assert("c-values of a small picture",
+                              !memcmp(&buffer[GUARD + i * width], &expected[i * LARGE], width * sizeof(float)));
+                for (int i = 0; i < GUARD; i++)
+                    mu_assert("c-values written outside the picture",
+                              buffer[i] == -1.0f && buffer[GUARD + height * width + i] == -1.0f);
+            }
+        }
+    }
+    vmaf_picture_unref(&image);
+    vmaf_picture_unref(&mask);
+    vmaf_picture_unref(&large_mask);
+    aligned_free(diffs);
+    aligned_free(weights);
+    aligned_free(all_diffs);
+    free(histograms);
     return NULL;
 }
 
@@ -466,21 +573,45 @@ static char *test_c_value_pixel()
     return NULL;
 }
 
-static char *test_update_range()
+/* A run's update is each of its columns counted alone in the windows that
+ * reach it, at the picture's edges too, and nothing past the last of them:
+ * runs of 1 to 200 columns, also longer than the window, in pictures also
+ * narrower than it. */
+static char *test_update_run()
 {
-    uint16_t arr[15] = {5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5};
-    increment_range(arr, 5, 10);
-    mu_assert("increment_range i=5", arr[5] == 6);
-    mu_assert("increment_range i=7", arr[7] == 6);
-    mu_assert("increment_range i=9", arr[9] == 6);
-    mu_assert("increment_range i=10", arr[10] == 5);
-
-    decrement_range(arr, 2, 6);
-    mu_assert("decrement_range i=2", arr[2] == 4);
-    mu_assert("decrement_range i=4", arr[4] == 4);
-    mu_assert("decrement_range i=5", arr[5] == 5);
-    mu_assert("decrement_range i=8", arr[8] == 6);
-
+    static const int widths[] = { 1, 7, 16, 17, 33, 64, 250, 333 };
+    static const int pad_sizes[] = { 1, 4, 8, 16, 29, 32 };
+    enum { MAX_WIDTH = 333 };
+    uint16_t start[MAX_WIDTH + CAMBI_HISTOGRAM_SPARE], expected[MAX_WIDTH + CAMBI_HISTOGRAM_SPARE];
+    uint16_t counts[MAX_WIDTH + CAMBI_HISTOGRAM_SPARE];
+    unsigned state = 1;
+    VmafRunUpdater simd = NULL;
+    vmaf_init_cpu();
+#if ARCH_X86
+    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2) simd = cambi_update_run_avx2;
+#elif ARCH_AARCH64
+    if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) simd = cambi_update_run_neon;
+#endif
+    for (int n = 0; n < 4000; n++) {
+        const int width = widths[run_random(&state) % 8], pad_size = pad_sizes[run_random(&state) % 6];
+        const int cols = MAX(width, pad_size);
+        const int first = run_random(&state) % cols, last = MIN(first + n % 200, cols - 1);
+        const int sign = run_random(&state) % 2 ? 1 : -1;
+        for (int i = 0; i < width + CAMBI_HISTOGRAM_SPARE; i++)
+            expected[i] = start[i] = run_random(&state) % 4 ? run_random(&state) % 70 : run_random(&state);
+        for (int j = first; j <= last; j++)
+            for (int i = MAX(j - pad_size, 0); i < MIN(j + pad_size + 1, width); i++)
+                expected[i] += sign;
+        const size_t size = (width + CAMBI_HISTOGRAM_SPARE) * sizeof(*counts);
+        memcpy(counts, start, size);
+        update_run(counts, first, last, pad_size, width, sign);
+        mu_assert("update_run is not its columns one by one", !memcmp(counts, expected, size));
+        if (simd) {
+            memcpy(counts, start, size);
+            simd(counts, first, last, pad_size, width, sign);
+            mu_assert("the SIMD update_run is not its columns one by one", !memcmp(counts, expected, size));
+        }
+    }
     return NULL;
 }
 
@@ -971,8 +1102,10 @@ char *run_tests()
     mu_run_test(test_get_spatial_mask_for_index);
 
     mu_run_test(test_calculate_c_values);
+    mu_run_test(test_smaller_than_half_the_window);
     mu_run_test(test_c_value_pixel);
-    mu_run_test(test_update_range);
+    mu_run_test(test_update_run);
+    mu_run_test(test_update_histograms);
 
     mu_run_test(test_spatial_pooling);
     mu_run_test(test_quick_select);

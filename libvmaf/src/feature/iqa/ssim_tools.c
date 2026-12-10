@@ -256,7 +256,7 @@ size_t _iqa_ssim_terms_bytes(int pixels)
     return (size_t)pixels * (2 * sizeof(double) + sizeof(float));
 }
 
-void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, void *terms)
+void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, int with_l, void *terms)
 {
     /* the maps where _iqa_ssim_maps put them for its w x h input */
     const size_t n = (size_t)w * h;
@@ -271,14 +271,15 @@ void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, void *ter
 #ifdef SSIM_SIMD_FLAG
     if (ssim_simd()) {
         ssim_terms_simd(ref_mu, cmp_mu, ref_sigma_sqd, cmp_sigma_sqd, sigma_both, pixels,
-                        C1, C2, C3, l, c, s);
+                        C1, C2, C3, with_l ? l : NULL, c, s);
         return;
     }
 #endif
     /* ssim_add_terms' scalar terms, kept for the additions */
     for (int i = 0; i < pixels; ++i) {
         const float sigma_ref_sigma_cmp = sqrt(ref_sigma_sqd[i] * cmp_sigma_sqd[i]);
-        l[i] = (2.0 * ref_mu[i] * cmp_mu[i] + C1) / (ref_mu[i]*ref_mu[i] + cmp_mu[i]*cmp_mu[i] + C1);
+        if (with_l)
+            l[i] = (2.0 * ref_mu[i] * cmp_mu[i] + C1) / (ref_mu[i]*ref_mu[i] + cmp_mu[i]*cmp_mu[i] + C1);
         c[i] = (2.0 * sigma_ref_sigma_cmp + C2) /  (ref_sigma_sqd[i] + cmp_sigma_sqd[i] + C2);
         const float clamped_sigma_both = (sigma_both[i] < 0.0f &&
                 sigma_ref_sigma_cmp <= 0.0f) ? 0.0f : sigma_both[i];
@@ -286,7 +287,7 @@ void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, void *ter
     }
 }
 
-void _iqa_ssim_add_pixel_terms(const void *terms, int pixels, double *ssim_sum, double *l_sum,
+void _iqa_ssim_add_pixel_terms(const void *terms, int pixels, int with_l, double *l_sum,
                                double *c_sum, double *s_sum)
 {
     const double *l = terms;
@@ -294,17 +295,16 @@ void _iqa_ssim_add_pixel_terms(const void *terms, int pixels, double *ssim_sum, 
     const float *s = (const float *)(c + pixels);
 #ifdef SSIM_SIMD_FLAG
     if (ssim_simd()) {
-        ssim_add_terms_simd(l, c, s, pixels, ssim_sum, l_sum, c_sum, s_sum);
+        ssim_add_terms_simd(with_l ? l : NULL, c, s, pixels, l_sum, c_sum, s_sum);
         return;
     }
 #endif
     /* ssim_add_terms' scalar additions */
     for (int i = 0; i < pixels; ++i) {
-        const double s_i = s[i];
-        *ssim_sum += l[i] * c[i] * s_i;
-        *l_sum += l[i];
+        if (with_l)
+            *l_sum += l[i];
         *c_sum += c[i];
-        *s_sum += s_i;
+        *s_sum += s[i];
     }
 }
 

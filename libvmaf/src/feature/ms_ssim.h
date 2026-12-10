@@ -39,7 +39,8 @@ int compute_ms_ssim_ws(const float *ref, const float *cmp, int w, int h,
 
 /* libvmaf-fast: compute_ms_ssim_ws of plane `plane` of two pictures as
  * picture_copy converts them (offset 0), read row by row: the same scores
- * without the planes as float pictures. */
+ * without the planes as float pictures. l_scores may be NULL: the luminance
+ * of scales 0 to 3 is then not calculated (the score does not depend on it). */
 int compute_ms_ssim_picture(const VmafPicture *ref, const VmafPicture *dis, int plane,
                             MsSsimWorkspace *ws, double *score, double *l_scores,
                             double *c_scores, double *s_scores);

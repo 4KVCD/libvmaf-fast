@@ -148,35 +148,34 @@ static inline double add_lanes_in_order(double sum, __m256d v)
     return sum;
 }
 
-/* ssim_accumulate_lane for 4 pixels: l, c and l * c * s in double, as
- * (2.0 * rm) * cm + C1 over l_den, (2.0 * srsc + C2) over c_den, and
- * (l * c) * s (every float converted to double exactly), then the four sums
- * in pixel order. */
-/* l and c of 4 pixels in double, as ssim_scalar_terms makes them:
- * (2.0 * rm) * cm + C1 over l_den and (2.0 * srsc + C2) over c_den, every
- * float converted to double exactly. */
-static inline void ssim_lc_half(__m128 rm, __m128 cm, __m128 srsc, __m128 l_den, __m128 c_den,
-                                float C1, float C2, __m256d *l, __m256d *c)
+/* l of 4 pixels in double, as ssim_scalar_terms makes it: (2.0 * rm) * cm +
+ * C1 over l_den, every float converted to double exactly. */
+static inline __m256d ssim_l_half(__m128 rm, __m128 cm, __m128 l_den, float C1)
 {
-    const __m256d two = _mm256_set1_pd(2.0);
-    const __m256d l_num = _mm256_add_pd(
-        _mm256_mul_pd(_mm256_mul_pd(two, _mm256_cvtps_pd(rm)), _mm256_cvtps_pd(cm)),
+    const __m256d num = _mm256_add_pd(
+        _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(2.0), _mm256_cvtps_pd(rm)),
+                      _mm256_cvtps_pd(cm)),
         _mm256_set1_pd(C1));
-    *l = _mm256_div_pd(l_num, _mm256_cvtps_pd(l_den));
-    const __m256d c_num = _mm256_add_pd(_mm256_mul_pd(two, _mm256_cvtps_pd(srsc)),
-                                        _mm256_set1_pd(C2));
-    *c = _mm256_div_pd(c_num, _mm256_cvtps_pd(c_den));
+    return _mm256_div_pd(num, _mm256_cvtps_pd(l_den));
 }
 
-/* ssim_accumulate_lane for 4 pixels: l and c (ssim_lc_half), l * c * s as
- * (l * c) * s, then the four sums in pixel order. */
+/* c of 4 pixels likewise: 2.0 * srsc + C2 over c_den. */
+static inline __m256d ssim_c_half(__m128 srsc, __m128 c_den, float C2)
+{
+    const __m256d num = _mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(2.0), _mm256_cvtps_pd(srsc)),
+                                      _mm256_set1_pd(C2));
+    return _mm256_div_pd(num, _mm256_cvtps_pd(c_den));
+}
+
+/* ssim_accumulate_lane for 4 pixels: l, c, l * c * s as (l * c) * s, then the
+ * four sums in pixel order. */
 static inline void ssim_accumulate_half(__m128 rm, __m128 cm, __m128 srsc, __m128 l_den,
                                         __m128 c_den, __m128 sv_f, float C1, float C2,
                                         double *local_ssim, double *local_l, double *local_c,
                                         double *local_s)
 {
-    __m256d l, c;
-    ssim_lc_half(rm, cm, srsc, l_den, c_den, C1, C2, &l, &c);
+    const __m256d l = ssim_l_half(rm, cm, l_den, C1);
+    const __m256d c = ssim_c_half(srsc, c_den, C2);
     const __m256d s = _mm256_cvtps_pd(sv_f);
     const __m256d lcs = _mm256_mul_pd(_mm256_mul_pd(l, c), s);
     *local_ssim = add_lanes_in_order(*local_ssim, lcs);
@@ -254,34 +253,41 @@ void ssim_terms_avx2(const float *ref_mu, const float *cmp_mu, const float *ref_
         const SsimFloatTerms t = ssim_float_terms_avx2(ref_mu, cmp_mu, ref_sigma_sqd,
                                                        cmp_sigma_sqd, sigma_both, i, vC1, vC2,
                                                        vC3);
-        __m256d lo_l, lo_c, hi_l, hi_c;
-        ssim_lc_half(_mm256_castps256_ps128(t.rm), _mm256_castps256_ps128(t.cm),
-                     _mm256_castps256_ps128(t.srsc), _mm256_castps256_ps128(t.l_den),
-                     _mm256_castps256_ps128(t.c_den), C1, C2, &lo_l, &lo_c);
-        ssim_lc_half(_mm256_extractf128_ps(t.rm, 1), _mm256_extractf128_ps(t.cm, 1),
-                     _mm256_extractf128_ps(t.srsc, 1), _mm256_extractf128_ps(t.l_den, 1),
-                     _mm256_extractf128_ps(t.c_den, 1), C1, C2, &hi_l, &hi_c);
-        _mm256_storeu_pd(l + i, lo_l);
-        _mm256_storeu_pd(l + i + 4, hi_l);
-        _mm256_storeu_pd(c + i, lo_c);
-        _mm256_storeu_pd(c + i + 4, hi_c);
+        if (l) {
+            _mm256_storeu_pd(l + i, ssim_l_half(_mm256_castps256_ps128(t.rm),
+                                                _mm256_castps256_ps128(t.cm),
+                                                _mm256_castps256_ps128(t.l_den), C1));
+            _mm256_storeu_pd(l + i + 4, ssim_l_half(_mm256_extractf128_ps(t.rm, 1),
+                                                    _mm256_extractf128_ps(t.cm, 1),
+                                                    _mm256_extractf128_ps(t.l_den, 1), C1));
+        }
+        _mm256_storeu_pd(c + i, ssim_c_half(_mm256_castps256_ps128(t.srsc),
+                                            _mm256_castps256_ps128(t.c_den), C2));
+        _mm256_storeu_pd(c + i + 4, ssim_c_half(_mm256_extractf128_ps(t.srsc, 1),
+                                                _mm256_extractf128_ps(t.c_den, 1), C2));
         _mm256_storeu_ps(s + i, t.sv_f);
     }
-    for (; i < n; i++)
+    for (; i < n; i++) {
+        double l_i;
         ssim_scalar_terms(ref_mu[i], cmp_mu[i], ref_sigma_sqd[i], cmp_sigma_sqd[i], sigma_both[i],
-                          C1, C2, C3, l + i, c + i, s + i);
+                          C1, C2, C3, &l_i, c + i, s + i);
+        if (l)
+            l[i] = l_i;
+    }
 }
 
-void ssim_add_terms_avx2(const double *l, const double *c, const float *s, int n,
-                         double *ssim_sum, double *l_sum, double *c_sum, double *s_sum)
+void ssim_add_terms_avx2(const double *l, const double *c, const float *s, int n, double *l_sum,
+                         double *c_sum, double *s_sum)
 {
-    double local_ssim = *ssim_sum;
     double local_l = *l_sum;
     double local_c = *c_sum;
     double local_s = *s_sum;
-    for (int i = 0; i < n; i++)
-        ssim_accumulate_lane(l[i], c[i], s[i], &local_ssim, &local_l, &local_c, &local_s);
-    *ssim_sum = local_ssim;
+    for (int i = 0; l && i < n; i++)
+        local_l += l[i];
+    for (int i = 0; i < n; i++) {
+        local_c += c[i];
+        local_s += s[i];
+    }
     *l_sum = local_l;
     *c_sum = local_c;
     *s_sum = local_s;

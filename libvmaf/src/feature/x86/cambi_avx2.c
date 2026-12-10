@@ -116,30 +116,101 @@ void filter_mode_avx2(const VmafPicture *image, int width, int height, uint16_t 
     }
 }
 
-void cambi_increment_range_avx2(uint16_t *arr, int left, int right) {
-    __m256i val_vector = _mm256_set1_epi16(1);
-    int col = left;
-    for (; col + 15 < right; col += 16) {
-        __m256i data = _mm256_loadu_si256((__m256i*) &arr[col]);
-        data = _mm256_add_epi16(data, val_vector);
-        _mm256_storeu_si256((__m256i*) &arr[col], data);
-    }
-    for (; col < right; col++) {
-        arr[col]++;
-    } 
+// The first n (1 to 16) of 16 lanes all ones, the others 0.
+static inline __m256i first_lanes(int n) {
+    static const uint16_t lanes[32] = {
+        0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+        0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+    };
+    return _mm256_loadu_si256((const __m256i*)&lanes[16 - n]);
 }
 
-void cambi_decrement_range_avx2(uint16_t *arr, int left, int right) {
-    __m256i val_vector = _mm256_set1_epi16(1);
-    int col = left;
-    for (; col + 15 < right; col += 16) {
-        __m256i data = _mm256_loadu_si256((__m256i*) &arr[col]);
-        data = _mm256_sub_epi16(data, val_vector);
-        _mm256_storeu_si256((__m256i*) &arr[col], data);
+// libvmaf-fast: cambi.c's update_run, 16 windows at a time, in place of
+// upstream's cambi_increment_range_avx2 and cambi_decrement_range_avx2.
+void cambi_update_run_avx2(uint16_t *counts, int first, int last, int pad_size, int width, int sign) {
+    const __m256i lanes = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m256i step = _mm256_set1_epi16(16);
+    const __m256i signs = _mm256_set1_epi16((short)sign);
+    const __m256i most = _mm256_set1_epi16((short)MIN(last - first + 1, 2 * pad_size + 1));
+    const int end = MIN(last + pad_size + 1, width);
+    int col = MAX(first - pad_size, 0);
+    __m256i from_left = _mm256_add_epi16(_mm256_set1_epi16((short)(col - (first - pad_size) + 1)), lanes);
+    __m256i from_right = _mm256_sub_epi16(_mm256_set1_epi16((short)(last + pad_size + 1 - col)), lanes);
+    for (; col < end; col += 16) {
+        __m256i added = _mm256_min_epu16(_mm256_min_epu16(from_left, from_right), most);
+        if (end - col < 16)  // nothing from column `end` on
+            added = _mm256_and_si256(added, first_lanes(end - col));
+        const __m256i data = _mm256_loadu_si256((const __m256i*)&counts[col]);
+        _mm256_storeu_si256((__m256i*)&counts[col], _mm256_add_epi16(data, _mm256_sign_epi16(added, signs)));
+        from_left = _mm256_add_epi16(from_left, step);
+        from_right = _mm256_sub_epi16(from_right, step);
     }
-    for (; col < right; col++) {
-        arr[col]--;
-    } 
+}
+
+// cambi.c's histogram_row of 16 pixels.
+static inline __m256i histogram_rows(const uint16_t *image, const uint16_t *mask, __m256i v_band_base, __m256i v_band_size) {
+    const __m256i rows = _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)image), v_band_base);
+    const __m256i masked = _mm256_cmpeq_epi16(_mm256_loadu_si256((const __m256i*)mask), _mm256_setzero_si256());
+    const __m256i outside = _mm256_cmpeq_epi16(_mm256_max_epu16(rows, v_band_size), rows);  // rows >= v_band_size
+    return _mm256_or_si256(rows, _mm256_or_si256(masked, outside));  // all ones: CAMBI_NO_VALUE
+}
+
+// A bit (of two) for each of 16 columns whose row is not the one before's;
+// *before is the 16 columns before, and becomes these.
+static inline uint32_t run_starts(__m256i rows, __m256i *before) {
+    const __m256i left = _mm256_alignr_epi8(rows, _mm256_permute2x128_si256(*before, rows, 0x21), 14);
+    *before = rows;
+    return ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi16(rows, left)) & 0x55555555;
+}
+
+// The index of the lowest set bit of m (not 0).
+static inline int lowest_bit(uint32_t m) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long index;
+    _BitScanForward(&index, m);
+    return (int)index;
+#else
+    return __builtin_ctz(m);
+#endif
+}
+
+// cambi.c's update_histograms: it looks at 16 columns at once and stops only
+// where a run starts.
+void cambi_update_histograms_avx2(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
+                                  int leaving, int entering, int width, ptrdiff_t stride, uint16_t pad_size,
+                                  uint16_t v_band_base, uint16_t v_band_size) {
+    const __m256i base = _mm256_set1_epi16((short)v_band_base), size = _mm256_set1_epi16((short)v_band_size);
+    const __m256i no_values = _mm256_set1_epi16(-1);
+    CambiRun removed = { CAMBI_NO_VALUE, 0 }, added = { CAMBI_NO_VALUE, 0 };
+    __m256i removed_before = no_values, added_before = no_values;
+    for (int j = 0; j < width; j += 16) {
+        __m256i old_rows = no_values, new_rows = no_values;
+        if (leaving != CAMBI_NO_ROW)
+            old_rows = histogram_rows(&image[leaving * stride + j], &mask[leaving * stride + j], base, size);
+        if (entering != CAMBI_NO_ROW)
+            new_rows = histogram_rows(&image[entering * stride + j], &mask[entering * stride + j], base, size);
+        __m256i unchanged = _mm256_cmpeq_epi16(old_rows, new_rows);
+        if (width - j < 16)  // nothing from column `width` on
+            unchanged = _mm256_or_si256(unchanged, _mm256_xor_si256(first_lanes(width - j), no_values));
+        old_rows = _mm256_or_si256(old_rows, unchanged);
+        new_rows = _mm256_or_si256(new_rows, unchanged);
+
+        uint32_t removed_starts = run_starts(old_rows, &removed_before);
+        uint32_t added_starts = run_starts(new_rows, &added_before);
+        uint16_t row[16];
+        _mm256_storeu_si256((__m256i*)row, old_rows);
+        for (; removed_starts; removed_starts &= removed_starts - 1) {
+            const int k = lowest_bit(removed_starts) >> 1;
+            cambi_continue_run(&removed, row[k], j + k, histograms, width, pad_size, -1, cambi_update_run_avx2);
+        }
+        _mm256_storeu_si256((__m256i*)row, new_rows);
+        for (; added_starts; added_starts &= added_starts - 1) {
+            const int k = lowest_bit(added_starts) >> 1;
+            cambi_continue_run(&added, row[k], j + k, histograms, width, pad_size, 1, cambi_update_run_avx2);
+        }
+    }
+    cambi_continue_run(&removed, CAMBI_NO_VALUE, width, histograms, width, pad_size, -1, cambi_update_run_avx2);
+    cambi_continue_run(&added, CAMBI_NO_VALUE, width, histograms, width, pad_size, 1, cambi_update_run_avx2);
 }
 
 void calculate_c_values_row_avx2(
@@ -286,163 +357,67 @@ void calculate_c_values_row_avx2(
     }
 }
 
-void get_derivative_data_for_row_avx2(const uint16_t *image_data, uint16_t *derivative_buffer, int width, int height, int row, int stride) {
-    // For the last row, we only compute horizontal derivatives
-    if (row == height - 1) {
-        __m256i ones = _mm256_set1_epi16(1);
-        int col = 0;
-        for (; col + 15 < width - 1; col += 16) {
-            __m256i vals1 = _mm256_loadu_si256((__m256i*) &image_data[row * stride + col]);
-            __m256i vals2 = _mm256_loadu_si256((__m256i*) &image_data[row * stride + col + 1]);
-            __m256i result = _mm256_cmpeq_epi16(vals1, vals2);
-            _mm256_storeu_si256((__m256i*) &derivative_buffer[col], _mm256_and_si256(ones, result));
-        }
-        for (; col < width - 1; col++) {
-            derivative_buffer[col] = (image_data[row * stride + col] == image_data[row * stride + col + 1]);
-        }
-        derivative_buffer[width - 1] = 1;
-    }
-    else {
-        __m256i ones = _mm256_set1_epi16(1);
-        int col = 0;
-        for (; col + 15 < width - 1; col += 16) {
-            __m256i horiz_vals1 = _mm256_loadu_si256((__m256i*) &image_data[row * stride + col]);
-            __m256i horiz_vals2 = _mm256_loadu_si256((__m256i*) &image_data[row * stride + col + 1]);
-            __m256i horiz_result = _mm256_and_si256(ones, _mm256_cmpeq_epi16(horiz_vals1, horiz_vals2));
-            __m256i vert_vals1 = _mm256_loadu_si256((__m256i*) &image_data[row * stride + col]);
-            __m256i vert_vals2 = _mm256_loadu_si256((__m256i*) &image_data[(row + 1) * stride + col]);
-            __m256i vert_result = _mm256_and_si256(ones, _mm256_cmpeq_epi16(vert_vals1, vert_vals2));
-            _mm256_storeu_si256((__m256i*) &derivative_buffer[col], _mm256_and_si256(horiz_result, vert_result));
-        }
-        for (; col < width; col++) {
-            bool horizontal_derivative = (col == width - 1 || image_data[row * stride + col] == image_data[row * stride + col + 1]);
-            bool vertical_derivative = image_data[row * stride + col] == image_data[(row + 1) * stride + col];
-            derivative_buffer[col] =  horizontal_derivative && vertical_derivative;
-        }
-    }
-}
-
 void calculate_c_values_avx2(VmafPicture *pic, const VmafPicture *mask_pic,
                              float *c_values, uint16_t *histograms, uint16_t window_size,
                              const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
                              const int *diff_weights, const int *all_diffs, int width, int height) {
-    uint16_t pad_size = window_size >> 1;
-
-    int v_lo_signed = (int)vlt_luma - 3 * (int)num_diffs + 1;
-    uint16_t v_band_base = v_lo_signed > 0 ? (uint16_t)v_lo_signed : 0;
-    uint16_t v_band_size = tvi_for_diff[num_diffs - 1] + 1 - v_band_base;
-
-    uint16_t *image = pic->data[0];
-    uint16_t *mask = mask_pic->data[0];
-    ptrdiff_t stride = pic->stride[0] >> 1;
-
-    memset(c_values, 0.0, sizeof(float) * width * height);
-    memset(histograms, 0, width * v_band_size * sizeof(uint16_t));
-
-    for (int i = 0; i < pad_size; i++) {
-        for (int j = 0; j < pad_size; j++) {
-            update_histogram_add_edge_first_pass(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-        }
-        for (int j = pad_size; j < width - pad_size - 1; j++) {
-            update_histogram_add_first_pass(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-        }
-        for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++) {
-            update_histogram_add_edge_first_pass(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-        }
-    }
-
-    for (int i = 0; i < pad_size + 1; i++) {
-        if (i + pad_size < height) {
-            for (int j = 0; j < pad_size; j++) {
-                update_histogram_add_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-            }
-            for (int j = pad_size; j < width - pad_size - 1; j++) {
-                update_histogram_add(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-            }
-            for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++) {
-                update_histogram_add_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_increment_range_avx2);
-            }
-        }
-        calculate_c_values_row_avx2(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
-    }
-    for (int i = pad_size + 1; i < height - pad_size; i++) {
-        for (int j = 0; j < pad_size; j++)
-            uh_slide_edge(histograms, image, mask, i, j, width, stride, pad_size, v_band_base, v_band_size, cambi_increment_range_avx2, cambi_decrement_range_avx2);
-        for (int j = pad_size; j < width - pad_size - 1; j++)
-            uh_slide(histograms, image, mask, i, j, width, stride, pad_size, v_band_base, v_band_size, cambi_increment_range_avx2, cambi_decrement_range_avx2);
-        for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++)
-            uh_slide_edge(histograms, image, mask, i, j, width, stride, pad_size, v_band_base, v_band_size, cambi_increment_range_avx2, cambi_decrement_range_avx2);
-        calculate_c_values_row_avx2(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
-    }
-    for (int i = height - pad_size; i < height; i++) {
-        if (i - pad_size - 1 >= 0) {
-            for (int j = 0; j < pad_size; j++) {
-                update_histogram_subtract_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_decrement_range_avx2);
-            }
-            for (int j = pad_size; j < width - pad_size - 1; j++) {
-                update_histogram_subtract(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_decrement_range_avx2);
-            }
-            for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++) {
-                update_histogram_subtract_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, cambi_decrement_range_avx2);
-            }
-        }
-        calculate_c_values_row_avx2(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
-    }
+    cambi_c_values_pass(pic, mask_pic, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
+                        diff_weights, all_diffs, width, height, calculate_c_values_row_avx2, cambi_update_histograms_avx2);
 }
 
-static inline __m256i inclusive_prefix_epi32(__m256i x) {
-    x = _mm256_add_epi32(x, _mm256_slli_si256(x, 4));
-    x = _mm256_add_epi32(x, _mm256_slli_si256(x, 8));
-    __m256i low_dup   = _mm256_permute2x128_si256(x, x, 0x00);
-    __m256i low_total = _mm256_shuffle_epi32(low_dup, _MM_SHUFFLE(3, 3, 3, 3));
-    __m256i add_hi    = _mm256_blend_epi32(_mm256_setzero_si256(), low_total, 0xF0);
-    return _mm256_add_epi32(x, add_hi);
+// libvmaf-fast: cambi.c's spatial mask in bytes, in place of upstream's
+// get_derivative_data_for_row_avx2, compute_dp_row_avx2 and compute_mask_row_avx2.
+// cambi_count_equal_row of 32 columns.
+static inline void count_equal_32(uint8_t *counts, uint8_t *equal, const uint16_t *row, const uint16_t *below) {
+    __m256i words[2];
+    for (int i = 0; i < 2; i++) {
+        const __m256i v = _mm256_loadu_si256((const __m256i*)&row[16 * i]);
+        words[i] = _mm256_and_si256(_mm256_cmpeq_epi16(v, _mm256_loadu_si256((const __m256i*)&row[16 * i + 1])),
+                                    _mm256_cmpeq_epi16(v, _mm256_loadu_si256((const __m256i*)&below[16 * i])));
+    }
+    // -1 where equal, in the columns' order
+    const __m256i bytes = _mm256_permute4x64_epi64(_mm256_packs_epi16(words[0], words[1]), _MM_SHUFFLE(3, 1, 2, 0));
+    const __m256i before = _mm256_loadu_si256((const __m256i*)equal);
+    const __m256i count = _mm256_loadu_si256((const __m256i*)counts);
+    _mm256_storeu_si256((__m256i*)counts, _mm256_sub_epi8(_mm256_sub_epi8(count, before), bytes));
+    _mm256_storeu_si256((__m256i*)equal, _mm256_and_si256(bytes, _mm256_set1_epi8(1)));
 }
 
-void compute_dp_row_avx2(uint32_t *dp_curr, const uint32_t *dp_prev,
-                         const uint16_t *deriv, int width, int pad_size, bool deriv_valid) {
-    const int dp_offset = pad_size + 1;
-    const int actual_width = deriv_valid ? width : 0;
+void cambi_count_equal_row_avx2(uint8_t *counts, uint8_t *equal, const uint16_t *row, const uint16_t *below, int width) {
     int j = 0;
-    __m256i carry = _mm256_setzero_si256();
-    for (; j + 8 <= actual_width; j += 8) {
-        __m256i d = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)&deriv[j]));
-        __m256i scan = _mm256_add_epi32(inclusive_prefix_epi32(d), carry);
-        __m256i prev = _mm256_loadu_si256((const __m256i *)&dp_prev[dp_offset + j]);
-        _mm256_storeu_si256((__m256i *)&dp_curr[dp_offset + j], _mm256_add_epi32(prev, scan));
-        carry = _mm256_permutevar8x32_epi32(scan, _mm256_set1_epi32(7));
-    }
-    uint32_t prefix = (uint32_t)_mm256_extract_epi32(carry, 0);
-    for (; j < actual_width; j++) {
-        prefix += deriv[j];
-        dp_curr[dp_offset + j] = dp_prev[dp_offset + j] + prefix;
-    }
-    int n = width + pad_size;
-    for (; j < n; j++) {
-        dp_curr[dp_offset + j] = dp_prev[dp_offset + j] + prefix;
-    }
+    for (; j + 32 < width; j += 32)  // reads row[j + 32]
+        count_equal_32(&counts[j], &equal[j], &row[j], &below[j]);
+    // The last 1 to 32 columns, copied, the last one as its own right
+    // neighbour; the columns after them are not equal to the row below.
+    const int n = width - j;
+    uint16_t last_row[33] = { 0 }, last_below[33];
+    memset(last_below, 0xFF, sizeof(last_below));
+    memcpy(last_row, &row[j], n * sizeof(*row));
+    memcpy(last_below, &below[j], n * sizeof(*below));
+    last_row[n] = last_row[n - 1];
+    last_below[n] = ~last_row[n];
+    count_equal_32(&counts[j], &equal[j], last_row, last_below);
 }
 
-void compute_mask_row_avx2(uint16_t *mask_row, const uint32_t *dp_bottom, const uint32_t *dp_top,
-                           int width, int pad_size, uint32_t mask_index) {
-    const int delta = 2 * pad_size + 1;
-    const __m256i midx = _mm256_set1_epi32((int)mask_index);
-    const __m256i one = _mm256_set1_epi32(1);
+// cambi_mask_row of 32 columns.
+static inline void mask_32(uint16_t *mask, const uint8_t *counts, int filter_size, __m256i mask_index) {
+    __m256i sum = _mm256_loadu_si256((const __m256i*)counts);
+    for (int k = 1; k < filter_size; k++)
+        sum = _mm256_add_epi8(sum, _mm256_loadu_si256((const __m256i*)&counts[k]));
+    const __m256i bytes = _mm256_and_si256(_mm256_cmpgt_epi8(sum, mask_index), _mm256_set1_epi8(1));
+    _mm256_storeu_si256((__m256i*)mask, _mm256_cvtepu8_epi16(_mm256_castsi256_si128(bytes)));
+    _mm256_storeu_si256((__m256i*)&mask[16], _mm256_cvtepu8_epi16(_mm256_extracti128_si256(bytes, 1)));
+}
+
+void cambi_mask_row_avx2(uint16_t *mask, const uint8_t *counts, int width, int filter_size, int mask_index) {
+    const __m256i index = _mm256_set1_epi8((char)mask_index);
     int j = 0;
-    for (; j + 8 <= width; j += 8) {
-        __m256i bd = _mm256_loadu_si256((const __m256i *)&dp_bottom[j + delta]);
-        __m256i t  = _mm256_loadu_si256((const __m256i *)&dp_top[j]);
-        __m256i b  = _mm256_loadu_si256((const __m256i *)&dp_bottom[j]);
-        __m256i td = _mm256_loadu_si256((const __m256i *)&dp_top[j + delta]);
-        __m256i result = _mm256_sub_epi32(_mm256_add_epi32(bd, t), _mm256_add_epi32(b, td));
-        __m256i v = _mm256_and_si256(_mm256_cmpgt_epi32(result, midx), one);
-        __m128i packed = _mm_packus_epi32(_mm256_castsi256_si128(v),
-                                          _mm256_extracti128_si256(v, 1));
-        _mm_storeu_si128((__m128i *)&mask_row[j], packed);
-    }
-    for (; j < width; j++) {
-        uint32_t result = dp_bottom[j + delta] + dp_top[j] - dp_bottom[j] - dp_top[j + delta];
-        mask_row[j] = (uint16_t)(result > mask_index);
+    for (; j + 32 <= width; j += 32)
+        mask_32(&mask[j], &counts[j], filter_size, index);
+    if (j < width) {
+        uint16_t last[32];
+        mask_32(last, &counts[j], filter_size, index);
+        memcpy(&mask[j], last, (width - j) * sizeof(*mask));
     }
 }
 

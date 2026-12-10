@@ -172,9 +172,11 @@ static int extract(VmafFeatureExtractor *fex,
 
     const int planes = s->enable_chroma ? MS_SSIM_PLANES : 1;
     for (int p = 0; p < planes; p++) {
+        /* the terms of the luma, as before chroma was scored */
+        const bool lcs = s->enable_lcs && p == 0;
         double score, l_scores[5], c_scores[5], s_scores[5];
-        int err = compute_ms_ssim_picture(ref_pic, dist_pic, p, s->ws,
-                                          &score, l_scores, c_scores, s_scores);
+        int err = compute_ms_ssim_picture(ref_pic, dist_pic, p, s->ws, &score,
+                                          lcs ? l_scores : NULL, c_scores, s_scores);
         if (err) return err;
 
         if (s->enable_db)
@@ -182,8 +184,7 @@ static int extract(VmafFeatureExtractor *fex,
 
         err = vmaf_feature_collector_append(feature_collector, ms_ssim_name[p],
                                             score, index);
-        /* the terms of the luma, as before chroma was scored */
-        if (s->enable_lcs && p == 0)
+        if (lcs)
             err |= append_lcs(feature_collector, index, l_scores, c_scores, s_scores);
         if (err) return err;
     }

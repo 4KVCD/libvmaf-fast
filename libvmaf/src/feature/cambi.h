@@ -34,24 +34,46 @@
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
 #endif
 
-typedef void (*VmafRangeUpdater)(uint16_t *arr, int left, int right);
+/* Moves the windows of the histograms down by a row: picture row `leaving`
+ * goes, `entering` comes (CAMBI_NO_ROW for none). A SIMD one may write back up
+ * to CAMBI_HISTOGRAM_SPARE counts past the last one it changes. */
+typedef void (*VmafHistogramUpdater)(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
+                                     int leaving, int entering, int width, ptrdiff_t stride,
+                                     uint16_t pad_size, uint16_t v_band_base, uint16_t v_band_size);
+enum { CAMBI_NO_ROW = -1 };
+#define CAMBI_HISTOGRAM_SPARE 15
 
-void get_derivative_data_for_row(const uint16_t *image_data,
-                                  uint16_t *derivative_buffer, int width,
-                                  int height, int row, int stride);
+/* The c-values of a row (calculate_c_values_row or a SIMD version). A SIMD one
+ * must write every column, 0 where the pixel is masked: c_values is cleared for
+ * the plain C one only (calculate_c_values). */
+typedef void (*VmafCValuesRow)(float *c_values, const uint16_t *histograms, const uint16_t *image,
+                               const uint16_t *mask, int row, int width, ptrdiff_t stride,
+                               const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
+                               const int *diff_weights, const int *all_diffs,
+                               const float *reciprocal_lut);
+
+/* The spatial mask (get_spatial_mask_for_index) counts in bytes. Row `row`
+ * comes into each column's count of the pixels equal to their right and bottom
+ * neighbours, and the row whose equal pixels (0 or 1) are in `equal` leaves;
+ * then `equal` has row's. `below` is the row below, or `row` itself for the
+ * last one; the last column counts as equal to its right. Both buffers start
+ * as 0 and stay 0 past the width. */
+typedef void (*VmafCountEqualRow)(uint8_t *counts, uint8_t *equal, const uint16_t *row, const uint16_t *below, int width);
+void cambi_count_equal_row(uint8_t *counts, uint8_t *equal, const uint16_t *row, const uint16_t *below, int width);
+
+/* mask[j] = counts[j] + ... + counts[j + filter_size - 1] > mask_index */
+typedef void (*VmafMaskRow)(uint16_t *mask, const uint8_t *counts, int width, int filter_size, int mask_index);
+void cambi_mask_row(uint16_t *mask, const uint8_t *counts, int width, int filter_size, int mask_index);
+
+/* A row of these bytes: the columns, the filter's reach on both sides (filters
+ * of up to 11 x 11: the sums stay under 128), and 32 more for the SIMD ones,
+ * which read and write whole vectors. */
+#define CAMBI_MASK_COUNTS_STRIDE(width) (((width) + 31) / 32 * 32 + 64)
 
 void decimate(VmafPicture *image, unsigned width, unsigned height);
 
 void filter_mode(const VmafPicture *image, int width, int height,
                   uint16_t *buffer);
-
-void compute_dp_row(uint32_t *dp_curr, const uint32_t *dp_prev,
-                     const uint16_t *deriv, int width, int pad_size,
-                     bool deriv_valid);
-
-void compute_mask_row(uint16_t *mask_row, const uint32_t *dp_bottom,
-                       const uint32_t *dp_top, int width, int pad_size,
-                       uint32_t mask_index);
 
 void calculate_c_values_row(float *c_values, const uint16_t *histograms,
                              const uint16_t *image, const uint16_t *mask,
@@ -67,6 +89,43 @@ void calculate_c_values(VmafPicture *pic, const VmafPicture *mask_pic,
                          const uint16_t *tvi_for_diff, uint16_t vlt_luma,
                          const int *diff_weights, const int *all_diffs,
                          int width, int height);
+
+/* The pass over the rows that makes the c-values, with the kernels as given:
+ * plain C or SIMD. histograms holds width * (the band's size) +
+ * CAMBI_HISTOGRAM_SPARE counts. c_values is not cleared: row_fn writes every
+ * column, or the caller has cleared it. */
+void cambi_c_values_pass(const VmafPicture *pic, const VmafPicture *mask_pic,
+                         float *c_values, uint16_t *histograms,
+                         uint16_t window_size, const uint16_t num_diffs,
+                         const uint16_t *tvi_for_diff, uint16_t vlt_luma,
+                         const int *diff_weights, const int *all_diffs,
+                         int width, int height, VmafCValuesRow row_fn,
+                         VmafHistogramUpdater update_fn);
+
+/* Neighbouring columns with the same row in the histograms (CAMBI_NO_VALUE
+ * where they count nowhere: masked, or a value outside the band), from `first`
+ * on. */
+typedef struct CambiRun {
+    uint16_t row;
+    int first;
+} CambiRun;
+enum { CAMBI_NO_VALUE = 0xFFFF };
+
+/* Adds a run of columns to (sign 1) or takes it from (sign -1) `counts`, the
+ * histograms' row of their value: each column counts in the windows up to
+ * pad_size columns away. */
+typedef void (*VmafRunUpdater)(uint16_t *counts, int first, int last, int pad_size, int width, int sign);
+
+/* Column j, whose row is `row`: where that is not the run's, the run ended
+ * before j and is added to (sign 1) or taken from (sign -1) the histograms. */
+static FORCE_INLINE void cambi_continue_run(CambiRun *run, uint16_t row, int j, uint16_t *histograms,
+                                            int width, uint16_t pad_size, int sign, VmafRunUpdater update_run) {
+    if (row == run->row) return;
+    if (run->row != CAMBI_NO_VALUE)
+        update_run(&histograms[run->row * width], run->first, j - 1, pad_size, width, sign);
+    run->row = row;
+    run->first = j;
+}
 
 int set_contrast_arrays(const uint16_t num_diffs, uint16_t **diffs_to_consider,
                          int **diffs_weights, int **all_diffs);
@@ -611,121 +670,5 @@ static const float reciprocal_lut[CAMBI_RECIPROCAL_LUT_SIZE] = {
     0.000237191651f, 0.000237135404f, 0.000237079184f, 0.000237022991f, 0.000236966825f, 0.000236910685f, 0.000236854571f, 0.000236798484f,
     0.000236742424f, 0.000236686391f
 };
-
-static FORCE_INLINE void update_histogram_subtract_edge(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                          int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                          const uint16_t num_diffs,
-                                                          uint16_t v_band_base, uint16_t v_band_size,
-                                                          VmafRangeUpdater dec_range_callback) {
-    if (!mask[(i - pad_size - 1) * stride + j]) return;
-    uint16_t v = image[(i - pad_size - 1) * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    dec_range_callback(&histograms[row * width], MAX(j - pad_size, 0), MIN(j + pad_size + 1, width));
-}
-
-static FORCE_INLINE void update_histogram_subtract(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                          int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                          const uint16_t num_diffs,
-                                                          uint16_t v_band_base, uint16_t v_band_size,
-                                                          VmafRangeUpdater dec_range_callback) {
-    if (!mask[(i - pad_size - 1) * stride + j]) return;
-    uint16_t v = image[(i - pad_size - 1) * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    dec_range_callback(&histograms[row * width], j - pad_size, j + pad_size + 1);
-}
-
-static FORCE_INLINE void update_histogram_add_edge(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                     int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                     const uint16_t num_diffs,
-                                                     uint16_t v_band_base, uint16_t v_band_size,
-                                                     VmafRangeUpdater inc_range_callback) {
-    if (!mask[(i + pad_size) * stride + j]) return;
-    uint16_t v = image[(i + pad_size) * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    inc_range_callback(&histograms[row * width], MAX(j - pad_size, 0), MIN(j + pad_size + 1, width));
-}
-
-static FORCE_INLINE void update_histogram_add(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                     int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                     const uint16_t num_diffs,
-                                                     uint16_t v_band_base, uint16_t v_band_size,
-                                                     VmafRangeUpdater inc_range_callback) {
-    if (!mask[(i + pad_size) * stride + j]) return;
-    uint16_t v = image[(i + pad_size) * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    inc_range_callback(&histograms[row * width], j - pad_size, j + pad_size + 1);
-}
-
-static FORCE_INLINE void update_histogram_add_edge_first_pass(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                     int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                     const uint16_t num_diffs,
-                                                     uint16_t v_band_base, uint16_t v_band_size,
-                                                     VmafRangeUpdater inc_range_callback) {
-    if (!mask[i * stride + j]) return;
-    uint16_t v = image[i * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    inc_range_callback(&histograms[row * width], MAX(j - pad_size, 0), MIN(j + pad_size + 1, width));
-}
-
-static FORCE_INLINE void update_histogram_add_first_pass(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                     int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                     const uint16_t num_diffs,
-                                                     uint16_t v_band_base, uint16_t v_band_size,
-                                                     VmafRangeUpdater inc_range_callback) {
-    if (!mask[i * stride + j]) return;
-    uint16_t v = image[i * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    inc_range_callback(&histograms[row * width], j - pad_size, j + pad_size + 1);
-}
-
-// Fused subtract-then-add for interior columns. Skips when both pixels are
-// in-band with the same value: the decrement and increment cancel exactly.
-static FORCE_INLINE void uh_slide(
-    uint16_t *histograms, uint16_t *image, uint16_t *mask,
-    int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-    uint16_t v_band_base, uint16_t v_band_size,
-    VmafRangeUpdater inc_fn, VmafRangeUpdater dec_fn) {
-
-    bool sub_valid = mask[(i - pad_size - 1) * stride + j];
-    bool add_valid = mask[(i + pad_size) * stride + j];
-    uint16_t v_sub = sub_valid ? image[(i - pad_size - 1) * stride + j] : 0;
-    uint16_t v_add = add_valid ? image[(i + pad_size) * stride + j] : 0;
-    bool sub_in = sub_valid && (uint16_t)(v_sub - v_band_base) < v_band_size;
-    bool add_in = add_valid && (uint16_t)(v_add - v_band_base) < v_band_size;
-    if (sub_in && add_in && v_sub == v_add) return;
-    if (sub_in) dec_fn(&histograms[(v_sub - v_band_base) * width], j - pad_size, j + pad_size + 1);
-    if (add_in) inc_fn(&histograms[(v_add - v_band_base) * width], j - pad_size, j + pad_size + 1);
-}
-
-// Same as uh_slide but with clamped (edge) column ranges.
-static FORCE_INLINE void uh_slide_edge(
-    uint16_t *histograms, uint16_t *image, uint16_t *mask,
-    int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-    uint16_t v_band_base, uint16_t v_band_size,
-    VmafRangeUpdater inc_fn, VmafRangeUpdater dec_fn) {
-
-    bool sub_valid = mask[(i - pad_size - 1) * stride + j];
-    bool add_valid = mask[(i + pad_size) * stride + j];
-    uint16_t v_sub = sub_valid ? image[(i - pad_size - 1) * stride + j] : 0;
-    uint16_t v_add = add_valid ? image[(i + pad_size) * stride + j] : 0;
-    bool sub_in = sub_valid && (uint16_t)(v_sub - v_band_base) < v_band_size;
-    bool add_in = add_valid && (uint16_t)(v_add - v_band_base) < v_band_size;
-    if (sub_in && add_in && v_sub == v_add) return;
-    int left = MAX(j - pad_size, 0), right = MIN(j + pad_size + 1, width);
-    if (sub_in) dec_fn(&histograms[(v_sub - v_band_base) * width], left, right);
-    if (add_in) inc_fn(&histograms[(v_add - v_band_base) * width], left, right);
-}
 
 #endif /* FEATURE_CAMBI_H_ */
