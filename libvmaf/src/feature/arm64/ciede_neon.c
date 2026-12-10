@@ -18,7 +18,7 @@
  */
 
 /* ciede.c's ciede2000(), two pixels per vector (float32x2 for its floats,
- * float64x2 for its doubles), four per loop step.
+ * float64x2 for its doubles).
  *
  * Every add, multiply, divide and square root is ciede2000()'s own, in its
  * types (float or double) and order, so each lane rounds where the scalar
@@ -242,106 +242,174 @@ static inline float32x2_t upcase_h_bar_prime(float32x2_t h_prime_1, float32x2_t 
     return vcvt_f32_f64(vmulq_n_f64(sum, 0.5));
 }
 
-/* get_upcase_t(): fused as ciede.c is, arguments 3 h + pi / 30 and
- * 4 h - 7 pi / 20 included */
-static inline float32x2_t upcase_t(float64x2_t h)
+/*
+ * ciede2000() in steps, each a short loop over the pixels of a block: the CPU
+ * works on many pixels at once instead of waiting for one pixel's long chain of
+ * results, and the constants of a loop (but for h_primes') stay in registers.
+ */
+#define BLOCK 64
+/* A function of its own: inlined into one, the steps' constants no longer fit
+ * the registers (7 % slower on an M1) */
+#define STEP static __attribute__((noinline))
+#define EACH_PAIR(i, n) for (unsigned i = 0; i < (n); i += 2)
+
+/* A block's intermediate results, named as in ciede2000() */
+typedef struct {
+    float c1[BLOCK], c2[BLOCK], a_prime_1[BLOCK], a_prime_2[BLOCK], c_prime_1[BLOCK], c_prime_2[BLOCK];
+    float h_prime_1[BLOCK], h_prime_2[BLOCK], delta_h_prime[BLOCK], upcase_h_bar_prime[BLOCK], radians[BLOCK];
+    double half_delta_sine[BLOCK]; /* sin(delta_h_prime / 2) */
+    double upcase_t[BLOCK];
+    double rotation_sine[BLOCK]; /* get_r_sub_t()'s sine, of `radians` */
+} Block;
+
+STEP void chromas(Block *s, const float *const lab[6], unsigned n)
 {
-    const float64x2_t cos1 = vcos(vsubq_f64(h, vdupq_n_f64(M_PI / 6.0)));
-    const float64x2_t cos2 = vcos(vaddq_f64(h, h));
-    const float64x2_t cos3 = vcos(vfmaq_n_f64(vdupq_n_f64(M_PI / 30.0), h, 3.0));
-    const float64x2_t cos4 = vcos(vfmaq_n_f64(vdupq_n_f64(-(7.0 * M_PI / 20.0)), h, 4.0));
-    float64x2_t t = vfmaq_n_f64(vdupq_n_f64(1.0), cos1, -0.17);
-    t = vfmaq_n_f64(t, cos2, 0.24);
-    t = vfmaq_n_f64(t, cos3, 0.32);
-    t = vfmaq_n_f64(t, cos4, -0.20);
-    return vcvt_f32_f64(t);
+    EACH_PAIR(i, n) {
+        const float32x2_t a1 = vld1_f32(lab[1] + i);
+        const float32x2_t b1 = vld1_f32(lab[2] + i);
+        const float32x2_t a2 = vld1_f32(lab[4] + i);
+        const float32x2_t b2 = vld1_f32(lab[5] + i);
+        const float32x2_t c1 = vcvt_f32_f64(vsqrtq_f64(square_sum_2(a1, b1)));
+        const float32x2_t c2 = vcvt_f32_f64(vsqrtq_f64(square_sum_2(a2, b2)));
+        const float32x2_t c_bar = vmul_n_f32(vadd_f32(c1, c2), 0.5f);
+        const float64x2_t c_bar_7 = pow7(vcvt_f64_f32(c_bar));
+        const float64x2_t g = vsubq_f64(vdupq_n_f64(1.0),
+                                        vsqrtq_f64(vdivq_f64(c_bar_7, vaddq_f64(c_bar_7, vdupq_n_f64(6103515625.0)))));
+        /* a + (a / 2) g, fused; halving g instead of a is as exact */
+        const float64x2_t half_g = vmulq_n_f64(g, 0.5);
+        const float64x2_t a1_d = vcvt_f64_f32(a1);
+        const float64x2_t a2_d = vcvt_f64_f32(a2);
+        const float32x2_t a_prime_1 = vcvt_f32_f64(vfmaq_f64(a1_d, a1_d, half_g));
+        const float32x2_t a_prime_2 = vcvt_f32_f64(vfmaq_f64(a2_d, a2_d, half_g));
+        vst1_f32(s->c1 + i, c1);
+        vst1_f32(s->c2 + i, c2);
+        vst1_f32(s->a_prime_1 + i, a_prime_1);
+        vst1_f32(s->a_prime_2 + i, a_prime_2);
+        vst1_f32(s->c_prime_1 + i, vcvt_f32_f64(vsqrtq_f64(square_sum_2(a_prime_1, b1))));
+        vst1_f32(s->c_prime_2 + i, vcvt_f32_f64(vsqrtq_f64(square_sum_2(a_prime_2, b2))));
+    }
 }
 
-/* get_r_sub_t(): powf(c, 7) as the float of the double product, and
- * powf(d, 2) as the float of the exact double square (both what a correctly
- * rounded powf gives, but for the product's rare ties) */
-static inline float32x2_t r_sub_t(float32x2_t c_bar_prime, float64x2_t h, float32x2_t k25_7)
+STEP void h_primes(float *h, const float *b, const float *a_prime, unsigned n)
 {
-    const float32x2_t degrees_of_h = vcvt_f32_f64(vmulq_n_f64(h, 180.0 / M_PI));
-    const float64x2_t offset = vsubq_f64(vcvt_f64_f32(degrees_of_h), vdupq_n_f64(275.0));
-    const float32x2_t degrees = vcvt_f32_f64(vmulq_n_f64(offset, 1.0 / 25.0));
-    const float32x2_t c7 = vcvt_f32_f64(pow7(vcvt_f64_f32(c_bar_prime)));
-    const float32x2_t ratio = vdiv_f32(c7, vadd_f32(c7, k25_7));
-    const float64x2_t degrees_d = vcvt_f64_f32(degrees);
-    const float32x2_t degrees_2 = vcvt_f32_f64(vmulq_f64(degrees_d, degrees_d));
-    const float32x2_t angle = vcvt_f32_f64(vmulq_n_f64(vexp(vnegq_f64(vcvt_f64_f32(degrees_2))), 60.0));
-    const float32x2_t radians = vcvt_f32_f64(vmulq_n_f64(vcvt_f64_f32(angle), M_PI / 180.0));
-    const float64x2_t root = vmulq_n_f64(vsqrtq_f64(vcvt_f64_f32(ratio)), -2.0);
-    return vcvt_f32_f64(vmulq_f64(root, vsin(vcvt_f64_f32(radians))));
+    EACH_PAIR(i, n)
+        vst1_f32(h + i, h_prime(vld1_f32(b + i), vld1_f32(a_prime + i)));
 }
 
-/* ciede2000() of pixels i and i + 1 */
-static inline float32x2_t ciede2000_2(const float *const lab[6], unsigned i, float32x2_t k25_7)
+STEP void hues(Block *s, unsigned n)
 {
-    const float32x2_t l1 = vld1_f32(lab[0] + i);
-    const float32x2_t a1 = vld1_f32(lab[1] + i);
-    const float32x2_t b1 = vld1_f32(lab[2] + i);
-    const float32x2_t l2 = vld1_f32(lab[3] + i);
-    const float32x2_t a2 = vld1_f32(lab[4] + i);
-    const float32x2_t b2 = vld1_f32(lab[5] + i);
+    EACH_PAIR(i, n) {
+        const float32x2_t h1 = vld1_f32(s->h_prime_1 + i);
+        const float32x2_t h2 = vld1_f32(s->h_prime_2 + i);
+        vst1_f32(s->delta_h_prime + i, delta_h_prime(vld1_f32(s->c1 + i), vld1_f32(s->c2 + i), h1, h2));
+        vst1_f32(s->upcase_h_bar_prime + i, upcase_h_bar_prime(h1, h2));
+    }
+}
 
-    const float32x2_t delta_l_prime = vsub_f32(l2, l1);
-    const float32x2_t l_bar = vmul_n_f32(vadd_f32(l1, l2), 0.5f);
-    const float32x2_t c1 = vcvt_f32_f64(vsqrtq_f64(square_sum_2(a1, b1)));
-    const float32x2_t c2 = vcvt_f32_f64(vsqrtq_f64(square_sum_2(a2, b2)));
-    const float32x2_t c_bar = vmul_n_f32(vadd_f32(c1, c2), 0.5f);
-    const float64x2_t c_bar_7 = pow7(vcvt_f64_f32(c_bar));
-    const float64x2_t g = vsubq_f64(vdupq_n_f64(1.0),
-                                    vsqrtq_f64(vdivq_f64(c_bar_7, vaddq_f64(c_bar_7, vdupq_n_f64(6103515625.0)))));
-    /* a + (a / 2) g, fused */
-    const float64x2_t half_a1 = vcvt_f64_f32(vmul_n_f32(a1, 0.5f));
-    const float64x2_t half_a2 = vcvt_f64_f32(vmul_n_f32(a2, 0.5f));
-    const float32x2_t a_prime_1 = vcvt_f32_f64(vfmaq_f64(vcvt_f64_f32(a1), half_a1, g));
-    const float32x2_t a_prime_2 = vcvt_f32_f64(vfmaq_f64(vcvt_f64_f32(a2), half_a2, g));
-    const float32x2_t c_prime_1 = vcvt_f32_f64(vsqrtq_f64(square_sum_2(a_prime_1, b1)));
-    const float32x2_t c_prime_2 = vcvt_f32_f64(vsqrtq_f64(square_sum_2(a_prime_2, b2)));
-    const float32x2_t c_bar_prime = vmul_n_f32(vadd_f32(c_prime_1, c_prime_2), 0.5f);
-    const float32x2_t delta_c_prime = vsub_f32(c_prime_2, c_prime_1);
-    const float64x2_t c_bar_prime_d = vcvt_f64_f32(c_bar_prime);
-    const float64x2_t l_offset = vcvt_f64_f32(vsub_f32(l_bar, vdup_n_f32(50.0f)));
-    const float64x2_t l_offset_2 = vmulq_f64(l_offset, l_offset);
-    const float64x2_t s_sub_l_term =
-        vdivq_f64(vmulq_n_f64(l_offset_2, 0.015), vsqrtq_f64(vaddq_f64(vdupq_n_f64(20.0), l_offset_2)));
-    const float32x2_t s_sub_l = vcvt_f32_f64(vaddq_f64(vdupq_n_f64(1.0), s_sub_l_term));
-    const float32x2_t s_sub_c = vcvt_f32_f64(vfmaq_n_f64(vdupq_n_f64(1.0), c_bar_prime_d, 0.045));
-    const float32x2_t h_prime_1 = h_prime(b1, a_prime_1);
-    const float32x2_t h_prime_2 = h_prime(b2, a_prime_2);
+/* out = sin(x * factor) */
+STEP void sines(double *out, const float *x, double factor, unsigned n)
+{
+    EACH_PAIR(i, n)
+        vst1q_f64(out + i, vsin(vmulq_n_f64(vcvt_f64_f32(vld1_f32(x + i)), factor)));
+}
 
-    const float32x2_t delta_h = delta_h_prime(c1, c2, h_prime_1, h_prime_2);
-    const float64x2_t root = vsqrtq_f64(vcvt_f64_f32(vmul_f32(c_prime_1, c_prime_2)));
-    const float64x2_t sine = vsin(vmulq_n_f64(vcvt_f64_f32(delta_h), 0.5));
-    const float32x2_t delta_upcase_h_prime = vcvt_f32_f64(vmulq_f64(vaddq_f64(root, root), sine));
+/* t += factor * cos(times * h + offset), both fused as ciede.c is */
+static inline void add_cosines(double *t, const float *h, double factor, double times, double offset, unsigned n)
+{
+    EACH_PAIR(i, n) {
+        const float64x2_t angle = vfmaq_n_f64(vdupq_n_f64(offset), vcvt_f64_f32(vld1_f32(h + i)), times);
+        vst1q_f64(t + i, vfmaq_n_f64(vld1q_f64(t + i), vcos(angle), factor));
+    }
+}
 
-    const float64x2_t h = vcvt_f64_f32(upcase_h_bar_prime(h_prime_1, h_prime_2));
-    const float32x2_t t = upcase_t(h);
-    const float64x2_t hue_scale = vmulq_n_f64(c_bar_prime_d, 0.015);
-    const float32x2_t s_sub_upcase_h = vcvt_f32_f64(vfmaq_f64(vdupq_n_f64(1.0), hue_scale, vcvt_f64_f32(t)));
-    const float32x2_t rt = r_sub_t(c_bar_prime, h, k25_7);
+/* get_upcase_t(), before its rounding to float. The fused angles h - pi / 6 and
+ * 2 h + 0 are the plain difference and product. */
+STEP void upcase_ts(double *t, const float *h, unsigned n)
+{
+    EACH_PAIR(i, n)
+        vst1q_f64(t + i, vdupq_n_f64(1.0));
+    add_cosines(t, h, -0.17, 1.0, -(M_PI / 6.0), n);
+    add_cosines(t, h, 0.24, 2.0, 0.0, n);
+    add_cosines(t, h, 0.32, 3.0, M_PI / 30.0, n);
+    add_cosines(t, h, -0.20, 4.0, -(7.0 * M_PI / 20.0), n);
+}
 
-    /* ksub: 0.65, 1 (left out: x * 1 is x), 4 */
-    const float32x2_t lightness = vdiv_f32(delta_l_prime, vmul_n_f32(s_sub_l, 0.65f));
-    const float32x2_t chroma = vdiv_f32(delta_c_prime, s_sub_c);
-    const float32x2_t hue = vdiv_f32(delta_upcase_h_prime, vmul_n_f32(s_sub_upcase_h, 4.0f));
-    const float64x2_t ld = vcvt_f64_f32(lightness);
-    const float64x2_t cd = vcvt_f64_f32(chroma);
-    const float64x2_t hd = vcvt_f64_f32(hue);
-    /* ciede.c's square_sum_3(): not fused */
-    const float64x2_t squares = vaddq_f64(vaddq_f64(vmulq_f64(ld, ld), vmulq_f64(cd, cd)), vmulq_f64(hd, hd));
-    const float64x2_t rotation = vcvt_f64_f32(vmul_f32(vmul_f32(rt, chroma), hue));
-    return vcvt_f32_f64(vsqrtq_f64(vaddq_f64(squares, rotation)));
+/* get_r_sub_t()'s angle: powf(d, 2) as the float of the exact double square */
+STEP void rotations(float *radians, const float *h, unsigned n)
+{
+    EACH_PAIR(i, n) {
+        const float32x2_t degrees_of_h = vcvt_f32_f64(vmulq_n_f64(vcvt_f64_f32(vld1_f32(h + i)), 180.0 / M_PI));
+        const float64x2_t offset = vsubq_f64(vcvt_f64_f32(degrees_of_h), vdupq_n_f64(275.0));
+        const float64x2_t degrees = vcvt_f64_f32(vcvt_f32_f64(vmulq_n_f64(offset, 1.0 / 25.0)));
+        const float32x2_t degrees_2 = vcvt_f32_f64(vmulq_f64(degrees, degrees));
+        const float32x2_t angle = vcvt_f32_f64(vmulq_n_f64(vexp(vnegq_f64(vcvt_f64_f32(degrees_2))), 60.0));
+        vst1_f32(radians + i, vcvt_f32_f64(vmulq_n_f64(vcvt_f64_f32(angle), M_PI / 180.0)));
+    }
+}
+
+/* The rest of ciede2000() */
+STEP void differences(float *de00, const Block *s, const float *const lab[6], float32x2_t k25_7, unsigned n)
+{
+    EACH_PAIR(i, n) {
+        const float32x2_t l1 = vld1_f32(lab[0] + i);
+        const float32x2_t l2 = vld1_f32(lab[3] + i);
+        const float32x2_t c_prime_1 = vld1_f32(s->c_prime_1 + i);
+        const float32x2_t c_prime_2 = vld1_f32(s->c_prime_2 + i);
+        const float32x2_t delta_l_prime = vsub_f32(l2, l1);
+        const float32x2_t l_bar = vmul_n_f32(vadd_f32(l1, l2), 0.5f);
+        const float32x2_t delta_c_prime = vsub_f32(c_prime_2, c_prime_1);
+        const float64x2_t c_bar_prime = vcvt_f64_f32(vmul_n_f32(vadd_f32(c_prime_1, c_prime_2), 0.5f));
+        const float64x2_t root = vsqrtq_f64(vcvt_f64_f32(vmul_f32(c_prime_1, c_prime_2)));
+        const float32x2_t delta_upcase_h_prime =
+            vcvt_f32_f64(vmulq_f64(vaddq_f64(root, root), vld1q_f64(s->half_delta_sine + i)));
+
+        const float64x2_t l_offset = vcvt_f64_f32(vsub_f32(l_bar, vdup_n_f32(50.0f)));
+        const float64x2_t l_offset_2 = vmulq_f64(l_offset, l_offset);
+        const float64x2_t s_sub_l_term =
+            vdivq_f64(vmulq_n_f64(l_offset_2, 0.015), vsqrtq_f64(vaddq_f64(vdupq_n_f64(20.0), l_offset_2)));
+        const float32x2_t s_sub_l = vcvt_f32_f64(vaddq_f64(vdupq_n_f64(1.0), s_sub_l_term));
+        const float32x2_t s_sub_c = vcvt_f32_f64(vfmaq_n_f64(vdupq_n_f64(1.0), c_bar_prime, 0.045));
+        const float32x2_t t = vcvt_f32_f64(vld1q_f64(s->upcase_t + i));
+        const float32x2_t s_sub_upcase_h =
+            vcvt_f32_f64(vfmaq_f64(vdupq_n_f64(1.0), vmulq_n_f64(c_bar_prime, 0.015), vcvt_f64_f32(t)));
+
+        /* get_r_sub_t(): powf(c, 7) as the float of the double product (what a
+         * correctly rounded powf gives, but for the product's rare ties) */
+        const float32x2_t c7 = vcvt_f32_f64(pow7(c_bar_prime));
+        const float32x2_t ratio = vdiv_f32(c7, vadd_f32(c7, k25_7));
+        const float64x2_t minus_2_roots = vmulq_n_f64(vsqrtq_f64(vcvt_f64_f32(ratio)), -2.0);
+        const float32x2_t r_sub_t = vcvt_f32_f64(vmulq_f64(minus_2_roots, vld1q_f64(s->rotation_sine + i)));
+
+        /* ksub: 0.65, 1 (left out: x * 1 is x), 4 */
+        const float32x2_t lightness = vdiv_f32(delta_l_prime, vmul_n_f32(s_sub_l, 0.65f));
+        const float32x2_t chroma = vdiv_f32(delta_c_prime, s_sub_c);
+        const float32x2_t hue = vdiv_f32(delta_upcase_h_prime, vmul_n_f32(s_sub_upcase_h, 4.0f));
+        const float64x2_t ld = vcvt_f64_f32(lightness);
+        const float64x2_t cd = vcvt_f64_f32(chroma);
+        const float64x2_t hd = vcvt_f64_f32(hue);
+        /* ciede.c's square_sum_3(): not fused */
+        const float64x2_t squares = vaddq_f64(vaddq_f64(vmulq_f64(ld, ld), vmulq_f64(cd, cd)), vmulq_f64(hd, hd));
+        const float64x2_t rotation = vcvt_f64_f32(vmul_f32(vmul_f32(r_sub_t, chroma), hue));
+        vst1_f32(de00 + i, vcvt_f32_f64(vsqrtq_f64(vaddq_f64(squares, rotation))));
+    }
 }
 
 void ciede2000_neon(const float *const lab[6], unsigned n, float k25_7, float *de00)
 {
     const float32x2_t k = vdup_n_f32(k25_7);
-    for (unsigned i = 0; i + 4 <= n; i += 4) {
-        const float32x2_t de0 = ciede2000_2(lab, i, k);
-        const float32x2_t de1 = ciede2000_2(lab, i + 2, k);
-        vst1q_f32(de00 + i, vcombine_f32(de0, de1));
+    const unsigned whole_fours = n & ~3u;
+    for (unsigned i = 0; i < whole_fours; i += BLOCK) {
+        const float *const at[6] = { lab[0] + i, lab[1] + i, lab[2] + i, lab[3] + i, lab[4] + i, lab[5] + i };
+        const unsigned m = whole_fours - i < BLOCK ? whole_fours - i : BLOCK;
+        Block s;
+        chromas(&s, at, m);
+        h_primes(s.h_prime_1, at[2], s.a_prime_1, m);
+        h_primes(s.h_prime_2, at[5], s.a_prime_2, m);
+        hues(&s, m);
+        sines(s.half_delta_sine, s.delta_h_prime, 0.5, m);
+        upcase_ts(s.upcase_t, s.upcase_h_bar_prime, m);
+        rotations(s.radians, s.upcase_h_bar_prime, m);
+        sines(s.rotation_sine, s.radians, 1.0, m);
+        differences(de00 + i, &s, at, k, m);
     }
 }
