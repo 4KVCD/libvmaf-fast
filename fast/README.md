@@ -67,13 +67,12 @@ extensions.
 
 On an M1 Pro (macOS 27, MoltenVK 1.4.2) the engine passes the self-test's
 exact sums (`vmaf_vulkan.probe`) for VMAF v0.6.1 and NEG at 8 and 10 bits,
-and VMAF v1's ADM3, motion3 and CAMBI are libvmaf's CPU values bit for bit.
-SpEED chroma's covariance code is libvmaf's x86 AVX2 code, its intrinsics in
-plain C (`fast/vulkan/portable/immintrin.h`, lane by lane the same
-operations, built without contraction), so it gives an x86 CPU's values: not
-libvmaf's own on arm64, whose SpEED is its NEON code (another filter and
-fused multiply-adds). A caller that holds the GPU to libvmaf on the same
-machine leaves SpEED to libvmaf there.
+and VMAF v1's ADM3, motion3, CAMBI and SpEED chroma are libvmaf's CPU values
+on the same machine bit for bit. SpEED's differ from an x86 CPU's, as
+libvmaf's own do: on arm64 it fuses each multiply and add
+(`libvmaf/src/feature/mul_add.h`). The shaders do the same there (`FUSED=1`
+in `shaders/speed.slang`; Windows' SPIR-V is unchanged by this too), and what
+is left for the CPU is libvmaf's own `speed.c`, which `v1_speed.c` includes.
 
 ## Testing
 

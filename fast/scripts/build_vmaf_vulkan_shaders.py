@@ -10,7 +10,7 @@ NoContraction decorations are added as its Add-NoContraction adds them.
     python3 build_vmaf_vulkan_shaders.py [--moltenvk] SLANGC OUTPUT_FOLDER [DEFINITION ...]
 
 The definitions after the folder are given to every shader (the macOS
-build's WAVE_INT64=0). --moltenvk (the macOS build) leaves the
+build's WAVE_INT64=0 and FUSED=1). --moltenvk (the macOS build) leaves the
 MOLTENVK_CONTRACTED shaders without NoContraction.
 """
 from __future__ import annotations
@@ -30,7 +30,10 @@ SOURCE = SCRIPTS.parent / "vulkan"
 # fuses a multiply and an add even with fast math off, so their two-sums were
 # not exact there anyway: on macOS their scores are not bit-identical to other
 # systems' (nor were they with NoContraction, under MoltenVK's fast math).
-MOLTENVK_CONTRACTED = frozenset({"ms_ssim_8", "ms_ssim_16", "ms_ssim_next_8", "ms_ssim_next_16"})
+# SpEED's are slowed the same way; what must be fused in them is spelled out
+# (FUSED, shaders/speed.slang), and nothing else in them can be.
+MOLTENVK_CONTRACTED = frozenset({"ms_ssim_8", "ms_ssim_16", "ms_ssim_next_8", "ms_ssim_next_16",
+                                 "speed_dec", "speed_dec_img", "speed_dec_split", "speed_blur"})
 
 
 def shader_table() -> list[tuple[str, str, list[str]]]:

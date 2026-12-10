@@ -18,7 +18,8 @@
 //         est_params on the CPU (v1_speed.c).
 // libvmaf's AVX2 filter (convolution_f32_avx_s) adds in the same order as its
 // plain one, a multiply and an add each rounded (no fused multiply-add):
-// `precise` keeps the driver from fusing them here.
+// `precise` keeps the driver from fusing them here. On arm64 libvmaf fuses
+// them (mul_add.h): FUSED=1, which only the macOS build sets.
 
 [[vk::push_constant]] uniform uint pc[32];  // (FROM_IMAGE: the pictures' places in the last words, common.slang)
 #ifndef FROM_IMAGE
@@ -26,6 +27,15 @@
 #endif
 #define PICTURE_REFERENCE 28  // (common.slang's)
 #define PICTURE_DISTORTED 30
+
+#ifndef FUSED
+#define FUSED 0
+#endif
+#if FUSED
+#define ADD_MUL(sum, a, b) sum = fma(a, b, sum)
+#else
+#define ADD_MUL(sum, a, b) { precise float product = (a) * (b); sum = sum + product; }
+#endif
 
 int mirror(int i, int n) { return i < 0 ? -i : (i >= n ? 2 * n - i - 2 : i); }
 
@@ -100,6 +110,11 @@ float value(uint plane, int x, int y)
     const float dx = asfloat(scaling[2 * w + uint(x)]), dy = asfloat(scaling[3 * w + 2 * h + uint(y)]);
     precise float ny = 1.0 - dy;
     precise float nx = 1.0 - dx;
+#if FUSED
+    precise float sum = fma(ny * nx, sample(plane, x1, y1), (ny * dx) * sample(plane, x2, y1));
+    ADD_MUL(sum, dy * nx, sample(plane, x1, y2));
+    ADD_MUL(sum, dy * dx, sample(plane, x2, y2));
+#else
     precise float a = ny * nx;
     a = a * sample(plane, x1, y1);
     precise float b = ny * dx;
@@ -111,6 +126,7 @@ float value(uint plane, int x, int y)
     precise float sum = a + b;
     sum = sum + c;
     sum = sum + d;
+#endif
     return sum;
 }
 
@@ -136,8 +152,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
         const int x = mirror(cx - r + int(c), w);
         precise float column = 0.0;
         for (int fi = 0; fi < taps; ++fi) {
-            precise float product = filters[fi] * value(plane, x, mirror(cy - r + fi, h));
-            column = column + product;
+            ADD_MUL(column, filters[fi], value(plane, x, mirror(cy - r + fi, h)));
         }
         gColumn[t] = column;
     }
@@ -145,8 +160,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
     if (active && c == 0) {
         precise float sum = 0.0;
         for (int fj = 0; fj < taps; ++fj) {
-            precise float product = filters[fj] * gColumn[o * uint(taps) + uint(fj)];
-            sum = sum + product;
+            ADD_MUL(sum, filters[fj], gColumn[o * uint(taps) + uint(fj)]);
         }
         operating[plane * n + at] = sum;
     }
@@ -172,11 +186,9 @@ void main(uint3 id : SV_DispatchThreadID)
         const int xx = mirror(x - r + fj, ow);
         precise float column = 0.0;
         for (int fi = 0; fi < taps; ++fi) {
-            precise float product = filters[first + uint(fi)] * operating[base + uint(mirror(y - r + fi, oh) * ow + xx)];
-            column = column + product;
+            ADD_MUL(column, filters[first + uint(fi)], operating[base + uint(mirror(y - r + fi, oh) * ow + xx)]);
         }
-        precise float product = filters[first + uint(fj)] * column;
-        sum = sum + product;
+        ADD_MUL(sum, filters[first + uint(fj)], column);
     }
     precise float difference = operating[base + uint(y * ow + x)] - sum;
     keep[base + uint(y * ow + x)] = difference;

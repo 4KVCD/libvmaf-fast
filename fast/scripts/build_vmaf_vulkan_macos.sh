@@ -16,13 +16,7 @@
 # (as libvmaf's macOS builds, Homebrew's and VideoMetricsLab's, are made).
 # Built without that contraction, VMAF v1's ADM3 differed from libvmaf's in
 # the last bit on some 10-bit frames. SpEED chroma's host code is libvmaf's
-# x86 code instead -- its covariance kernels x86/speed_avx2.c and
-# v1_speed_cov.c's AVX2 sums, their intrinsics in plain C
-# (fast/vulkan/portable/immintrin.h, lane by lane the same operations) -- and
-# is compiled without contraction (-ffp-contract=off), as MSVC compiles it:
-# it gives an x86 CPU's SpEED with AVX2, not libvmaf's on arm64 (its NEON
-# code), which a caller holding the GPU to libvmaf on this machine leaves to
-# libvmaf.
+# own (v1_speed.c includes speed.c), whose rounding mul_add.h fixes.
 #
 #     fast/scripts/build_vmaf_vulkan_macos.sh [OUTPUT_FOLDER]   (default fast/dist/vmaf_vulkan)
 #
@@ -54,9 +48,9 @@ git -C "$work/Vulkan-Headers" -c advice.detachedHead=false checkout --quiet --fo
 
 # Metal has no 64-bit subgroup arithmetic: those sums in 32-bit pieces
 # (shaders/common.slang's wave_sum_u64), the same bits. --moltenvk: MS-SSIM's
-# shaders without NoContraction (build_vmaf_vulkan_shaders.py's
-# MOLTENVK_CONTRACTED).
-python3 "$repository/fast/scripts/build_vmaf_vulkan_shaders.py" --moltenvk "$work/slang/bin/slangc" "$work/build" WAVE_INT64=0
+# and SpEED's shaders without NoContraction (build_vmaf_vulkan_shaders.py's
+# MOLTENVK_CONTRACTED). FUSED: SpEED's sums as libvmaf's arm64 code rounds them.
+python3 "$repository/fast/scripts/build_vmaf_vulkan_shaders.py" --moltenvk "$work/slang/bin/slangc" "$work/build" WAVE_INT64=0 FUSED=1
 
 # The commit it is built from, which vv_version() reports.
 commit="$(git -C "$repository" rev-parse --short=8 HEAD)"
@@ -64,15 +58,20 @@ if [[ -n "$(git -C "$repository" status --porcelain --untracked-files=no)" ]]; t
     commit+="-dirty"
 fi
 
-flags=(-O2 -arch arm64 -mmacosx-version-min="$deployment_target" -fPIC -I "$repository/fast/vulkan/portable")
+flags=(-O2 -arch arm64 -mmacosx-version-min="$deployment_target" -fPIC)
 cd "$repository"
 mkdir -p "$output"
-for file in libvmaf/src/feature/x86/speed_avx2.c fast/vulkan/v1_speed_cov.c fast/vulkan/v1_speed.c; do
-    clang "${flags[@]}" -ffp-contract=off -std=c11 -w -c "$file" -o "$work/build/$(basename "$file" .c).o"
+# SpEED from libvmaf's sources, with what meson would put into config.h. What
+# they need only for a whole libvmaf goes unused (-dead_strip).
+mkdir -p "$work/libvmaf"
+printf '#define ARCH_AARCH64 1\n#define ARCH_X86 0\n' > "$work/libvmaf/config.h"
+for file in fast/vulkan/v1_speed.c libvmaf/src/feature/vif_tools.c libvmaf/src/feature/arm64/speed_neon.c; do
+    clang "${flags[@]}" -std=c11 -w -fvisibility=hidden -I "$work/libvmaf" -I libvmaf/include -I libvmaf/src \
+        -I libvmaf/src/feature -c "$file" -o "$work/build/$(basename "$file" .c).o"
 done
 clang "${flags[@]}" -std=c11 -w -c fast/vulkan/v1_host.c -o "$work/build/v1_host.o"
 clang++ "${flags[@]}" -std=c++17 -w -fvisibility=hidden -DVV_COMMIT="\"$commit\"" -I "$work/build" \
-    -I "$work/Vulkan-Headers/include" fast/vulkan/*.cpp "$work/build"/*.o -shared \
+    -I "$work/Vulkan-Headers/include" fast/vulkan/*.cpp "$work/build"/*.o -shared -Wl,-dead_strip \
     -install_name @rpath/vmaf_vulkan.dylib -Wl,-rpath,@loader_path/../vulkan -o "$output/vmaf_vulkan.dylib"
 codesign --force --sign - "$output/vmaf_vulkan.dylib" 2>/dev/null
 if otool -L "$output/vmaf_vulkan.dylib" | tail -n +2 | awk '{print $1}' | grep -v -E '^(@rpath/|/usr/lib/|/System/Library/)'; then
