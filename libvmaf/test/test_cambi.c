@@ -16,6 +16,7 @@
  *
  */
 
+#include <math.h>
 #include <string.h>
 
 #include "test.h"
@@ -520,6 +521,52 @@ static char *test_quick_select()
     return NULL;
 }
 
+/* upstream's quick_select, one value at a time */
+static void plain_quick_select(float *arr, int n, int k)
+{
+    int left = 0, right = n - 1;
+    while (n != k && left < right) {
+        const float pivot = arr[k];
+        int i = left, j = right;
+        do {
+            while (arr[i] > pivot) i++;
+            while (arr[j] < pivot) j--;
+            if (i <= j) {
+                SWAP_FLOATS(arr[i], arr[j]);
+                i++;
+                j--;
+            }
+        } while (i <= j);
+        if (j < k) left = i;
+        if (k < i) right = j;
+    }
+}
+
+static char *test_quick_select_in_blocks_orders_as_the_plain_one()
+{
+    /* the order decides the last bits of the sum: the whole arrays must be equal */
+    static const int counts[] = { 1, 2, 255, 256, 257, 511, 640, 1000, 5003 };
+    static const unsigned ranges[] = { 1, 2, 7, 1000, 1u << 22 };  /* few values: many equal to the pivot */
+    static float got[5003], want[5003];
+    uint32_t state = 3;
+    for (size_t c = 0; c < sizeof counts / sizeof counts[0]; c++) {
+        for (size_t r = 0; r < sizeof ranges / sizeof ranges[0]; r++) {
+            const int n = counts[c];
+            for (int tenth = 0; tenth <= 10; tenth++) {
+                const int k = tenth == 10 ? n - 1 : n * tenth / 10;
+                for (int i = 0; i < n; i++) {
+                    state = state * 1664525u + 1013904223u;
+                    got[i] = want[i] = (float)((state >> 10) % ranges[r]);
+                }
+                quick_select(got, n, k);
+                plain_quick_select(want, n, k);
+                mu_assert("quick_select orders the values differently", !memcmp(got, want, n * sizeof got[0]));
+            }
+        }
+    }
+    return NULL;
+}
+
 static char *test_average_topk_elements()
 {
     float arr[12] = {11, 10, 9, 8, 7, 6, 1, 2, 3, 4, 5, 0};
@@ -821,33 +868,61 @@ static char *test_simd_preprocessing_is_the_scalar_preprocessing()
     return NULL;
 }
 
-static char *test_simd_topk_sum_is_the_scalar_sum()
+#if ARCH_X86
+/* spatial_pooling_sparse's two versions on n values of which `nonzero` are
+ * above 0, for the top k: the same decision, and the same bits of the mean. */
+static int sparse_pooling_matches(const float *values, int n, int nonzero, int k)
 {
-    /* mostly 0 (as c-values are) and dense, with a length that leaves
-     * values after the groups of 8 */
-    enum { N = 1003 };
-    static float arr[N];
-    uint32_t state = 7;
+    const double topk = (k + 0.5) / n;  /* k of n after the cut to an int */
+    double got = -1.0, want = -1.0;
+    const bool taken = spatial_pooling_sparse(values, topk, n, 1, &want);
+    return taken == (nonzero <= k) &&
+           spatial_pooling_sparse_avx2(values, topk, n, 1, &got) == taken &&
+           !memcmp(&got, &want, sizeof got);
+}
+
+static char *test_avx2_sparse_pooling_is_the_scalar_pooling()
+{
     vmaf_init_cpu();
-    for (int dense = 0; dense < 2; dense++) {
-        for (int i = 0; i < N; i++) {
-            state = state * 1664525u + 1013904223u;
-            const int zero = !dense && (state >> 28) < 13;
-            arr[i] = zero ? 0.0f : (float)(state >> 9) * 1e-5f / (float)(1 + (i % 97));
+    if (!(vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2)) return NULL;
+    /* below 8, every n % 8, and more than the AVX2 code's blocks of 4096 */
+    static const int counts[] = { 1, 2, 7, 8, 9, 18, 27, 36, 45, 54, 63, 4096, 4099, 12301 };
+    static float values[12301];
+    uint32_t state = 7;
+    for (size_t c = 0; c < sizeof counts / sizeof counts[0]; c++) {
+        const int n = counts[c];
+        for (int percent = 0; percent <= 100; percent += 20) {
+            int nonzero = 0;
+            for (int i = 0; i < n; i++) {
+                state = state * 1664525u + 1013904223u;
+                const bool above_0 = (int)((state >> 8) % 100) < percent;
+                state = state * 1664525u + 1013904223u;
+                /* 2^-30 to 2^16 with full mantissas: c-values are 0.5 to
+                 * thousands, the small ones make the order of adding show */
+                const float value = ldexpf(1.0f + (state >> 9) * 0x1p-23f, (int)(state % 46) - 30);
+                values[i] = above_0 ? value : i % 3 ? 0.0f : -0.0f;
+                nonzero += above_0;
+            }
+            for (int k = nonzero - 1; k <= nonzero + 1; k++) {
+                if (k >= 1 && k <= n)
+                    mu_assert("AVX2 sparse pooling differs", sparse_pooling_matches(values, n, nonzero, k));
+            }
         }
-        double got = average_topk_elements(arr, N);
-        vmaf_set_cpu_flags_mask(0);
-        double want = average_topk_elements(arr, N);
-        vmaf_set_cpu_flags_mask(~0u);
-        mu_assert("the SIMD top-k sum differs", !memcmp(&got, &want, sizeof got));
-        got = average_topk_elements(arr, 5);
-        vmaf_set_cpu_flags_mask(0);
-        want = average_topk_elements(arr, 5);
-        vmaf_set_cpu_flags_mask(~0u);
-        mu_assert("the SIMD top-k sum of 5 differs", !memcmp(&got, &want, sizeof got));
+        /* a negative value and NaN, in the vectors and in the tail */
+        static const float bad[] = { -0.5f, NAN };
+        const int places[] = { 0, n - 1 };
+        for (int b = 0; b < 4; b++) {
+            const float kept = values[places[b / 2]];
+            double result;
+            values[places[b / 2]] = bad[b % 2];
+            mu_assert("AVX2 sparse pooling takes a negative value or NaN",
+                      !spatial_pooling_sparse_avx2(values, 1.0, n, 1, &result));
+            values[places[b / 2]] = kept;
+        }
     }
     return NULL;
 }
+#endif
 
 static char *test_validate_image_hbd()
 {
@@ -901,9 +976,12 @@ char *run_tests()
 
     mu_run_test(test_spatial_pooling);
     mu_run_test(test_quick_select);
+    mu_run_test(test_quick_select_in_blocks_orders_as_the_plain_one);
     mu_run_test(test_validate_image_hbd);
     mu_run_test(test_average_topk_elements);
-    mu_run_test(test_simd_topk_sum_is_the_scalar_sum);
+#if ARCH_X86
+    mu_run_test(test_avx2_sparse_pooling_is_the_scalar_pooling);
+#endif
     mu_run_test(test_simd_preprocessing_is_the_scalar_preprocessing);
 
     mu_run_test(test_get_pixels_in_window);

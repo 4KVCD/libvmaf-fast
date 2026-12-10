@@ -118,12 +118,19 @@ typedef void (*VmafComputeDpRow)(uint32_t *dp_curr, const uint32_t *dp_prev,
                                  const uint16_t *deriv, int width, int pad_size, bool deriv_valid);
 typedef void (*VmafComputeMaskRow)(uint16_t *mask_row, const uint32_t *dp_bottom, const uint32_t *dp_top,
                                    int width, int pad_size, uint32_t mask_index);
+typedef bool (*VmafSparsePooling)(const float *c_values, double topk, unsigned width,
+                                  unsigned height, double *result);
 
 void compute_dp_row(uint32_t *dp_curr, const uint32_t *dp_prev,
                     const uint16_t *deriv, int width, int pad_size, bool deriv_valid);
 void compute_mask_row(uint16_t *mask_row, const uint32_t *dp_bottom, const uint32_t *dp_top,
                       int width, int pad_size, uint32_t mask_index);
-#if ARCH_AARCH64
+static bool spatial_pooling_sparse(const float *c_values, double topk, unsigned width,
+                                   unsigned height, double *result);
+#if ARCH_X86
+static bool spatial_pooling_sparse_avx2(const float *c_values, double topk, unsigned width,
+                                        unsigned height, double *result);
+#elif ARCH_AARCH64
 /* calculate_c_values with the NEON kernels (defined after it) */
 static void calculate_c_values_neon(VmafPicture *pic, const VmafPicture *mask_pic,
                                     float *c_values, uint16_t *histograms, uint16_t window_size,
@@ -161,6 +168,7 @@ typedef struct CambiState {
     VmafDecimate decimate_callback;
     VmafComputeDpRow compute_dp_row_callback;
     VmafComputeMaskRow compute_mask_row_callback;
+    VmafSparsePooling sparse_pooling_callback;
     CambiBuffers buffers;
     VmafDictionary *feature_name_dict;
 } CambiState;
@@ -646,6 +654,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     s->decimate_callback = decimate;
     s->compute_dp_row_callback = compute_dp_row;
     s->compute_mask_row_callback = compute_mask_row;
+    s->sparse_pooling_callback = spatial_pooling_sparse;
 
 #if ARCH_X86
     unsigned flags = vmaf_get_cpu_flags();
@@ -656,6 +665,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         s->decimate_callback = decimate_avx2;
         s->compute_dp_row_callback = compute_dp_row_avx2;
         s->compute_mask_row_callback = compute_mask_row_avx2;
+        s->sparse_pooling_callback = spatial_pooling_sparse_avx2;
     }
 #elif ARCH_AARCH64
     if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) {
@@ -1293,20 +1303,51 @@ static void calculate_c_values_neon(VmafPicture *pic, const VmafPicture *mask_pi
 #endif
 
 static double average_topk_elements(const float *arr, int topk_elements) {
-#if ARCH_X86
-    /* libvmaf-fast: the same sum, skipping the 0s (x86/cambi_avx2.c,
-     * arm64/cambi_neon.c) */
-    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2)
-        return cambi_sum_nonzero_avx2(arr, topk_elements) / topk_elements;
-#elif ARCH_AARCH64
-    if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON)
-        return cambi_sum_nonzero_neon(arr, topk_elements) / topk_elements;
-#endif
     double sum = 0;
     for (int i = 0; i < topk_elements; i++)
         sum += arr[i];
 
     return (double)sum / topk_elements;
+}
+
+#define PARTITION_BLOCK 128  /* its offsets fit a byte */
+
+/* libvmaf-fast: the start of quick_select()'s partition of arr[*first..*last], a block
+ * at each end at a time, while two blocks are left. It swaps the same pairs in the same
+ * order as the loop there, which goes on from *first and *last: the n-th value from the
+ * left that is not above the pivot with the n-th from the right that is not below it.
+ * But it lists them without a branch on the values, which the CPU cannot predict. */
+static void partition_blocks(float *arr, int *first, int *last, float pivot) {
+    uint8_t left_offsets[PARTITION_BLOCK], right_offsets[PARTITION_BLOCK];
+    int left_next = 0, left_count = 0;  /* the listed values, [next, count) still to swap */
+    int right_next = 0, right_count = 0;
+    int i = *first, j = *last;
+    while (j - i + 1 >= 2 * PARTITION_BLOCK) {
+        if (left_next == left_count) {
+            left_next = left_count = 0;
+            for (int offset = 0; offset < PARTITION_BLOCK; offset++) {
+                left_offsets[left_count] = (uint8_t)offset;
+                left_count += !(arr[i + offset] > pivot);
+            }
+        }
+        if (right_next == right_count) {
+            right_next = right_count = 0;
+            for (int offset = 0; offset < PARTITION_BLOCK; offset++) {
+                right_offsets[right_count] = (uint8_t)offset;
+                right_count += !(arr[j - offset] < pivot);
+            }
+        }
+        while (left_next < left_count && right_next < right_count) {
+            SWAP_FLOATS(arr[i + left_offsets[left_next]], arr[j - right_offsets[right_next]]);
+            left_next++;
+            right_next++;
+        }
+        if (left_next == left_count) i += PARTITION_BLOCK;
+        if (right_next == right_count) j -= PARTITION_BLOCK;
+    }
+    /* a block with values still to swap: the loop starts at the first of them */
+    *first = left_next < left_count ? i + left_offsets[left_next] : i;
+    *last = right_next < right_count ? j - right_offsets[right_next] : j;
 }
 
 static void quick_select(float *arr, int n, int k) {
@@ -1317,7 +1358,8 @@ static void quick_select(float *arr, int n, int k) {
         float pivot = arr[k];
         int i = left;
         int j = right;
-        do {
+        partition_blocks(arr, &i, &j, pivot);
+        while (i <= j) {
             while (arr[i] > pivot) {
                 i++;
             }
@@ -1329,7 +1371,7 @@ static void quick_select(float *arr, int n, int k) {
                 i++;
                 j--;
             }
-        } while (i <= j);
+        }
         if (j < k) {
             left = i;
         }
@@ -1427,6 +1469,19 @@ static bool spatial_pooling_sparse(const float *c_values, double topk, unsigned 
     return true;
 }
 
+#if ARCH_X86
+/* libvmaf-fast: spatial_pooling_sparse() with AVX2: the same decision and the same bits */
+static bool spatial_pooling_sparse_avx2(const float *c_values, double topk, unsigned width,
+                                        unsigned height, double *result) {
+    int num_elements = height * width;
+    int topk_num_elements = clip(topk * num_elements, 1, num_elements);
+    double sum;
+    if (!cambi_sum_sparse_avx2(c_values, num_elements, topk_num_elements, &sum)) return false;
+    *result = sum / topk_num_elements;
+    return true;
+}
+#endif
+
 static int cambi_score(VmafPicture *pics, uint16_t window_size, double topk,
                        const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
                        CambiBuffers buffers,
@@ -1436,6 +1491,7 @@ static int cambi_score(VmafPicture *pics, uint16_t window_size, double topk,
                        VmafDecimate decimate_callback,
                        VmafComputeDpRow compute_dp_row_callback,
                        VmafComputeMaskRow compute_mask_row_callback,
+                       VmafSparsePooling sparse_pooling_callback,
                        double *score, bool write_heatmaps, FILE *heatmaps_files[],
                        int width, int height, int frame, bool cambi_high_res_speedup) {
 
@@ -1467,7 +1523,7 @@ static int cambi_score(VmafPicture *pics, uint16_t window_size, double topk,
         }
 
         double pooled;
-        if (!spatial_pooling_sparse(buffers.c_values, topk, scaled_width, scaled_height, &pooled))
+        if (!sparse_pooling_callback(buffers.c_values, topk, scaled_width, scaled_height, &pooled))
             pooled = spatial_pooling(buffers.c_values, topk, scaled_width, scaled_height);
         scores_per_scale[scale] = pooled;
     }
@@ -1496,7 +1552,8 @@ static int preprocess_and_extract_cambi(CambiState *s, VmafPicture *pic, double 
     }
     err = cambi_score(s->pics, window_size, topk, num_diffs, s->buffers.tvi_for_diff, s->vlt_luma,
                       s->buffers, s->derivative_callback, s->calc_c_values_callback,
-                      s->filter_mode_callback, s->decimate_callback, s->compute_dp_row_callback, s->compute_mask_row_callback, score,
+                      s->filter_mode_callback, s->decimate_callback, s->compute_dp_row_callback, s->compute_mask_row_callback,
+                      s->sparse_pooling_callback, score,
                       write_heatmaps, s->heatmaps_files, width, height, frame, (bool) s->cambi_high_res_speedup);
 
     if (err) return err;

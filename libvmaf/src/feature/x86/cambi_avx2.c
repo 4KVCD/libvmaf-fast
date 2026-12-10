@@ -448,7 +448,8 @@ void compute_mask_row_avx2(uint16_t *mask_row, const uint32_t *dp_bottom, const 
 
 /* libvmaf-fast: cambi.c's preprocessing rows (the same-size conversions to
  * 10 bits, the validation's maximum, the anti-dithering filter) and the
- * top-k sum, 16 samples (8 floats) at a time with the scalar code's values. */
+ * sparse pooling's sum, 16 samples (8 floats) at a time with the scalar
+ * code's values. */
 
 /* src << shift, 8-bit samples to 16. */
 void cambi_u8_to_10b_row_avx2(const uint8_t *src, uint16_t *dst, int width, int shift)
@@ -530,34 +531,53 @@ void cambi_anti_dither_row_avx2(uint16_t *row, const uint16_t *below, int width)
         row[j] = (row[j] + row[j + 1] + below[j] + below[j + 1]) >> 2;
 }
 
-/* The index of the lowest set bit of m (not 0). */
-static inline int lowest_bit(unsigned m)
-{
-#if defined(_MSC_VER) && !defined(__clang__)
-    unsigned long index;
-    _BitScanForward(&index, m);
-    return (int)index;
-#else
-    return __builtin_ctz(m);
-#endif
-}
+/* How many values cambi_sum_sparse_avx2() adds between two looks at the count:
+ * a multiple of 8. */
+#define SPARSE_SUM_BLOCK 4096
 
-/* The double sum of arr[0..n) in order, as the scalar loop adds it, adding
- * only the values that are not 0: sum + 0.0 is sum for every sum this loop
- * can hold (it starts at +0 and never becomes -0, as only a -0 term could
- * make it), and most c-values are 0. NaN is not 0: it is added. */
-double cambi_sum_nonzero_avx2(const float *arr, int n)
+/* The sum of values[0..n) if none is negative or NaN and at most k are not 0,
+ * else false: cambi.c's spatial_pooling_sparse(). Its eight accumulators are
+ * the lanes of two vectors, so every double is added in the same order and the
+ * sum has the same bits. It gives up after the first block with which more
+ * than k values are not 0, as the count only grows. */
+bool cambi_sum_sparse_avx2(const float *values, int n, int k, double *sum)
 {
-    double sum = 0;
     const __m256 zero = _mm256_setzero_ps();
+    __m256d acc0123 = _mm256_setzero_pd();
+    __m256d acc4567 = _mm256_setzero_pd();
+    const int vector_end = n & ~7;
+    int nonzero = 0;
     int i = 0;
-    for (; i + 8 <= n; i += 8) {
-        const __m256 v = _mm256_loadu_ps(arr + i);
-        unsigned m = (unsigned)_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_NEQ_UQ));
-        for (; m; m &= m - 1)
-            sum += arr[i + lowest_bit(m)];
+    while (i < vector_end) {
+        const int block_end = vector_end - i > SPARSE_SUM_BLOCK ? i + SPARSE_SUM_BLOCK : vector_end;
+        __m256i counts = _mm256_setzero_si256();  /* each lane's values that are not 0 */
+        __m256 bad = zero;                        /* all ones where one was negative or NaN */
+        for (; i < block_end; i += 8) {
+            const __m256 v = _mm256_loadu_ps(values + i);
+            acc0123 = _mm256_add_pd(acc0123, _mm256_cvtps_pd(_mm256_castps256_ps128(v)));
+            acc4567 = _mm256_add_pd(acc4567, _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)));
+            counts = _mm256_sub_epi32(counts, _mm256_castps_si256(_mm256_cmp_ps(v, zero, _CMP_NEQ_UQ)));
+            bad = _mm256_or_ps(bad, _mm256_cmp_ps(v, zero, _CMP_NGE_UQ));
+        }
+        int lanes[8];
+        _mm256_storeu_si256((__m256i *)lanes, counts);
+        for (int lane = 0; lane < 8; lane++)
+            nonzero += lanes[lane];
+        if (_mm256_movemask_ps(bad) || nonzero > k)
+            return false;
     }
-    for (; i < n; i++)
-        sum += arr[i];
-    return sum;
+
+    double acc[8];
+    _mm256_storeu_pd(acc, acc0123);
+    _mm256_storeu_pd(acc + 4, acc4567);
+    for (; i < n; i++) {
+        if (!(values[i] >= 0.0f))
+            return false;
+        acc[0] += values[i];
+        nonzero += values[i] != 0.0f;
+    }
+    if (nonzero > k)
+        return false;
+    *sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    return true;
 }
