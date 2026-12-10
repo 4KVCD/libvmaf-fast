@@ -63,7 +63,7 @@ struct Pass {
     std::vector<VkDescriptorSet> slotSets;
     // Independent of the pass after it (neither writes what the other reads
     // or writes): no barrier between them, so that the GPU runs them together
-    // (but when profiling, which times each).
+    // (but when profiling times each pass).
     bool overlapNext = false;
     // vv_pictures: which of VMAF v1's passes that read the pictures it is,
     // their textures bound and places pushed each frame (PictureRole).

@@ -6,7 +6,7 @@
 //
 // A frame's GPU work recorded into its slot's command buffer (commit), in
 // steps: the frames in, the sums cleared, the passes (VMAF v1's in turns,
-// VMAF v0.6.1's by level, or one after the other when profiling), VMAF v1's
+// VMAF v0.6.1's by level, or one after the other when each is timed), VMAF v1's
 // reference kept, the sums out.
 #include "context.h"
 
@@ -44,7 +44,7 @@ int vv_context::commit(bool score)
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk.vkBeginCommandBuffer(r.cb, &begin);
     // Profiling (vv_profile, VV_GPU_TIME): a timestamp at the start, and one
-    // after each step, once the GPU is done with everything before it.
+    // after each step, or after the last alone (VV_GPU_TIME_PASSES=0).
     profiler.begin(r.cb, slotIndex);
     barrier(vk, r.cb, kCompute | kTransfer, kTransfer);
     record_inputs(r);
@@ -71,7 +71,7 @@ int vv_context::commit(bool score)
                                           score && msSsim.planes ? &msSsim.slotParts[slotIndex].passes : nullptr };
     if (shared && speedSlot)
         speedSlot->chromaFromHost = false;  // the next frame's: from staging unless vv_chroma_staging says
-    const bool inTurns = !profiler.on() && !passLimit;
+    const bool inTurns = !profiler.one_at_a_time() && !passLimit;
     if (v1 && inTurns)
         record_turns(r, lists, moves);
     else if (inTurns)
@@ -265,7 +265,7 @@ void vv_context::record_levels(const Recording &r, const std::vector<Pass> *cons
     }
 }
 
-// Profiling and pass limits (the diagnosis): the passes in their order, each
+// Each pass timed, and pass limits (the diagnosis): the passes in their order, each
 // finished before the next (its timestamp, its buffers).
 void vv_context::record_serial(const Recording &r, const std::vector<Pass> *const lists[6])
 {

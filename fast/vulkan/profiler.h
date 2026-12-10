@@ -6,6 +6,8 @@
 //
 // Profiling (vv_profile, for the speed work; VV_GPU_TIME): the GPU's time per
 // pass, summed by shader, from timestamps around each, and the CPU's per step.
+// A pass then waits for the one before it. VV_GPU_TIME_PASSES=0 times only each
+// pair as a whole, its passes overlapping as they do untimed.
 #pragma once
 
 #include <cstdint>
@@ -33,6 +35,7 @@ public:
     Profiler &operator=(const Profiler &) = delete;
 
     bool on() const { return enabled; }
+    bool one_at_a_time() const { return enabled && passes; }  // each pass timed, so finished before the next
     // Started before the first frame (`frames`: how many were committed), for `slots` frame slots.
     int enable(unsigned frames, size_t slots);
 
@@ -47,12 +50,12 @@ public:
     }
 
     // A frame's timestamps in its slot's command buffer: the first (begin),
-    // then one after each step (stamp), once the GPU is done with everything
-    // before it.
+    // then one after each step (stamp; only the last with `passes` off), each
+    // once the GPU is done with everything before it.
     void begin(VkCommandBuffer commands, size_t slot);
     void stamp(VkCommandBuffer commands, size_t slot, int label)
     {
-        if (!enabled)
+        if (!enabled || (!passes && label != kCopies))  // (kCopies: the pair's end)
             return;
         std::vector<int> &labels = slotLabels[slot];
         if (labels.size() + 1 < kQueriesPerSlot) {
@@ -66,10 +69,11 @@ public:
     // VV_GPU_TIME's report, appended to timeFile: each pair's time on the GPU,
     // from its first timestamp to its last, the time from the first pair's
     // start to the last one's end (the difference: the GPU idle between
-    // pairs), and each step's.
+    // pairs), and each step's (not with `passes` off).
     void write_report(int w, int h) const;
 
     std::string timeFile;  // VV_GPU_TIME's
+    bool passes = true;    // each pass timed (VV_GPU_TIME_PASSES=0: each pair only)
     double gpuNs[kLabels] = {};
     uint64_t gpuCount[kLabels] = {};
     double cpuNs[kCpuSteps] = {};

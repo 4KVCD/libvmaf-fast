@@ -66,6 +66,7 @@ struct Tuning {
     std::string subgroups;         // VV_SUBGROUP="shader=16,shader=8" or "*=16": shaders' SIMD widths
     std::string pipelineStats;     // VV_PIPELINE_STATS=<file>: the driver's compiler's report of each shader
     std::string gpuTimeFile;       // VV_GPU_TIME=<file>: the GPU's times, appended when the context closes
+    bool gpuTimePasses = true;     // VV_GPU_TIME_PASSES=0: each pair's time only, its passes overlapping as untimed
 
     static Tuning read();
 };

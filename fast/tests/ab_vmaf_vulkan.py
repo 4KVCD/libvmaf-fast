@@ -72,6 +72,7 @@ CASES = [
     case("v0_split", route="split", flags=SHARED | 8),
     case("v0_profile", profile=True),
     case("v0_gpu_time", env={"VV_GPU_TIME": "?"}),
+    case("v0_gpu_time_pairs", env={"VV_GPU_TIME": "?", "VV_GPU_TIME_PASSES": "0"}),  # (its report: a line a context)
     # VMAF v1
     case("v1_8", v1=True),
     case("v1_10_staging", v1=True, bits=10, route="staging"),
@@ -119,6 +120,7 @@ CASES = [
     case("v1_all", v1=True, bits=10, cambi=0, speed=True, ciede=True, ms_ssim=3),
     case("v1_profile", v1=True, cambi=0, speed=True, ms_ssim=1, profile=True),
     case("v1_gpu_time", v1=True, cambi=0, env={"VV_GPU_TIME": "?"}),
+    case("v1_gpu_time_pairs", v1=True, cambi=0, env={"VV_GPU_TIME": "?", "VV_GPU_TIME_PASSES": "0"}),
     # The HDR models' conversion (from 960x540 10-bit PQ to 640x360 16-bit)
     case("v1_convert", v1=True, w=640, h=360, bits=16, convert=True, options=V1_OPTIONS + [1.0]),
     case("v1_convert_speed_cambi", v1=True, w=640, h=360, bits=16, convert=True, speed=True, cambi=0),

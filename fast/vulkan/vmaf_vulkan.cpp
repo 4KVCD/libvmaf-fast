@@ -107,6 +107,7 @@ vv::Tuning vv::Tuning::read()
         t.pipelineStats = file;
     if (const char *file = getenv("VV_GPU_TIME"))
         t.gpuTimeFile = file;
+    on("VV_GPU_TIME_PASSES", t.gpuTimePasses);
     return t;
 }
 
@@ -159,6 +160,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     // and its report appended to the file when the context closes (~vv_context).
     if (!tuning.gpuTimeFile.empty()) {
         profiler.timeFile = tuning.gpuTimeFile;
+        profiler.passes = tuning.gpuTimePasses;
         if (int error = profiler.enable(frames, slots.size()))
             return error;
     }
