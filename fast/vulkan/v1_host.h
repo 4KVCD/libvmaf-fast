@@ -49,7 +49,9 @@ typedef struct V1CambiConstants {
 // negative error as init returns it.
 int v1_cambi_constants(const V1CambiOptions *options, unsigned w, unsigned h, V1CambiConstants *out);
 
-// cambi.c's spatial_pooling of a scale's c-values (reordered in place).
+// cambi.c's pooling of a scale's c-values, as cambi_score does it:
+// spatial_pooling_sparse where it applies, else spatial_pooling (reordered in
+// place).
 double v1_cambi_pool(float *c_values, double topk, unsigned width, unsigned height);
 
 // cambi.c's weight_scores_per_scale and extract's MIN with cambi_max_val.
