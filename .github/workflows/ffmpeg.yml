@@ -16,9 +16,8 @@ jobs:
           - os: ubuntu-latest
             CC: gcc
             CXX: g++
-          - os: macos-latest
-            CC: clang
-            CXX: clang++
+          # No macOS: GitHub often has no Mac free and counts that as a failed run. The
+          # fork is built and tested on a Mac by hand.
           - os: windows-latest
             CC: cl
             CXX: cl
