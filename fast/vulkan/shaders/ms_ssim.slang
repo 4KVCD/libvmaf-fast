@@ -162,7 +162,7 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
         const float g0 = kGaussian[0];
         Sum muRef = start(r0 * g0), muDis = start(d0 * g0), refSq = start((r0 * r0) * g0),
             disSq = start((d0 * d0) * g0), both = start((r0 * d0) * g0);
-        for (uint u = 1; u < 11; ++u) {
+        [ForceUnroll] for (uint u = 1; u < 11; ++u) {
             const float r = gRef[row * SPAN + column + u], d = gDis[row * SPAN + column + u];
             const float g = kGaussian[u];
             muRef.add(r * g);
@@ -184,9 +184,9 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
     [unroll] for (uint p = 0; p < PLACES; ++p) {
         const uint row = inGroup.y + p * TILE;
         float maps[5];
-        for (uint m = 0; m < 5; ++m) {
+        [ForceUnroll] for (uint m = 0; m < 5; ++m) {
             Sum down = start(gAcross[m][row * TILE + inGroup.x] * kGaussian[0]);
-            for (uint v = 1; v < 11; ++v)
+            [ForceUnroll] for (uint v = 1; v < 11; ++v)
                 down.add(gAcross[m][(row + v) * TILE + inGroup.x] * kGaussian[v]);
             maps[m] = down.value();
         }
@@ -209,7 +209,7 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
             const float s = (clamped + C3) / (rootProduct + C3);
             units(c, placeHigh[1], placeLow[1]);
             units(s, placeHigh[2], placeLow[2]);
-            for (uint t = 0; t < 3; ++t) {
+            [ForceUnroll] for (uint t = 0; t < 3; ++t) {
                 high[t] += placeHigh[t];
                 low[t] += placeLow[t];
             }
@@ -282,12 +282,12 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
         return;
     const uint corner = 2 * inGroup.y * SPAN + 2 * inGroup.x;
     Sum ref = start(gRef[corner] * kLowPass[0]), dis = start(gDis[corner] * kLowPass[0]);
-    for (uint u = 1; u < 9; ++u) {  // the first row's other taps
+    [ForceUnroll] for (uint u = 1; u < 9; ++u) {  // the first row's other taps
         ref.add(gRef[corner + u] * kLowPass[u]);
         dis.add(gDis[corner + u] * kLowPass[u]);
     }
-    for (uint v = 1; v < 9; ++v) {
-        for (uint u = 0; u < 9; ++u) {
+    [ForceUnroll] for (uint v = 1; v < 9; ++v) {
+        [ForceUnroll] for (uint u = 0; u < 9; ++u) {
             const uint at = corner + v * SPAN + u;
             ref.add(gRef[at] * kLowPass[v * 9 + u]);
             dis.add(gDis[at] * kLowPass[v * 9 + u]);
