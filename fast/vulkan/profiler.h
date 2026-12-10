@@ -84,6 +84,9 @@ private:
     bool enabled = false;
     VkQueryPool pool = VK_NULL_HANDLE;
     double timestampNs = 1.0;
+    // The timer's valid bits: an Intel GPU's 36 start again from 0 about once an hour.
+    uint64_t timestampMask = ~0ull;
+    double nanoseconds(uint64_t from, uint64_t to) const { return (double)((to - from) & timestampMask) * timestampNs; }
     std::vector<std::vector<int>> slotLabels;  // per slot: what each interval between its timestamps was
     double pairNs = 0;
     unsigned pairs = 0;
