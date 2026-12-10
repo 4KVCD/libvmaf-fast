@@ -254,7 +254,9 @@ int VulkanDevice::open(const DeviceRequest &request)
                                                                                         "vkImportSemaphoreWin32HandleKHR");
         createSemaphore = (PFN_vkCreateSemaphore)api->vkGetDeviceProcAddr(device, "vkCreateSemaphore");
         destroySemaphore = (PFN_vkDestroySemaphore)api->vkGetDeviceProcAddr(device, "vkDestroySemaphore");
-        waitSemaphores = (PFN_vkWaitSemaphores)api->vkGetDeviceProcAddr(device, "vkWaitSemaphores");
+        // (the extension's name, which it turns on: on a 1.1 instance a driver
+        // may answer NULL to the 1.2 core name, as AMD's does)
+        waitSemaphores = (PFN_vkWaitSemaphores)api->vkGetDeviceProcAddr(device, "vkWaitSemaphoresKHR");
         timelines = importSemaphore && createSemaphore && destroySemaphore && waitSemaphores;
     }
     vk.vkGetDeviceQueue(device, queueFamily, 0, &queue);
