@@ -34,7 +34,10 @@ enum {
     // MS-SSIM (vv_v1_ms_ssim), [plane][scale][l, c, s]: the places' terms in
     // units of 2^-32, signed (s may be negative: two's complement)
     kSlotMsSsim = kSlotCiede + 1,
-    kSlots = kSlotMsSsim + 3 * 5 * 3
+    // CAMBI's, per scale: its c-values in units of 2^-24 added up by position
+    // (8 lanes), as cambi.c's spatial_pooling_sparse adds them
+    kSlotCambiLanes = kSlotMsSsim + 3 * 5 * 3,
+    kSlots = kSlotCambiLanes + V1_CAMBI_SCALES * 8
 };
 enum { kMsSsimScales = 5 };
 

@@ -20,7 +20,8 @@
 //   CVALUES_SLIDE  the same, the counts kept as the CPU keeps them
 //   HIST      a level of the radix select of spatial_pooling's top k: the
 //             c-values' bits are ordered as the floats are (all >= 0); the
-//             five scales in one dispatch (as SELECT and SUM)
+//             five scales in one dispatch (as SELECT and SUM); level 0 adds
+//             the values up too, by lane (LANES)
 //   SELECT    the bin the k-th largest value is in, at that level (and the
 //             level's bins back to 0 for the next frame)
 //   SUM       the values above the k-th largest, exactly: each nonzero
@@ -33,15 +34,24 @@
 
 // The radix select's state (HIST, SELECT, SUM), in words: per scale the
 // prefix and what is left of k (2 * scale); the zero c-values (10 +
-// scale); level 0's sum of the nonzero ones, in
-// units of 2^-24 (a 64-bit sum, slot 8 + scale of acc_add64) and whether one
-// was out of its range (26 + scale); and whether the select is done (31 +
-// scale): when level 0 finds the k-th largest among the zeros -- most
-// c-values are 0 at high resolutions -- it is 0, the sum above it level 0's,
-// and the other levels and SUM have nothing left to do.
-#define STATE_SUM 8         // acc_add64's slot
+// scale); whether a nonzero one was not a whole number of 2^-24 units (26 +
+// scale); and whether the select is done (31 + scale): when level 0 finds the
+// k-th largest among the zeros -- most c-values are 0 at high resolutions --
+// it is 0, the sum above it all of them (level 0's lanes, LANES), and the
+// other levels and SUM have nothing left to do.
 #define STATE_INEXACT 26
 #define STATE_DONE 31
+
+// A scale's flags (its 4th slot in acc): a value not a whole number of units
+// (HIST, SUM), pooled on the CPU (ARGS: KEEP copies its c-values), at most k
+// values nonzero (SELECT), and scored from its lanes (ARGS).
+//   LANES     the scale's c-values in units of 2^-24 summed by position, 8
+//             slots a scale (HIST level 0): spatial_pooling_sparse's eight
+//             accumulators, each exact in a double below 2^53 units
+#define FLAG_INEXACT 1u
+#define FLAG_KEEP 2u
+#define FLAG_SPARSE 4u
+#define FLAG_LANES 8u
 
 // A scale's filtered image (FRONT, MODE; CVALUES read it) holds a word a
 // pixel: its value (10 bits; up to 17 from invalid 16-bit samples, whose
@@ -522,7 +532,8 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
 #if STAGE == 8
 [[vk::binding(5, 0)]] RWStructuredBuffer<uint> hist;    // every scale's and level's bins
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint> state;   // (above)
-// pc: level, n[5], groups[5]
+[[vk::binding(7, 0)]] RWStructuredBuffer<uint> acc;     // level 0: the lanes (LANES)
+// pc: level, n[5], groups[5], the first scale's first lane's slot (8 a scale)
 #else
 [[vk::binding(5, 0)]] StructuredBuffer<uint> state;     // (above)
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint> acc;
@@ -542,6 +553,7 @@ uint c_value(uint scale, uint i)
 
 #if STAGE == 8
 groupshared uint gHist[4096];
+groupshared uint64_t gLane[256];
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -555,7 +567,13 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     const uint prefix = state[scale * 2];
     const uint stride = pc[6 + scale] * 256, n = pc[1 + scale];
-    uint64_t sum = 0;  // level 0: the nonzero values', as SUM adds them
+    // Level 0 also adds the values up in units of 2^-24 by lane, as upstream
+    // cambi.c's spatial_pooling_sparse does in doubles: value i in lane i & 7,
+    // but the last n % 8 in lane 0. The stride is a multiple of 8, so a
+    // thread's values are all in lane local & 7 (its own sum), but those last
+    // ones, added to lane 0 at once.
+    const uint whole = n & ~7u;
+    uint64_t sum = 0;
     bool inexact = false;
     for (uint i = group.x * 256 + local; i < n; i += stride) {
         const uint bits = c_value(scale, i);
@@ -566,10 +584,15 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         if (level == 0) {
             bin = bits >> 20;
             const uint e = bits >> 23;
-            if (e >= 126 && e < 142)
-                sum += uint64_t((bits & 0x7FFFFFu) | 0x800000u) << (e - 126);
-            else
+            if (e >= 126 && e < 142) {
+                const uint64_t units = uint64_t((bits & 0x7FFFFFu) | 0x800000u) << (e - 126);
+                if (i < whole)
+                    sum += units;
+                else
+                    acc_add64(acc, pc[11] + scale * 8, units);
+            } else {
                 inexact = true;
+            }
         } else if (level == 1) {
             if ((bits >> 20) != prefix) continue;
             bin = (bits >> 8) & 0xFFFu;
@@ -579,9 +602,14 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         }
         InterlockedAdd(gHist[bin], 1u);
     }
-    if (level == 0) {
-        const uint64_t total = WaveActiveSum(sum);
-        if (WaveIsFirstLane() && total != 0) acc_add64(state, STATE_SUM + scale, total);
+    if (level == 0) {  // the lanes: the threads' sums, those of lane l in gLane[l] after 128..8
+        gLane[local] = sum;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint step = 128; step >= 8; step >>= 1) {
+            if (local < step) gLane[local] += gLane[local + step];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (local < 8 && gLane[local] != 0) acc_add64(acc, pc[11] + scale * 8 + local, gLane[local]);
         if (WaveActiveAnyTrue(inexact) && WaveIsFirstLane()) InterlockedOr(state[STATE_INEXACT + scale], 1u);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -643,9 +671,11 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> state;   // prefix, remaining
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> acc;
 // pc: level, k[5], the first scale's slot (sum, threshold, remaining,
-// inexact: 4 a scale), n[5] (the scales' c-values). The zero c-values, which
-// HIST does not count, are n less the rest (level 0, kept in state[10 +
-// scale]), and are bin 0's at every level whose prefix is 0.
+// inexact: 4 a scale), n[5] (the scales' c-values), the first scale's first
+// lane's slot (8 a scale). The zero c-values, which HIST does not count, are
+// n less the rest (level 0, kept in state[10 + scale]), and are bin 0's at
+// every level whose prefix is 0. Level 0 also marks a scale sparse (FLAG_SPARSE)
+// when at most k of its values are nonzero, as spatial_pooling_sparse asks.
 
 groupshared uint gScan[256];
 
@@ -705,8 +735,16 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         left = remaining - scanned;
         write = true;
     }
-    if (level == 0 && local == 255)
+    if (level == 0 && local == 255) {
         state[zerosAt] = zeros;
+        // Sparse (the nonzero values, HIST's count, at most k: all of them in
+        // the top k, so one level 0 could not add up makes it inexact, as SUM
+        // or the threshold would; the select done at level 0 is sparse too).
+        if (gScan[255] <= pc[1 + scale])
+            InterlockedOr(acc[2 * (pc[6] + scale * 4 + 3)],
+                          FLAG_SPARSE | (state[STATE_INEXACT + scale] != 0 ? FLAG_INEXACT : 0u));
+        state[STATE_INEXACT + scale] = 0;  // for the next frame
+    }
     if (write) {
         const uint next = level == 0 ? chosen : (prefix << (level < 2 ? 12u : 8u)) | chosen;
         state[at] = next;
@@ -715,20 +753,24 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         if (level == 0) {
             // Among the zeros (bin 0 holds no other value: a nonzero c-value
             // is at least 0.5): the k-th largest is 0, and level 0 has added
-            // up the values above it, as SUM would.
+            // up the values above it, as SUM would: its lanes' total (inexact
+            // too when a lane is 2^53 units or more, whose total could wrap).
             const bool zero = chosen == 0;
             state[STATE_DONE + scale] = zero ? 1u : 0u;
             if (zero) {
                 acc[2 * (slot + 1)] = 0;
                 acc[2 * (slot + 2)] = left;
-                const uint64_t sum = uint64_t(state[2 * (STATE_SUM + scale)])
-                                     | (uint64_t(state[2 * (STATE_SUM + scale) + 1]) << 32);
+                uint64_t sum = 0;
+                bool large = false;
+                for (uint lane = 0; lane < 8; ++lane) {
+                    const uint at = pc[12] + scale * 8 + lane;
+                    const uint64_t units = uint64_t(acc[2 * at]) | (uint64_t(acc[2 * at + 1]) << 32);
+                    sum += units;
+                    large = large || units >= (1ull << 53);
+                }
                 if (sum != 0) acc_add64(acc, slot, sum);
-                if (state[STATE_INEXACT + scale] != 0) InterlockedOr(acc[2 * (slot + 3)], 1u);
+                if (large) InterlockedOr(acc[2 * (slot + 3)], FLAG_INEXACT);
             }
-            state[2 * (STATE_SUM + scale)] = 0;  // for the next frame
-            state[2 * (STATE_SUM + scale) + 1] = 0;
-            state[STATE_INEXACT + scale] = 0;
         }
         if (level == 2) {
             acc[2 * (slot + 1)] = next;  // the k-th largest value's bits
@@ -741,14 +783,16 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
 #endif
 
 #if STAGE == 11  // ARGS
-// Which scales spatial_pooling pools on the CPU (v1_host): those whose top k
-// is not exact in a double -- a c-value not a whole number of 2^-24, or a
-// sum of 2^53 units or more -- (or every scale, `force`, for the tests).
-// Writes their KEEP passes' dispatch sizes, 0 for the others, and marks
-// them (bit 1 of the scale's inexact slot).
+// How each scale is pooled. From its lanes, as spatial_pooling_sparse adds
+// them (FLAG_LANES), where that applies and its eight sums are exact: at
+// most k values nonzero, all whole numbers of 2^-24, each lane below 2^53
+// units. Else from the top k's sum, where it is exact in a double (a whole
+// number of units below 2^53). Else on the CPU (v1_host; FLAG_KEEP), as every
+// scale with `force`, for the tests: their KEEP passes' dispatch sizes here,
+// 0 for the others.
 [[vk::binding(0, 0)]] RWStructuredBuffer<uint> acc;
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> args;
-// pc: force, slotBase, groups[0..4]
+// pc: force, slotBase, groups[0..4], the first scale's first lane's slot
 
 bool units(uint bits, out uint64_t value)
 {
@@ -768,13 +812,18 @@ void main()
         const uint slot = pc[1] + scale * 4;
         const uint64_t sum = uint64_t(acc[2 * slot]) | (uint64_t(acc[2 * slot + 1]) << 32);
         const uint64_t remaining = uint64_t(acc[2 * (slot + 2)]);
+        const uint flags = acc[2 * (slot + 3)];
+        bool lanes = (flags & (FLAG_SPARSE | FLAG_INEXACT)) == FLAG_SPARSE;
+        for (uint lane = 0; lane < 8 && lanes; ++lane)
+            lanes = acc[2 * (pc[7] + scale * 8 + lane) + 1] < (1u << 21);  // (below 2^53)
         uint64_t threshold;
-        bool need = pc[0] != 0 || (acc[2 * (slot + 3)] & 1u) != 0 || !units(acc[2 * (slot + 1)], threshold);
-        if (!need) need = sum + remaining * threshold >= (1ull << 53);
+        bool exact = (flags & FLAG_INEXACT) == 0 && units(acc[2 * (slot + 1)], threshold);
+        if (exact) exact = sum + remaining * threshold < (1ull << 53);
+        const bool need = pc[0] != 0 || !(lanes || exact);
         args[3 * scale] = need ? pc[2 + scale] : 0u;
         args[3 * scale + 1] = 1;
         args[3 * scale + 2] = 1;
-        if (need) acc[2 * (slot + 3)] |= 2u;
+        acc[2 * (slot + 3)] = flags | (need ? FLAG_KEEP : lanes ? FLAG_LANES : 0u);
     }
 }
 

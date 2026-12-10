@@ -180,15 +180,17 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     }
     for (uint32_t level = 0; level < 3 && !error; ++level) {
         sizes[0] = level;
+        sizes[11] = (uint32_t)kSlotCambiLanes;  // (level 0's lanes)
         error = builder.add(scored, kShader_cambi_hist, { &cambiC[0], &cambiC[1], &cambiC[2], &cambiC[3], &cambiC[4],
-                            &cambiHist, &cambiState }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
+                            &cambiHist, &cambiState, &acc }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
         if (!error) {
-            uint32_t select[12] = { level };
+            uint32_t select[13] = { level };
             for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
                 select[1 + scale] = (uint32_t)c.topk_elements[scale];
                 select[7 + scale] = sizes[1 + scale];  // the scale's c-values
             }
             select[6] = (uint32_t)kSlotCambi;
+            select[12] = (uint32_t)kSlotCambiLanes;
             error = builder.add(scored, kShader_cambi_select, { &cambiHist, &cambiState, &acc }, select, sizeof select,
                                 1, V1_CAMBI_SCALES);
         }
@@ -199,9 +201,10 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
                             &cambiState, &acc }, sizes, sizeof sizes, mostGroups, V1_CAMBI_SCALES);
     }
     if (!error) {
-        uint32_t constants[7] = { cambiPoolOnCpu ? 1u : 0u, (uint32_t)kSlotCambi };
+        uint32_t constants[8] = { cambiPoolOnCpu ? 1u : 0u, (uint32_t)kSlotCambi };
         for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale)
             constants[2 + scale] = groups(c.scale_w[scale] * c.scale_h[scale], 256);
+        constants[7] = (uint32_t)kSlotCambiLanes;
         error = builder.add(scored, kShader_cambi_args, { &acc, &cambiArgs }, constants, sizeof constants, 1, 1);
     }
     for (SlotPart &part : slotParts) {
@@ -265,6 +268,18 @@ int CambiFeature::score(const uint64_t *sums, const double *pooled, unsigned poo
             continue;
         }
         const uint64_t *s = &sums[kSlotCambi + scale * 4];
+        if (s[3] & 8) {  // from its lanes (shaders/cambi.slang's FLAG_LANES): as spatial_pooling_sparse adds them
+            const uint64_t *lanes = &sums[kSlotCambiLanes + scale * 8];
+            double a[8];
+            for (int lane = 0; lane < 8; ++lane) {
+                if (lanes[lane] >= (1ull << 53))
+                    return -6;
+                a[lane] = (double)lanes[lane] * (1.0 / 16777216.0);  // (exact)
+            }
+            const double sum = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+            scores[scale] = sum / c.topk_elements[scale];
+            continue;
+        }
         uint64_t threshold;
         const bool exact = (s[3] & 1) == 0 && cambi_units((uint32_t)s[1], threshold);
         const uint64_t total = exact ? s[0] + s[2] * threshold : 0;
