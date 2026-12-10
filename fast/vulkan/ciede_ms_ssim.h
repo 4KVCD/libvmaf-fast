@@ -48,18 +48,15 @@ struct CiedeFeature {
 
 // MS-SSIM (vv_v1_ms_ssim, shaders/ms_ssim.slang) of the luma (planes 1) or of
 // Y, Cb and Cr (3: the chroma from the planes CIEDE2000 reads), five scales a
-// plane. A slot's msSsimScales holds scales 1 to 4 of each plane's two
-// pictures, the reference's at msSsimScaleAt[plane][scale - 1][0] (floats),
-// the distorted's at [1].
+// plane. msSsimScales holds scales 1 to 4 of each plane's two pictures, the
+// reference's at msSsimScaleAt[plane][scale - 1][0] (floats), the distorted's
+// at [1]: the frame's the GPU works on, which waits for the one before (commit).
 struct MsSsimFeature {
     int planes = 0;
     uint32_t msSsimScaleAt[3][kMsSsimScales - 1][2] = {};
     uint32_t msSsimSize[3][kMsSsimScales][2] = {};  // each plane's scales' w and h
-    struct SlotPart {
-        Buffer msSsimScales;
-        std::vector<Pass> passes;
-    };
-    std::vector<SlotPart> slotParts;  // a slot each
+    Buffer msSsimScales;
+    std::vector<std::vector<Pass>> slotPasses;  // a slot each
 
     // Whether a w x h picture's planes (1 or 3) take MS-SSIM's five scales.
     static bool fits(int w, int h, int planes);

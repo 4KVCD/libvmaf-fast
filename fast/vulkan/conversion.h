@@ -19,7 +19,7 @@ namespace vv {
 // The HDR models' picture conversion on the GPU (vv_v1_convert, shaders/
 // convert.slang): the source pictures go in, and the context's size at 16
 // bits comes out where the features read it -- the luma in picRef and
-// picDis, the chroma in the slot's speedChroma (or convertChroma, which
+// picDis, the chroma in SpEED's speedChroma (or convertChroma, which
 // nothing reads, without SpEED). Per side (0 the reference, 1 the
 // distorted): its plan (libvmaf's vmaf_picture_convert_gpu_plan) followed
 // by where each of the plan's buffers is for each slot (convert.slang's
@@ -29,23 +29,23 @@ struct Conversion {
     struct ConvertSide {
         std::vector<uint32_t> words;
         uint32_t planeW[3] = {}, planeH[3] = {};
-        uint32_t planeOffset[3] = {};  // the source planes' bytes into a slot's part of convertSource
+        uint32_t planeOffset[3] = {};  // the source planes' bytes into convertSource, or into a slot's part of it
         uint32_t placesAt = 0, placesWords = 0;  // slot k's places: words placesAt + k * placesWords on
         Buffer tables, scratch;
         std::vector<Pass> passes;
     };
     ConvertSide convertSides[2];
     bool on = false;
-    // The source pictures, both sides' planes, for each slot at k *
-    // convertSourceBytes (host-visible, written by vv_submit_v1; in a shared
-    // context the GPU's own, copied from the shared buffers). One buffer,
+    // The source pictures, both sides' planes: in a shared context once, the
+    // GPU's own, copied from the shared buffers; else for each slot at k *
+    // convertSourceBytes (host-visible, written by vv_submit_v1). One buffer,
     // not one a slot: a slot is picked by its places, so that a pass needs no
     // descriptor set a slot.
     Buffer convertSource;
     uint32_t convertSourceBytes = 0;
     Buffer convertChroma;
 
-    // A side's planes' bytes in a slot's part of convertSource (they follow
+    // A side's planes' bytes in convertSource (they follow
     // one another: the reference's, then the distorted's).
     uint32_t convert_side_bytes(int side) const
     {
@@ -68,8 +68,8 @@ struct Conversion {
     template <typename Stamp>
     void record(const DeviceApi &vk, const Pipelines &pipelines, VkCommandBuffer cb, size_t slotIndex, unsigned sides,
                 Stamp stamp) const;
-    // A side's source picture into a slot's part of convertSource (or memory
-    // laid out as one) at `base`, rows packed.
+    // A side's source picture, rows packed, to `base`: convertSource's first
+    // byte, or memory laid out as convertSource.
     void write_source(uint8_t *base, int side, const uint16_t *const planes[3], const ptrdiff_t strides[3]) const;
 
 private:

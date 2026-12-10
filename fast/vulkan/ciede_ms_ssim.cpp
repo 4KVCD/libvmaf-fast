@@ -125,12 +125,11 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
     const auto ssimShader = tall ? (wide ? kShader_ms_ssim_tall_16 : kShader_ms_ssim_tall_8)
                                 : (wide ? kShader_ms_ssim_16 : kShader_ms_ssim_8);
     const uint32_t ssimRows = tall ? 32 : 16;
-    slotParts.resize(env.slots.size());
+    if (int error = env.gpu.create_buffer(msSsimScales, (VkDeviceSize)floats * sizeof(float), Memory::device))
+        return error;
+    slotPasses.resize(env.slots.size());
     for (size_t i = 0; i < env.slots.size(); ++i) {
         Slot &slot = env.slots[i];
-        SlotPart &part = slotParts[i];
-        if (int error = env.gpu.create_buffer(part.msSsimScales, (VkDeviceSize)floats * sizeof(float), Memory::device))
-            return error;
         for (int scale = 0; scale < kMsSsimScales; ++scale) {
             for (int plane = 0; plane < planes; ++plane) {
                 // Scale 0: the luma where CIEDE2000 reads it, or the chroma
@@ -152,23 +151,23 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
                                           (uint32_t)(kSlotMsSsim + (plane * kMsSsimScales + scale) * 3),
                                           constantBits[0], constantBits[1], constantBits[2],
                                           scale + 1 == kMsSsimScales ? 1u : 0u };  // (l: the last scale's only)
-                if (int error = env.builder.add(part.passes, ssimShader,
-                                            { ref, dis, &part.msSsimScales, &env.acc }, ssim, sizeof ssim,
+                if (int error = env.builder.add(slotPasses[i], ssimShader,
+                                            { ref, dis, &msSsimScales, &env.acc }, ssim, sizeof ssim,
                                             groups(sw - 10, 16), groups(sh - 10, ssimRows)))
                     return error;
-                part.passes.back().overlapNext = true;
+                slotPasses[i].back().overlapNext = true;
                 if (scale + 1 == kMsSsimScales)
                     continue;
                 const uint32_t nw = msSsimSize[plane][scale + 1][0], nh = msSsimSize[plane][scale + 1][1];
                 const uint32_t next[] = { sw, sh, scale ? 1u : 0u, stride, refFirst, disFirst, (uint32_t)bpc, refAt, disAt,
                                           msSsimScaleAt[plane][scale][0], msSsimScaleAt[plane][scale][1] };
-                if (int error = env.builder.add(part.passes, wide ? kShader_ms_ssim_next_16 : kShader_ms_ssim_next_8,
-                                            { ref, dis, &part.msSsimScales, &env.acc }, next, sizeof next,
+                if (int error = env.builder.add(slotPasses[i], wide ? kShader_ms_ssim_next_16 : kShader_ms_ssim_next_8,
+                                            { ref, dis, &msSsimScales, &env.acc }, next, sizeof next,
                                             groups(nw, 16), groups(nh, 16)))
                     return error;
-                part.passes.back().overlapNext = true;
+                slotPasses[i].back().overlapNext = true;
             }
-            part.passes.back().overlapNext = false;  // the turn's end: the next scale waits for this one
+            slotPasses[i].back().overlapNext = false;  // the turn's end: the next scale waits for this one
         }
     }
     if (int compiled = env.compile())  // the passes added here

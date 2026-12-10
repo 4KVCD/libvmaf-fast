@@ -437,8 +437,9 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
             const uint32_t *record = c.words.data() + c.words[VMAF_GPU_PLAN_H_BUFFERS] + b * VMAF_GPU_PLAN_BUFFER_WORDS;
             const uint32_t plane = record[VMAF_GPU_PLAN_B_PLANE];
             switch (record[VMAF_GPU_PLAN_B_KIND]) {
-            case VMAF_GPU_PLAN_SOURCE:  // in slot k's part of convertSource (16-bit samples)
-                places.insert(places.end(), { 0u, (uint32_t)((k * convertSourceBytes + c.planeOffset[plane]) / 2), 0u });
+            case VMAF_GPU_PLAN_SOURCE:  // in convertSource (16-bit samples), slot k's part where it has parts
+                places.insert(places.end(),
+                              { 0u, (uint32_t)(((env.shared ? 0 : k) * convertSourceBytes + c.planeOffset[plane]) / 2), 0u });
                 break;
             case VMAF_GPU_PLAN_SCRATCH:  // the side's own, the same for every slot: commit's first two barriers
                                          // (compute -> transfer -> compute) order it after the last frame's passes
@@ -466,7 +467,7 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
             }
         }
     }
-    if (scratchWords >= (1ull << 30) || (uint64_t)slots.size() * convertSourceBytes >= (1ull << 32))
+    if (scratchWords >= (1ull << 30) || (env.shared ? 1 : (uint64_t)slots.size()) * convertSourceBytes >= (1ull << 32))
         return fail(-3, "the conversion's pictures are too large");
     c.placesAt = (uint32_t)c.words.size();
     c.placesWords = 3 * (buffers + rooms);
@@ -552,7 +553,7 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
                                     second ? groups((int)outW, (int)kTile) : groups((int)(outW + 1) / 2, 16),
                                     second ? groups((int)outH, (int)kTile) : groups((int)outH, 8)))
             return error;
-        // SpEED's chroma is the slot's own: a set a slot for a step that writes it.
+        // SpEED's chroma is the slot's own (not in a shared context): a set a slot for a step that writes it.
         bool writesChroma = false;
         for (uint32_t p = 0; p < plan[at + VMAF_GPU_PLAN_S_PLANES]; ++p) {
             if (plan[at + VMAF_GPU_PLAN_S_OUT + p] >= buffers)
@@ -561,7 +562,7 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
                                   + plan[at + VMAF_GPU_PLAN_S_OUT + p] * VMAF_GPU_PLAN_BUFFER_WORDS;
             writesChroma = writesChroma || (out[VMAF_GPU_PLAN_B_KIND] == VMAF_GPU_PLAN_TARGET && out[VMAF_GPU_PLAN_B_PLANE]);
         }
-        if (speed.on && writesChroma) {
+        if (speed.on && !env.shared && writesChroma) {
             if (int error = builder.per_slot(c.passes, slots, [&](Slot &slot) {
                     Buffer &chroma = speed.slotParts[(size_t)(&slot - slots.data())].speedChroma;
                     return std::vector<Bound>{ &c.tables, &convertSource, &c.scratch, luma, &chroma };
@@ -582,8 +583,8 @@ int Conversion::enable(const BuildEnv &env, const uint32_t *const plans[2], cons
         if (int error = load_plan(side, plans[side], words[side], w, h))
             return error;
     }
-    // Both sides' source planes in each slot's part of convertSource, rows
-    // packed, each plane starting on a word.
+    // Both sides' source planes in convertSource (or each slot's part of it),
+    // rows packed, each plane starting on a word.
     convertSourceBytes = 0;
     for (ConvertSide &c : convertSides) {
         for (int p = 0; p < 3; ++p) {
@@ -596,12 +597,13 @@ int Conversion::enable(const BuildEnv &env, const uint32_t *const plans[2], cons
         // (vv_convert_source), which it imported when the context was made:
         // they must hold them, and stay as they are. commit copies them into
         // convertSource on the GPU (4K, both sides: 37 MB, tens of
-        // microseconds), which stays in the GPU's memory.
+        // microseconds), which stays in the GPU's memory: one for every slot, as
+        // a frame's work waits for the one before's (commit).
         for (int side = 0; side < 2; ++side) {
             if (shared_source_offset(side, env.split) + convert_side_bytes(side) > slots[0].staging.size)
                 return fail(-3, "the conversion's source pictures do not fit the shared buffers");
         }
-        if (int error = gpu.create_buffer(convertSource, (VkDeviceSize)slots.size() * convertSourceBytes, Memory::device))
+        if (int error = gpu.create_buffer(convertSource, convertSourceBytes, Memory::device))
             return error;
     } else {
         if (int error = gpu.create_buffer(convertSource, (VkDeviceSize)slots.size() * convertSourceBytes, Memory::upload))

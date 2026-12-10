@@ -506,7 +506,7 @@ int vv_context::test_convert(int side, const uint16_t *const planes[3], const pt
             return error;
     }
     // In a shared context convertSource is the GPU's own: the picture goes
-    // through host memory of its own, copied into slot 0's part.
+    // through host memory of its own.
     ScopedBuffer upload(gpu);
     if (!conversion.convertSource.mapped) {
         if (int error = upload.create(conversion.convertSourceBytes, Memory::upload))

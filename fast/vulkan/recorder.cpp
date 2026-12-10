@@ -46,6 +46,13 @@ int vv_context::commit(bool score)
     // Profiling (vv_profile, VV_GPU_TIME): a timestamp at the start, and one
     // after each step, or after the last alone (VV_GPU_TIME_PASSES=0).
     profiler.begin(r.cb, slotIndex);
+    // A frame waits for the one before, on every GPU: both are submitted to the
+    // device's one queue, in order, and a barrier also covers the stages it
+    // names of what was submitted before. This one lets the copies below wait
+    // for the earlier frames' passes and copies, the next one the passes for
+    // those copies, and so, through kTransfer in both, for the earlier frames'
+    // passes too. So what only the GPU writes and reads within a frame
+    // (MS-SSIM's scales, the conversion's buffers) exists once, not once a slot.
     barrier(vk, r.cb, kCompute | kTransfer, kTransfer);
     record_inputs(r);
     clear_sums(r);
@@ -68,7 +75,7 @@ int vv_context::commit(bool score)
                                                                     : &speedSlot->speedPasses)
                                                              : nullptr,
                                           score && ciede.on ? &ciede.slotPasses[slotIndex] : nullptr,
-                                          score && msSsim.planes ? &msSsim.slotParts[slotIndex].passes : nullptr };
+                                          score && msSsim.planes ? &msSsim.slotPasses[slotIndex] : nullptr };
     if (shared && speedSlot)
         speedSlot->chromaFromHost = false;  // the next frame's: from staging unless vv_chroma_staging says
     const bool inTurns = !profiler.one_at_a_time() && !passLimit;
@@ -112,11 +119,10 @@ void vv_context::record_inputs(const Recording &r)
         }
     } else if (shared && conversion.on) {
         // The source pictures the decoder wrote into the shared buffers
-        // (vv_convert_source), into the slot's part of convertSource.
+        // (vv_convert_source), into convertSource.
         for (int side = 0; side < (r.score ? 2 : 1); ++side) {
             const VkBufferCopy copy = { shared_source_offset(side),
-                                        r.slotIndex * conversion.convertSourceBytes
-                                            + conversion.convertSides[side].planeOffset[0],
+                                        conversion.convertSides[side].planeOffset[0],
                                         conversion.convert_side_bytes(side) };
             vk.vkCmdCopyBuffer(r.cb, (side ? dis_buffer(slot) : slot.staging).buffer, conversion.convertSource.buffer,
                                1, &copy);

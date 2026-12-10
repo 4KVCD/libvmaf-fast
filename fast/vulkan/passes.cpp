@@ -458,7 +458,7 @@ int vv_context::compile_pipelines()
                                        i < speed.slotParts.size() ? &speed.slotParts[i].speedPasses : nullptr,
                                        i < speed.slotParts.size() ? &speed.slotParts[i].speedPassesHost : nullptr,
                                        i < ciede.slotPasses.size() ? &ciede.slotPasses[i] : nullptr,
-                                       i < msSsim.slotParts.size() ? &msSsim.slotParts[i].passes : nullptr };
+                                       i < msSsim.slotPasses.size() ? &msSsim.slotPasses[i] : nullptr };
         for (std::vector<Pass> *list : lists)
             if (list)
                 for (Pass &pass : *list)
