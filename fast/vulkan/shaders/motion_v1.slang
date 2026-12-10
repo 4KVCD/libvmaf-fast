@@ -47,23 +47,16 @@ groupshared int gColumn[TILE_H * SPAN_W];   // the vertical pass, rounded, per o
 // Each subgroup's sum: room for subgroups as small as 8 lanes (Intel's).
 groupshared uint gSum[GROUP / 8];
 
-// One output of the horizontal pass: (sum of filter * column + 32768) >> 16.
-// The sum's magnitude reaches 2^32: in 32-bit integers, it is split into the
-// columns' high bits (>> 8) and low bytes, which sum exactly, and put
-// together in the shift. (16-bit pictures: in 64 bits, as on the CPU.)
-int horizontal(uint base)
+// (sum of filter * v + 32768) >> 16 of five values of at most 17 bits (a 16-bit
+// picture's differences, or any depth's columns). The sum's magnitude reaches
+// 2^32: in 32-bit integers, it is split into the values' high bits (>> 8) and
+// low bytes, which sum exactly, and put together in the shift.
+int blur16(int v[5])
 {
-    if (pc.shiftY > 15) {
-        int64_t blurred = 0;
-        [unroll] for (uint xf = 0; xf < 5; ++xf)
-            blurred += int64_t(kFilter[xf]) * gColumn[base + xf];
-        return int((blurred + 32768) >> 16);
-    }
     int high = 0, low = 0;
-    [unroll] for (uint xf = 0; xf < 5; ++xf) {
-        const int c = gColumn[base + xf];
-        high += kFilter[xf] * (c >> 8);
-        low += kFilter[xf] * (c & 255);
+    [unroll] for (uint k = 0; k < 5; ++k) {
+        high += kFilter[k] * (v[k] >> 8);
+        low += kFilter[k] * (v[k] & 255);
     }
     return (high >> 8) + ((((high & 255) << 8) + low + 32768) >> 16);
 }
@@ -127,15 +120,15 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     for (uint i = local; i < TILE_H * SPAN_W; i += GROUP) {
         const uint lx = i % SPAN_W, ly = i / SPAN_W;
-        if (pc.shiftY > 15) {
-            int64_t vertical = 0;
-            [unroll] for (uint k = 0; k < 5; ++k)
-                vertical += int64_t(kFilter[k] * gDiff[(ly + k) * SPAN_W + lx]);
-            gColumn[i] = int((vertical + pc.addY) >> pc.shiftY);
+        int rows[5];
+        [unroll] for (uint k = 0; k < 5; ++k)
+            rows[k] = gDiff[(ly + k) * SPAN_W + lx];
+        if (pc.shiftY > 15) {  // (16 bits: addY is 32768)
+            gColumn[i] = blur16(rows);
         } else {
             int vertical = 0;
             [unroll] for (uint k = 0; k < 5; ++k)
-                vertical += kFilter[k] * gDiff[(ly + k) * SPAN_W + lx];
+                vertical += kFilter[k] * rows[k];
             gColumn[i] = (vertical + pc.addY) >> pc.shiftY;
         }
     }
@@ -146,8 +139,12 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     [unroll] for (uint k = 0; k < TILE_H / (GROUP / TILE_W); ++k) {
         const uint ly = ty + k * (GROUP / TILE_W);
         const int x = x0 + int(tx), y = y0 + int(ly);
-        if (x < pc.w && y < pc.h)
-            distance += uint(abs(horizontal(ly * SPAN_W + tx)));
+        if (x < pc.w && y < pc.h) {
+            int columns[5];
+            [unroll] for (uint xf = 0; xf < 5; ++xf)
+                columns[xf] = gColumn[ly * SPAN_W + tx + xf];
+            distance += uint(abs(blur16(columns)));
+        }
     }
     const uint total = WaveActiveSum(distance);  // < 2^27
     const uint wave = local / WaveGetLaneCount();
