@@ -233,6 +233,9 @@ struct vv_context {
     // HDR VMAF's conversion: two resizes as one pass where the plan allows
     // (conversion.cpp's plan_pairs; choose_routes).
     bool resize2d = true;
+    // ... and the chroma's resize across up made in the colour step from the
+    // source (conversion.cpp's add_side; choose_routes).
+    bool colourAcross = true;
     PictureImport pictureImport{ gpu };
     int set_pictures(HANDLE reference, uint32_t referenceW, uint32_t referenceH, int referenceX, int referenceY,
                      HANDLE distorted, uint32_t distortedW, uint32_t distortedH, int distortedX, int distortedY);

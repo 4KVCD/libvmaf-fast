@@ -343,6 +343,8 @@ int PassBuilder::add(std::vector<Pass> &list, int shader, std::initializer_list<
                      uint32_t constantBytes, uint32_t gx, uint32_t gy)
 {
     ++passesMade;
+    if (constantBytes > sizeof(Pass::constants))  // (and a word past 31 would be no specialization constant)
+        return fail(-1, "a pass's constants do not fit");
     if (bound.size() > kMaxBindings)
         return fail(-1, std::string("too many buffers bound to the shader ") + kShaders[shader].name);
     if (!pipelines[shader].module) {  // its pipeline compiled by compile_pipelines, once every pass is in

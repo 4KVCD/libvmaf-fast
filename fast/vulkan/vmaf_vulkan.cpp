@@ -97,6 +97,7 @@ vv::Tuning vv::Tuning::read()
     on("VV_SAMPLES8", t.samples8);
     on("VV_SUBGROUP_SUM64", t.subgroupSum64);
     on("VV_RESIZE_2D", t.resize2d);
+    on("VV_COLOUR_ACROSS", t.colourAcross);
     if (const char *text = getenv("VV_COPY_THREADS"))
         t.copyThreads = (unsigned)std::clamp(atoi(text), 1, 16);
     if (const char *text = getenv("VV_SUBGROUP"))
@@ -303,6 +304,10 @@ void vv_context::choose_routes(const CreateFlags &f, const Tuning &tuning)
     // 3070 4K's conversion 2.63 -> 2.16 ms a pair. The one place to choose
     // the two passes instead, for a GPU on which it loses.
     resize2d = tuning.resize2d;
+    // And the chroma's resize across up made in the colour step from the
+    // source (UPSAMPLE's down step's taps; no room, no pass): the one place
+    // to keep its pass.
+    colourAcross = tuning.colourAcross;
     // vif_fused adds up its group's sums with subgroup arithmetic (Vulkan
     // 1.1's, optional): without it, VIF's two passes.
     vmaf.vifFused = tuning.vifFused && gpu.subgroupSums;
@@ -494,7 +499,7 @@ int vv_context::clear_buffers()
 BuildEnv vv_context::build_env()
 {
     return BuildEnv{ gpu, builder, slots, w, h, bpc, strideBytes, planeBytes, disOffset, skip, direct, split,
-                     pictures, shared, resize2d, sharedChroma, sharedChromaSpacing, sharedChromaStride,
+                     pictures, shared, resize2d, colourAcross, sharedChroma, sharedChromaSpacing, sharedChromaStride,
                      picRef, picDis, acc, divTable, bandsRef, bandsDis, motion, scored,
                      [this](Buffer &target, const void *data, size_t bytes) { return upload(target, data, bytes); },
                      [this] { return compile_pipelines(); } };
