@@ -6,10 +6,11 @@
 // CIEDE2000 (vv_v1_ciede): the colour difference dE00 of every pixel of a
 // 4:2:0 frame pair, summed. A thread takes a 2x2 block of luma pixels and
 // their chroma sample (at an odd width or height, the last column or row of
-// blocks has one luma column or row), and each
-// pixel's YUV becomes CIELAB as ciede.c's get_lab_color makes it (BT.709
-// full-range-scaled RGB, sRGB's transfer, D65 XYZ), then dE00 as its
-// ciede2000 (kL 0.65, kC 1, kH 4).
+// blocks has one luma column or row, and takes the chroma sample before it, as
+// ciede.c does: libvmaf's pictures hold w / 2 x h / 2), and each pixel's YUV
+// becomes CIELAB as ciede.c's get_lab_color makes it (BT.709 full-range-scaled
+// RGB, sRGB's transfer, D65 XYZ), then dE00 as its ciede2000 (kL 0.65, kC 1,
+// kH 4).
 //
 // ciede.c works in double (with float Lab colours); here every value is a
 // float and log2, atan2, sin, cos and exp are this file's own, because
@@ -17,7 +18,8 @@
 // (atan) or 2^-21 absolute (log2 near 1: a uniform mid-grey frame's score
 // 9e-5 off on an RTX 5090). exp2 is the GPU's own (the pass 13 % faster on
 // a Core Ultra 9 285K's iGPU) and fused multiply-adds are allowed (32 %
-// faster there); scores stay within 7e-6 of ciede.c's (tests/check_ciede.py).
+// faster there); scores stay within 7e-6 of ciede.c's there and on an RTX
+// 5090, and within 5e-5 on an RTX 3070 (tests/check_ciede.py).
 // Identical pixels are skipped, so their dE00 stays exactly 0 (a fused
 // multiply-add can round the two colours' Lab differently).
 //
@@ -28,10 +30,9 @@
 #include "common.slang"
 
 [[vk::push_constant]] uniform uint pc[32];
-// pc: w, h, luma stride (words), chroma w and h ((w + 1) / 2, (h + 1) / 2),
+// pc: w, h, luma stride (words), chroma w and h (w / 2, h / 2),
 // chroma stride (words), bit depth, the sum's slot, the words from one chroma
-// plane's start to the next's (ch rows in the host frames' copies; in a
-// shared context's staging, the planes start on 256-byte boundaries).
+// plane's start to the next's (they start on 256-byte boundaries).
 [[vk::binding(0, 0)]] StructuredBuffer<uint> refLuma;
 [[vk::binding(1, 0)]] StructuredBuffer<uint> disLuma;
 [[vk::binding(2, 0)]] StructuredBuffer<uint> chroma;  // ref U, ref V, dis U, dis V
@@ -283,18 +284,18 @@ void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
     const int cw = int(pc[3]), ch = int(pc[4]), chromaStride = int(pc[5]);
     const uint planeWords = pc[8];
     const float scale = float(1u << (pc[6] - 8u));
-    const int cx = int(id.x), cy = int(id.y);
+    const int x0 = 2 * int(id.x), y0 = 2 * int(id.y);
     if (local == 0)
         gSubgroups = 0;
     GroupMemoryBarrierWithGroupSync();
     uint64_t sum = 0;
-    if (cx < cw && cy < ch) {
+    if (x0 < w && y0 < h) {
+        const int cx = min(int(id.x), cw - 1), cy = min(int(id.y), ch - 1);
         const float refU = float(chroma_pixel(0, cx, cy, chromaStride, planeWords));
         const float refV = float(chroma_pixel(1, cx, cy, chromaStride, planeWords));
         const float disU = float(chroma_pixel(2, cx, cy, chromaStride, planeWords));
         const float disV = float(chroma_pixel(3, cx, cy, chromaStride, planeWords));
-        // (an odd width or height: the last chroma column or row has one luma column or row)
-        const int x0 = 2 * cx, y0 = 2 * cy, x1 = min(x0 + 2, w), y1 = min(y0 + 2, h);
+        const int x1 = min(x0 + 2, w), y1 = min(y0 + 2, h);
         // Identical pixels' dE00 is exactly 0 (also in ciede.c): skipped
         // (letterboxes, flat areas an encode keeps exact), which also keeps a
         // fused multiply-add from making it a hair above 0.

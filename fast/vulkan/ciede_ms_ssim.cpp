@@ -15,8 +15,7 @@ namespace vv {
 int CiedeFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool fromSlot,
                          const ChromaPlanes &chromaPlanes)
 {
-    const uint32_t ciedeW = chroma.ciedeW, ciedeH = chroma.ciedeH;
-    const uint32_t constants[] = { (uint32_t)env.w, (uint32_t)env.h, env.strideBytes / 4, ciedeW, ciedeH,
+    const uint32_t constants[] = { (uint32_t)env.w, (uint32_t)env.h, env.strideBytes / 4, chroma.ciedeW, chroma.ciedeH,
                                    chroma.ciedeStrideBytes / 4, (uint32_t)env.bpc, kSlotCiede,
                                    chroma.ciedePlaneBytes / 4 };
     const int shader = env.bpc > 8 ? kShader_ciede_16 : kShader_ciede_8;
@@ -28,7 +27,7 @@ int CiedeFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool f
         const Bound ref = fromSlot ? env.slot_ref(slot) : Bound(&env.picRef);
         const Bound dis = fromSlot ? env.slot_dis(slot) : Bound(&env.picDis);
         if (int error = env.builder.add(slotPasses[i], shader, { ref, dis, chromaPlanes(slot), &env.acc }, constants,
-                                        sizeof constants, groups(ciedeW, 16), groups(ciedeH, 16)))
+                                        sizeof constants, groups((env.w + 1) / 2, 16), groups((env.h + 1) / 2, 16)))
             return error;
     }
     if (int compiled = env.compile())  // the passes added here
@@ -41,28 +40,19 @@ int ChromaCopies::make(const BuildEnv &env, bool inStaging)
 {
     if (ciedeW)  // made already
         return 0;
-    const int w = env.w, h = env.h, bpc = env.bpc;
-    if (inStaging) {  // the decoders' copies, w / 2 x h / 2 (even w and h)
-        ciedeW = (uint32_t)w / 2;
-        ciedeH = (uint32_t)h / 2;
-        ciedeStrideBytes = env.sharedChromaStride;
-        ciedePlaneBytes = env.sharedChromaSpacing;
-        return 0;
-    }
-    const uint32_t chromaWidth = (uint32_t)(w + 1) / 2, chromaHeight = (uint32_t)(h + 1) / 2;
-    const uint32_t stride = (chromaWidth * (bpc > 8 ? 2 : 1) + 3) & ~3u;
+    ciedeW = (uint32_t)env.w / 2;
+    ciedeH = (uint32_t)env.h / 2;
+    ciedeStrideBytes = (ciedeW * (env.bpc > 8 ? 2 : 1) + 3) & ~3u;
     // Each plane at a multiple of 256, which any storage buffer offset alignment divides (VMAF on a plane binds
     // its plane there).
-    const uint32_t planeBytes = (stride * chromaHeight + 255) & ~255u;
+    ciedePlaneBytes = (ciedeStrideBytes * ciedeH + 255) & ~255u;
+    if (inStaging)  // the decoders' copies, laid out the same (vv_context::init)
+        return 0;
     ciedeChroma.resize(env.slots.size());
     for (Buffer &slotChroma : ciedeChroma) {
-        if (int error = env.gpu.create_buffer(slotChroma, (VkDeviceSize)planeBytes * 4, Memory::upload))
+        if (int error = env.gpu.create_buffer(slotChroma, (VkDeviceSize)ciedePlaneBytes * 4, Memory::upload))
             return error;
     }
-    ciedeW = chromaWidth;
-    ciedeH = chromaHeight;
-    ciedeStrideBytes = stride;
-    ciedePlaneBytes = planeBytes;
     return 0;
 }
 
@@ -93,9 +83,7 @@ void ms_ssim_constants(float constants[3])
 
 bool MsSsimFeature::fits(int w, int h, int planes)
 {
-    // The chroma planes as float_ms_ssim takes them: libvmaf's pictures' w / 2
-    // x h / 2 (rounding down: an odd width's last column of ciedeChroma, which
-    // holds (w + 1) / 2, is not read).
+    // The chroma planes as float_ms_ssim takes them: libvmaf's pictures' w / 2 x h / 2
     const uint32_t chromaWidth = (uint32_t)w / 2, chromaHeight = (uint32_t)h / 2;
     return ms_ssim_size_fits((uint32_t)w, (uint32_t)h) && (planes != 3 || ms_ssim_size_fits(chromaWidth, chromaHeight));
 }

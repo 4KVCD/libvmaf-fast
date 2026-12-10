@@ -197,8 +197,8 @@ def main() -> int:
     rng = np.random.default_rng(7)
     failures = 0
     cases = 0
-    # (355: an odd chroma width, 177; 353 10-bit and 1281 8-bit: CIEDE2000's chroma rows longer than a VMAF
-    # context's plane's)
+    # (355: an odd chroma width, 177; 353, 351, 1281 and 721: an odd luma size, whose last chroma column or row
+    # libvmaf's pictures do not hold)
     for width, height, bits in ((352, 288, 8), (353, 351, 10), (355, 289, 8), (130, 96, 12), (1920, 1080, 10),
                                 (1281, 721, 8)):
         frames = sequence(width, height, bits, 8, rng)

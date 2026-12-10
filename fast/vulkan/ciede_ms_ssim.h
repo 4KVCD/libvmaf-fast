@@ -18,9 +18,9 @@ namespace vv {
 // A frame's MS-SSIM of a plane from its sums.
 double ms_ssim_score(const uint64_t *sums, int plane, const uint32_t size[kMsSsimScales][2]);
 
-// The pair's 4:2:0 chroma planes that CIEDE2000 and MS-SSIM YUV read, whole
-// planes ((w + 1) / 2 x (h + 1) / 2, as libvmaf's pictures hold them; SpEED's
-// chroma drops an odd last row and column): each slot's copy (ciedeChroma,
+// The pair's 4:2:0 chroma planes that CIEDE2000 and MS-SSIM YUV read, w / 2 x
+// h / 2 as libvmaf's pictures hold them (an odd size's last column and row
+// dropped; SpEED's the same): each slot's copy (ciedeChroma,
 // host-visible, which submit_v1 fills), made by the first of the two to need
 // it -- or, where the decoders copy the chroma into the slots' staging
 // (vv_context::chroma_in_staging), none, and their layout there.

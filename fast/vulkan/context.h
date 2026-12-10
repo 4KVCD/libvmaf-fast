@@ -129,7 +129,7 @@ struct vv_context {
     // A shared context whose staging holds all four chroma planes where
     // CIEDE2000 and MS-SSIM YUV read them (sharedChroma): not split (two
     // buffers), not pictures (no staging), not converting (the conversion
-    // reads them), and an even size (w / 2 x h / 2 is then the whole chroma).
+    // reads them), and an even size (the decoders' own chroma is then w / 2 x h / 2).
     bool chroma_in_staging() const
     {
         return v1 && shared && !split && !pictures && !conversion.on && w % 2 == 0 && h % 2 == 0;

@@ -613,10 +613,10 @@ int vv_context::enable_vmaf(unsigned planes, const double *)
         }
         // Cb and Cr at libvmaf's 4:2:0 size (VMAF's own chroma planes in VideoMetricsLab: w / 2 x h / 2), read
         // where they are in the GPU's own memory, else copied into it first.
-        plane.w = w / 2;
-        plane.h = h / 2;
+        plane.w = (int)chroma.ciedeW;
+        plane.h = (int)chroma.ciedeH;
         plane.strideBytes = chroma.ciedeStrideBytes;
-        plane.planeBytes = chroma.ciedeStrideBytes * (uint32_t)(h / 2);
+        plane.planeBytes = chroma.ciedeStrideBytes * chroma.ciedeH;
         plane.read = chroma_in_staging() || gpu.uploadsInDeviceMemory ? VmafPlanes::Plane::kInPlace
                                                                       : VmafPlanes::Plane::kCopied;
         for (Slot &slot : slots) {  // ref U, ref V, dis U, dis V, ciedePlaneBytes apart
@@ -987,11 +987,11 @@ VV_EXPORT int vv_v1_speed_scores(vv_context *context, double *out, unsigned fram
 
 // CIEDE2000 (libvmaf's ciede.c) of the frame pairs on the GPU, for a context
 // made by vv_create_v1, before its first frame; its frames then go in with
-// vv_submit_v1, 4:2:0 (the chroma (w + 1) / 2 x (h + 1) / 2, as libvmaf's
+// vv_submit_v1, 4:2:0 (the chroma w / 2 x h / 2 is read, as libvmaf's
 // pictures). For CIEDE2000 alone, make the context with flag bits 16 and 18
-// (no motion, no ADM). The score is ciede.c's within about 1e-5 (float
-// arithmetic, shaders/ciede.slang). -4 for a context whose frames come from
-// a decoder or are converted (the caller scores those on the CPU).
+// (no motion, no ADM). The score is ciede.c's within about 5e-5 (float
+// arithmetic, shaders/ciede.slang). -4 for converted frames, or a decoder's
+// whose chroma is not in the shared buffers (the caller scores those on the CPU).
 VV_EXPORT int vv_v1_ciede(vv_context *context)
 {
     return context->start_metric("ciede2000", 7, nullptr, 0);
@@ -1007,12 +1007,10 @@ VV_EXPORT int vv_v1_ciede_scores(vv_context *context, double *out, unsigned fram
 
 // MS-SSIM (libvmaf's float_ms_ssim) of the frame pairs on the GPU: of the
 // luma (planes 1), or of Y, Cb and Cr (3: its enable_chroma, the frames 4:2:0,
-// the chroma planes (w + 1) / 2 x (h + 1) / 2, of which MS-SSIM takes
-// libvmaf's w / 2 x h / 2), for a context made by vv_create_v1,
-// before its first frame; its frames then go in with vv_submit_v1 (or, for
-// the luma alone, vv_submit). For
-// MS-SSIM alone, make the context with flag bits 16 and 18 (no motion, no
-// ADM). The scores are float_ms_ssim's within about 1e-7 (float arithmetic,
+// of whose chroma libvmaf's w / 2 x h / 2 is read), for a context made by
+// vv_create_v1, before its first frame; its frames then go in with vv_submit_v1
+// (or, for the luma alone, vv_submit). For MS-SSIM alone, make the context with
+// flag bits 16 and 18 (no motion, no ADM). The scores are float_ms_ssim's within about 1e-7 (float arithmetic,
 // shaders/ms_ssim.slang). -4 for a context whose frames come from a decoder
 // or are converted (the caller scores those on the CPU); -3 for pictures
 // (or, with 3, chroma planes) too small for the five scales.

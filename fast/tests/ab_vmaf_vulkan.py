@@ -111,6 +111,8 @@ CASES = [
     case("v1_speed_10", v1=True, bits=10, speed=True, cambi=0),
     case("v1_speed_shared", v1=True, bits=10, route="shared", flags=SHARED, speed=True),
     case("v1_ciede", v1=True, ciede=True),
+    case("v1_ciede_even", v1=True, w=640, h=360, bits=10, ciede=True),
+    case("v1_ciede_odd_chroma", v1=True, w=642, h=362, ciede=True),
     case("v1_ciede_alone", v1=True, bits=10, flags=(1 << 16) | (1 << 18), ciede=True),
     case("v1_ciede_alone_step2", v1=True, w=320, h=192, flags=(1 << 16) | (1 << 18), ciede=True, step=2),
     case("v1_ms_ssim_1", v1=True, ms_ssim=1),
