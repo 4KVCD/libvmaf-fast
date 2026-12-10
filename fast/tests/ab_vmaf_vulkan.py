@@ -8,12 +8,14 @@ Each build runs in processes of its own (VMAF_FAST_DIST's layout: <dist>/vmaf_vu
 <dist>/libvmaf/libvmaf.dll for the conversion's plans), one for each set of VV_* environment knobs (the DLL reads
 them when a context is made, from the environment its C runtime copied when it was loaded). Needs a GPU with Vulkan;
 takes about five minutes (RTX 5090). Run it on a discrete and an integrated GPU: each picks routes of its own (the
-frames in its memory, Resizable BAR, subgroup sizes).
+frames in its memory, Resizable BAR, subgroup sizes). The conversion's cases are skipped, and said to be, where
+neither build's libvmaf makes plans (-ENOTSUP: the Mac's, for one; x86-64 builds with zimg's sources make them).
 
     python fast/tests/ab_vmaf_vulkan.py --base DIST --new DIST [--device NAME] [--only REGEX] [--list]
 """
 import argparse
 import ctypes
+import errno
 import os
 import pathlib
 import re
@@ -199,6 +201,10 @@ def write_rows(address, stride, plane):
     view[:, :raw.shape[1]] = raw
 
 
+class NoPlan(Exception):
+    """This libvmaf makes no conversion plans: it is built without zimg's sources, or not for x86-64."""
+
+
 def conversion_plans(dist, c):
     """vv_v1_convert's two plans, from libvmaf: 960x540 10-bit PQ BT.2020 to the context's size at 16 bits, ICtCp."""
     libvmaf = ctypes.CDLL(str(dist / "libvmaf" / "libvmaf.dll"))
@@ -225,9 +231,12 @@ def conversion_plans(dist, c):
     plans, words = [], []
     for _side in range(2):
         plan, count = ctypes.POINTER(ctypes.c_uint32)(), ctypes.c_size_t()
-        if libvmaf.vmaf_picture_convert_gpu_plan(ctypes.byref(source), ctypes.byref(target), ctypes.byref(plan),
-                                                 ctypes.byref(count)):
-            raise SystemExit("libvmaf made no conversion plan")
+        code = libvmaf.vmaf_picture_convert_gpu_plan(ctypes.byref(source), ctypes.byref(target), ctypes.byref(plan),
+                                                     ctypes.byref(count))
+        if code == -errno.ENOTSUP:
+            raise NoPlan
+        if code:
+            raise SystemExit(f"libvmaf made no conversion plan ({code})")
         plans.append(plan)
         words.append(count.value)
     return plans, words
@@ -420,9 +429,13 @@ def run_build(dist, names, out, device_name):
     for c in CASES:
         if c["name"] not in names:
             continue
-        run = Run(lib, device, dist, c)
-        run.run()
         prefix = c["name"] + "/"
+        try:
+            run = Run(lib, device, dist, c)
+        except NoPlan:
+            results[prefix + "skipped"] = np.array(True)
+            continue
+        run.run()
         for key, value in run.out.items():
             results[prefix + key] = np.asarray(value)
         results[prefix + "calls"] = np.array(run.calls)
@@ -476,7 +489,7 @@ def main():
     groups = {}
     for c in chosen:
         groups.setdefault(tuple(sorted(c["env"].items())), []).append(c)
-    failures = compared = 0
+    failures = compared = skipped = 0
     with tempfile.TemporaryDirectory() as scratch:
         for number, (env, members) in enumerate(groups.items()):
             results = []
@@ -496,6 +509,10 @@ def main():
                 print(f"  VV_GPU_TIME's report: {'the same' if same else 'DIFFERENT'} ({len(base['gpu_time'])} lines)")
             for c in members:
                 prefix = c["name"] + "/"
+                if prefix + "skipped" in base and prefix + "skipped" in new:  # (in one build only: DIFFERENT)
+                    skipped += 1
+                    print(f"{c['name']:32} skipped (libvmaf makes no conversion plan here: -ENOTSUP)")
+                    continue
                 keys = sorted(k for k in set(base) | set(new) if k.startswith(prefix))
                 different = [k[len(prefix):] for k in keys if k not in base or k not in new
                              or base[k].dtype != new[k].dtype or base[k].shape != new[k].shape
@@ -508,7 +525,8 @@ def main():
                 print(f"{c['name']:32} {status} ({values} values)")
                 if c["evidence"]:
                     print("    shaders: " + " ".join(line.split()[1] for line in base[prefix + "evidence"]))
-    print(f"{len(chosen)} cases, {compared} values compared, {failures} failing")
+    print(f"{len(chosen)} cases, {compared} values compared, {failures} failing"
+          + (f", {skipped} skipped" if skipped else ""))
     return 1 if failures else 0
 
 
