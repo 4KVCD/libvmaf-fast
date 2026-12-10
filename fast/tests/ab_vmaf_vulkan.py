@@ -10,9 +10,14 @@ Each build runs in processes of its own (VMAF_FAST_DIST's layout: <dist>/vmaf_vu
 them when a context is made, from the environment its C runtime copied when it was loaded). Needs a GPU with Vulkan;
 takes about five minutes (RTX 5090). Run it on a discrete and an integrated GPU: each picks routes of its own (the
 frames in its memory, Resizable BAR, subgroup sizes). The conversion's cases are skipped, and said to be, where
-neither build's libvmaf makes plans (-ENOTSUP: the Mac's, for one; x86-64 builds with zimg's sources make them).
+neither build's libvmaf makes plans (-ENOTSUP: the Mac's, for one; x86-64 builds with zimg's sources make them),
+and a case that calls a function an older base does not have; the last line counts them.
 
-    python fast/tests/ab_vmaf_vulkan.py --base DIST --new DIST [--device NAME] [--only REGEX] [--list]
+    python fast/tests/ab_vmaf_vulkan.py --base DIST --new DIST [--device NAME] [--only REGEX] [--list] [--base-older]
+
+--base-older: the base is an engine before CIEDE2000's fix at odd sizes; what differs for that (meant) is said to be
+expected and counted apart, not as a failure. The profile's cases print CAMBI's shaders: on Apple's GPUs they must be
+the lanes forms (cambi_front_lanes_*, cambi_cvalues_lanes_*), as a silent fall back to the others gives the same scores.
 """
 import argparse
 import ctypes
@@ -145,6 +150,7 @@ CASES = [
     case("v1_alone_host_planes", v1=True, w=640, h=360, bits=10, route="host_planes", flags=SHARED | ALONE, cambi=0,
          ms_ssim=1, vmaf=1, frames=12),
     case("v1_profile", v1=True, cambi=0, speed=True, ms_ssim=1, profile=True),
+    case("v1_profile_cambi_10", v1=True, bits=10, flags=ALONE, cambi=0, profile=True),
     case("v1_gpu_time", v1=True, cambi=0, env={"VV_GPU_TIME": "?"}),
     case("v1_gpu_time_pairs", v1=True, cambi=0, env={"VV_GPU_TIME": "?", "VV_GPU_TIME_PASSES": "0"}),
     # The HDR models' conversion (from 960x540 10-bit PQ to 640x360 16-bit)
@@ -178,11 +184,23 @@ for knob in ("VV_VIF_FUSED", "VV_ADM_FUSED", "VV_ADM_BOTH", "VV_SAMPLES16", "VV_
     CASES.append(case(f"knob_{knob}_0", bits=10, env={knob: "0"}, evidence=True))
     CASES.append(case(f"knob_{knob}_0_v1", v1=True, cambi=0, speed=True, env={knob: "0"},
                       ciede=knob == "VV_SUBGROUP_SUM64"))
+# (VIF's two passes of VMAF on planes beside CAMBI's: both write their own slots of the sums)
+CASES.append(case("knob_VV_VIF_FUSED_0_planes_cambi", v1=True, flags=ALONE, vmaf=7, cambi=0, env={"VV_VIF_FUSED": "0"}))
 CASES.append(case("knob_VV_COPY_THREADS_1", bits=10, env={"VV_COPY_THREADS": "1"}))
 CASES.append(case("knob_VV_COPY_THREADS_1_v1", v1=True, speed=True, ciede=True, env={"VV_COPY_THREADS": "1"}))
 
 
 # ------------------------------------------------------------------ one build
+
+class NotInBuild(Exception):
+    """The case calls a function this (older) build does not have: its name."""
+
+
+def not_in_build(name):
+    def call(*_arguments):
+        raise NotInBuild(name)
+    return call
+
 
 def load(dist: pathlib.Path):
     lib = ctypes.CDLL(str(dist / "vmaf_vulkan" / "vmaf_vulkan.dll"))
@@ -224,6 +242,9 @@ def load(dist: pathlib.Path):
         "vv_read_buffer": [p, i, p, u64],
     }
     for name, arguments in signatures.items():
+        if not hasattr(lib, name):
+            setattr(lib, name, not_in_build(name))
+            continue
         function = getattr(lib, name)
         function.restype, function.argtypes = i, arguments
     lib.vv_destroy.restype, lib.vv_destroy.argtypes = None, [p]
@@ -642,10 +663,13 @@ def run_build(dist, names, out, device_name):
         prefix = c["name"] + "/"
         try:
             run = Run(lib, device, dist, c)
+            run.run()
         except NoPlan:
             results[prefix + "skipped"] = np.array(True)
             continue
-        run.run()
+        except NotInBuild as function:
+            results[prefix + "lacks"] = np.array(str(function))
+            continue
         for key, value in run.out.items():
             results[prefix + key] = np.asarray(value)
         results[prefix + "calls"] = np.array(run.calls)
@@ -666,6 +690,7 @@ def gpu_time_names(path):
 # ------------------------------------------------------------- the comparison
 
 SLOT_CAMBI, CAMBI_SCALES = 73, 5  # frame_records.h's kSlotCambi (4 a scale: sum, threshold bits, remaining, flags)
+SLOT_CIEDE = 94                   # its kSlotCiede
 SLOT_LANES = 140                  # its kSlotCambiLanes (8 a scale)
 FLAG_LANES = 8                    # shaders/cambi.slang's: a scale pooled from its lanes
 SLOT_MS_SSIM = 95                 # its kSlotMsSsim ([plane][scale][l, c, s])
@@ -735,6 +760,26 @@ def matches(c, base, new, key):
     return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
 
 
+def expected(c, base, new, key):
+    """Whether a result that differs is meant to, from an engine before 2026-12-10's (--base-older): CIEDE2000 at an odd
+    width or height (libvmaf's since then: its score, and its slot of the raw sums), and the shaders' names in the
+    profile."""
+    if key.endswith("/profile"):
+        return True
+    if not c["ciede"] or (c["w"] | c["h"]) % 2 == 0 or key not in base or key not in new:
+        return False
+    if key.endswith("/sums"):
+        sums = base[key].copy()
+        sums[:, SLOT_CIEDE] = new[key][:, SLOT_CIEDE]
+        return matches(c, dict(base, **{key: sums}), new, key)
+    return key.endswith("/ciede")
+
+
+def cambi_shaders(profile):
+    """CAMBI's first pass and c-values passes in a profile: which of their forms the GPU runs."""
+    return sorted({line.split()[1] for line in profile if re.match(r"gpu cambi_(front|cvalues)", line)})
+
+
 def check(c, results):
     """A case's results are not empty: scored frames, sums not all zero (else it proves nothing)."""
     prefix = c["name"] + "/"
@@ -779,6 +824,7 @@ def main():
     parser.add_argument("--device", default="RTX", help="a part of the GPU's name")
     parser.add_argument("--only", default="", help="cases whose name matches this regular expression")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--base-older", action="store_true", help="the differences meant since then are expected")
     parser.add_argument("--run", type=pathlib.Path, help=argparse.SUPPRESS)  # (a child: one build)
     parser.add_argument("--cases", default="", help=argparse.SUPPRESS)
     parser.add_argument("--out", type=pathlib.Path, help=argparse.SUPPRESS)
@@ -794,7 +840,7 @@ def main():
     groups = {}
     for c in chosen:
         groups.setdefault(tuple(sorted(c["env"].items())), []).append(c)
-    failures = compared = skipped = 0
+    failures = compared = skipped = meant = 0
     with tempfile.TemporaryDirectory() as scratch:
         for number, (env, members) in enumerate(groups.items()):
             results = []
@@ -810,29 +856,45 @@ def main():
             base, new = results
             if "gpu_time" in base:
                 same = base["gpu_time"].tobytes() == new["gpu_time"].tobytes() and len(base["gpu_time"]) > 0
-                failures += not same
-                print(f"  VV_GPU_TIME's report: {'the same' if same else 'DIFFERENT'} ({len(base['gpu_time'])} lines)")
+                failures += not (same or args.base_older)
+                meant += not same and args.base_older
+                status = "the same" if same else "other names, as expected" if args.base_older else "DIFFERENT"
+                print(f"  VV_GPU_TIME's report: {status} ({len(base['gpu_time'])} lines)")
             for c in members:
                 prefix = c["name"] + "/"
                 if prefix + "skipped" in base and prefix + "skipped" in new:  # (in one build only: DIFFERENT)
                     skipped += 1
                     print(f"{c['name']:32} skipped (libvmaf makes no conversion plan here: -ENOTSUP)")
                     continue
+                if args.base_older and c["convert"] and c["route"] == "shared":  # (fill_sources)
+                    skipped += 1
+                    print(f"{c['name']:32} skipped (an older vv_test_fill_slot takes no source pictures)")
+                    continue
+                if prefix + "lacks" in base:  # (the new build lacks it: DIFFERENT)
+                    skipped += 1
+                    print(f"{c['name']:32} skipped (the base has no {base[prefix + 'lacks']})")
+                    continue
                 keys = sorted(k for k in set(base) | set(new) if k.startswith(prefix))
                 different = [k[len(prefix):] for k in keys if not matches(c, base, new, k)]
+                wanted = [k for k in different if args.base_older and expected(c, base, new, prefix + k)]
+                different = [k for k in different if k not in wanted]
                 empty = check(c, base) or check(c, new)
                 info = [f"{k[len(prefix) + 5:]} {new[k].tolist()}" for k in keys if "/info_" in k and k in new]
                 values = sum(base[k].size for k in keys if k in base)
                 compared += values
                 failures += bool(different or empty)
-                status = "DIFFERENT: " + ", ".join(different) if different else "EMPTY: " + empty if empty else "same"
+                meant += bool(wanted)
+                status = ("DIFFERENT: " + ", ".join(different) if different else "EMPTY: " + empty if empty else
+                          "same but, as expected, " + ", ".join(wanted) if wanted else "same")
                 print(f"{c['name']:32} {status} ({values} values)")
                 for line in info:
                     print("    " + line)
+                if c["profile"] and c["cambi"] is not None and prefix + "profile" in new:
+                    print("    CAMBI's shaders: " + " ".join(cambi_shaders(new[prefix + "profile"].tolist())))
                 if c["evidence"]:
                     print("    shaders: " + " ".join(line.split()[1] for line in base[prefix + "evidence"]))
     print(f"{len(chosen)} cases, {compared} values compared, {failures} failing"
-          + (f", {skipped} skipped" if skipped else ""))
+          + (f", {meant} with expected differences" if meant else "") + (f", {skipped} skipped" if skipped else ""))
     return 1 if failures else 0
 
 

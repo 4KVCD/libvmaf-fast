@@ -57,6 +57,9 @@ SEPARATE_PARTS = {
     # was written without a barrier is the barrier between two scales gone.)
     "ms_ssim_yuv": {("SYNC-HAZARD-READ-AFTER-WRITE", "vkCmdDispatch", "2")},
     "convert": {("SYNC-HAZARD-WRITE-AFTER-WRITE", "vkCmdDispatch", "4")},  # convert_*: each side's chroma planes
+    # VMAF on planes with VIF in two passes (VV_VIF_FUSED=0): vif_hori adds to its plane's slots of the sums beside
+    # cambi_select, which writes CAMBI's
+    "vif_planes_cambi": {("SYNC-HAZARD-READ-AFTER-WRITE", "vkCmdDispatch", "3")},
 }
 SPIRV_MAGIC = struct.pack("<I", 0x07230203)
 OP_TYPE_IMAGE, OP_FUNCTION, OP_FUNCTION_END = 25, 54, 56
@@ -128,7 +131,8 @@ def run_layer(args, cases, environment, scratch):
 def shared_features(case):
     """The features of SEPARATE_PARTS the case calculates."""
     used = {"cambi": case["cambi"] is not None, "ms_ssim": case["ms_ssim"] > 0, "ms_ssim_yuv": case["ms_ssim"] > 1,
-            "convert": case["convert"]}
+            "convert": case["convert"],
+            "vif_planes_cambi": case["vmaf"] and case["cambi"] is not None and case["env"].get("VV_VIF_FUSED") == "0"}
     return tuple(name for name, on in used.items() if on)
 
 
