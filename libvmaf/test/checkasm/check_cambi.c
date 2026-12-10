@@ -35,74 +35,100 @@
 #include "feature/x86/cambi_avx2.h"
 #endif
 
-typedef void (*derivative_fn)(const uint16_t *image_data,
-                               uint16_t *derivative_buffer, int width,
-                               int height, int row, int stride);
-
-static derivative_fn get_derivative(unsigned cpu_flags)
+static VmafCountEqualRow get_count_equal_row(unsigned cpu_flags)
 {
 #if ARCH_X86
-    derivative_fn fn = get_derivative_data_for_row;
-    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
-        fn = get_derivative_data_for_row_avx2;
-    return fn;
+    return cpu_flags & VMAF_X86_CPU_FLAG_AVX2 ? cambi_count_equal_row_avx2 : cambi_count_equal_row;
 #else
     (void) cpu_flags;
     return 0;
 #endif
 }
 
-#define MAX_WIDTH  256
-#define MAX_HEIGHT 32
-
-static const struct { int w, h; } sizes[] = {
-    { 4,   4  },
-    { 16,  16 },
-    { 173, 9  },
-    { MAX_WIDTH, MAX_HEIGHT },
-};
-
-static void check_get_derivative_data_for_row(void)
+static VmafMaskRow get_mask_row(unsigned cpu_flags)
 {
-    CHECKASM_ALIGN(uint16_t image[MAX_WIDTH * MAX_HEIGHT]);
-    CHECKASM_ALIGN(uint16_t deriv_c[MAX_WIDTH]);
-    CHECKASM_ALIGN(uint16_t deriv_a[MAX_WIDTH]);
-
-    checkasm_declare(void, const uint16_t *, uint16_t *, int, int, int, int);
-
-    if (checkasm_check_func(get_derivative(checkasm_get_cpu_flags()),
-                             "get_derivative_data_for_row"))
-    {
-        INITIALIZE_BUF(image);
-
-        for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
-            const int w = sizes[i].w, h = sizes[i].h;
-
-            for (int row = 0; row < h; row += (h > 4 ? h / 3 + 1 : 1)) {
-                CLEAR_BUF(deriv_c);
-                CLEAR_BUF(deriv_a);
-
-                checkasm_call_ref(image, deriv_c, w, h, row, w);
-                checkasm_call_new(image, deriv_a, w, h, row, w);
-
-                char name[64];
-                snprintf(name, sizeof(name), "%dx%d_row%d", w, h, row);
-                checkasm_check1d(uint16_t, deriv_c, deriv_a, w, name);
-            }
-        }
-
-        checkasm_bench_new(image, deriv_a, MAX_WIDTH, MAX_HEIGHT, 0,
-                            MAX_WIDTH);
-    }
+#if ARCH_X86
+    return cpu_flags & VMAF_X86_CPU_FLAG_AVX2 ? cambi_mask_row_avx2 : cambi_mask_row;
+#else
+    (void) cpu_flags;
+    return 0;
+#endif
 }
 
-typedef void (*compute_dp_row_fn)(uint32_t *dp_curr, const uint32_t *dp_prev,
-                                   const uint16_t *deriv, int width,
-                                   int pad_size, bool deriv_valid);
-typedef void (*compute_mask_row_fn)(uint16_t *mask_row,
-                                     const uint32_t *dp_bottom,
-                                     const uint32_t *dp_top, int width,
-                                     int pad_size, uint32_t mask_index);
+#define MAX_WIDTH 256
+#define MASK_FILTER 7
+
+static const int row_widths[] = { 1, 4, 16, 32, 33, 173, 255, MAX_WIDTH };
+
+static void check_count_equal_row(void)
+{
+    CHECKASM_ALIGN(uint16_t image[3 * MAX_WIDTH]);
+    CHECKASM_ALIGN(uint8_t counts_c[CAMBI_MASK_COUNTS_STRIDE(MAX_WIDTH)]);
+    CHECKASM_ALIGN(uint8_t counts_a[CAMBI_MASK_COUNTS_STRIDE(MAX_WIDTH)]);
+    CHECKASM_ALIGN(uint8_t equal_c[CAMBI_MASK_COUNTS_STRIDE(MAX_WIDTH)]);
+    CHECKASM_ALIGN(uint8_t equal_a[CAMBI_MASK_COUNTS_STRIDE(MAX_WIDTH)]);
+
+    checkasm_declare(void, uint8_t *, uint8_t *, const uint16_t *, const uint16_t *, int);
+
+    if (!checkasm_check_func(get_count_equal_row(checkasm_get_cpu_flags()), "count_equal_row"))
+        return;
+
+    for (size_t i = 0; i < sizeof(row_widths) / sizeof(*row_widths); i++) {
+        const int w = row_widths[i];
+        INITIALIZE_BUF(image);
+        for (int j = 0; j < 3 * MAX_WIDTH; j++)
+            image[j] = 1 + (image[j] % 8 == 0);  // mostly equal neighbours
+        memset(counts_c, 0, sizeof(counts_c));
+        memset(counts_a, 0, sizeof(counts_a));
+        memset(equal_c, 0, sizeof(equal_c));
+        memset(equal_a, 0, sizeof(equal_a));
+
+        for (int row = 0; row < 3; row++) {
+            const uint16_t *cur = &image[row * MAX_WIDTH], *below = row == 2 ? cur : cur + MAX_WIDTH;
+            checkasm_call_ref(counts_c, equal_c, cur, below, w);
+            checkasm_call_new(counts_a, equal_a, cur, below, w);
+
+            char name[64];
+            snprintf(name, sizeof(name), "w%d_row%d", w, row);
+            checkasm_check1d(uint8_t, counts_c, counts_a, CAMBI_MASK_COUNTS_STRIDE(w), name);
+            checkasm_check1d(uint8_t, equal_c, equal_a, CAMBI_MASK_COUNTS_STRIDE(w), name);
+        }
+    }
+
+    checkasm_bench_new(counts_a, equal_a, image, image + MAX_WIDTH, MAX_WIDTH);
+}
+
+static void check_mask_row(void)
+{
+    CHECKASM_ALIGN(uint8_t counts[CAMBI_MASK_COUNTS_STRIDE(MAX_WIDTH)]);
+    CHECKASM_ALIGN(uint16_t mask_c[MAX_WIDTH]);
+    CHECKASM_ALIGN(uint16_t mask_a[MAX_WIDTH]);
+
+    checkasm_declare(void, uint16_t *, const uint8_t *, int, int, int);
+
+    if (!checkasm_check_func(get_mask_row(checkasm_get_cpu_flags()), "mask_row"))
+        return;
+
+    INITIALIZE_BUF(counts);
+    for (size_t j = 0; j < sizeof(counts); j++)
+        counts[j] %= MASK_FILTER + 1;
+
+    for (size_t i = 0; i < sizeof(row_widths) / sizeof(*row_widths); i++) {
+        const int w = row_widths[i];
+        CLEAR_BUF(mask_c);
+        CLEAR_BUF(mask_a);
+
+        checkasm_call_ref(mask_c, counts, w, MASK_FILTER, 24);
+        checkasm_call_new(mask_a, counts, w, MASK_FILTER, 24);
+
+        char name[64];
+        snprintf(name, sizeof(name), "w%d", w);
+        checkasm_check1d(uint16_t, mask_c, mask_a, MAX_WIDTH, name);
+    }
+
+    checkasm_bench_new(mask_a, counts, MAX_WIDTH, MASK_FILTER, 24);
+}
+
 typedef void (*decimate_fn)(VmafPicture *image, unsigned width,
                              unsigned height);
 typedef void (*filter_mode_fn)(const VmafPicture *image, int width,
@@ -114,32 +140,6 @@ typedef void (*calc_c_values_fn)(VmafPicture *pic, const VmafPicture *mask_pic,
                                   const uint16_t *tvi_for_diff,
                                   uint16_t vlt_luma, const int *diff_weights,
                                   const int *all_diffs, int width, int height);
-
-static compute_dp_row_fn get_compute_dp_row(unsigned cpu_flags)
-{
-#if ARCH_X86
-    compute_dp_row_fn fn = compute_dp_row;
-    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
-        fn = compute_dp_row_avx2;
-    return fn;
-#else
-    (void) cpu_flags;
-    return 0;
-#endif
-}
-
-static compute_mask_row_fn get_compute_mask_row(unsigned cpu_flags)
-{
-#if ARCH_X86
-    compute_mask_row_fn fn = compute_mask_row;
-    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
-        fn = compute_mask_row_avx2;
-    return fn;
-#else
-    (void) cpu_flags;
-    return 0;
-#endif
-}
 
 static decimate_fn get_decimate(unsigned cpu_flags)
 {
@@ -185,124 +185,6 @@ static const struct { unsigned w, h; } pic_sizes[] = {
     { 64, 48 },
     { 173, 65 },
 };
-
-#define DP_MAX_WIDTH 256
-#define DP_MAX_PAD   8
-#define DP_MAX_LEN   (DP_MAX_WIDTH + 2 * DP_MAX_PAD + 1)
-
-static const struct { int width, pad_size; } dp_row_sizes[] = {
-    { 4,           1 },
-    { 8,           3 },
-    { 16,          3 },
-    { 37,          3 },
-    { 173,         3 },
-    { DP_MAX_WIDTH, 7 },
-};
-
-static void check_compute_dp_row(void)
-{
-    CHECKASM_ALIGN(uint32_t dp_prev[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint32_t dp_curr_c[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint32_t dp_curr_a[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint16_t deriv[DP_MAX_WIDTH]);
-
-    checkasm_declare(void, uint32_t *, const uint32_t *, const uint16_t *,
-                      int, int, bool);
-
-    if (!checkasm_check_func(get_compute_dp_row(checkasm_get_cpu_flags()),
-                              "compute_dp_row"))
-        return;
-
-    INITIALIZE_BUF(dp_prev);
-    INITIALIZE_BUF(deriv);
-
-    for (size_t i = 0; i < sizeof(dp_row_sizes) / sizeof(*dp_row_sizes); i++) {
-        const int width = dp_row_sizes[i].width;
-        const int pad_size = dp_row_sizes[i].pad_size;
-
-        for (int pass = 0; pass < 2; pass++) {
-            const bool deriv_valid = pass == 0;
-
-            CLEAR_BUF(dp_curr_c);
-            CLEAR_BUF(dp_curr_a);
-
-            checkasm_call_ref(dp_curr_c, dp_prev, deriv, width, pad_size,
-                               deriv_valid);
-            checkasm_call_new(dp_curr_a, dp_prev, deriv, width, pad_size,
-                               deriv_valid);
-
-            char name[64];
-            snprintf(name, sizeof(name), "w%d_pad%d_valid%d", width,
-                      pad_size, deriv_valid);
-            checkasm_check1d(uint32_t, dp_curr_c, dp_curr_a,
-                              width + 2 * pad_size + 1, name);
-        }
-    }
-
-    checkasm_bench_new(dp_curr_a, dp_prev, deriv, DP_MAX_WIDTH, DP_MAX_PAD,
-                        true);
-}
-
-static void build_dp_row_pair(uint32_t *dp_top, uint32_t *dp_bottom,
-                               int width, int pad_size)
-{
-    CHECKASM_ALIGN(uint32_t dp_zero[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint16_t deriv1[DP_MAX_WIDTH]);
-    CHECKASM_ALIGN(uint16_t deriv2[DP_MAX_WIDTH]);
-
-    CLEAR_BUF(dp_zero);
-    checkasm_clear(dp_top, DP_MAX_LEN * sizeof(*dp_top));
-    checkasm_clear(dp_bottom, DP_MAX_LEN * sizeof(*dp_bottom));
-    INITIALIZE_BUF(deriv1);
-    INITIALIZE_BUF(deriv2);
-    for (int j = 0; j < width; j++) {
-        deriv1[j] &= 0xff;
-        deriv2[j] &= 0xff;
-    }
-
-    compute_dp_row(dp_top, dp_zero, deriv1, width, pad_size, true);
-    compute_dp_row(dp_bottom, dp_top, deriv2, width, pad_size, true);
-}
-
-static void check_compute_mask_row(void)
-{
-    CHECKASM_ALIGN(uint32_t dp_bottom[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint32_t dp_top[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint16_t mask_row_c[DP_MAX_WIDTH]);
-    CHECKASM_ALIGN(uint16_t mask_row_a[DP_MAX_WIDTH]);
-
-    checkasm_declare(void, uint16_t *, const uint32_t *, const uint32_t *,
-                      int, int, uint32_t);
-
-    if (!checkasm_check_func(get_compute_mask_row(checkasm_get_cpu_flags()),
-                              "compute_mask_row"))
-        return;
-
-    const uint32_t mask_index = 32;
-
-    for (size_t i = 0; i < sizeof(dp_row_sizes) / sizeof(*dp_row_sizes); i++) {
-        const int width = dp_row_sizes[i].width;
-        const int pad_size = dp_row_sizes[i].pad_size;
-
-        build_dp_row_pair(dp_top, dp_bottom, width, pad_size);
-
-        CLEAR_BUF(mask_row_c);
-        CLEAR_BUF(mask_row_a);
-
-        checkasm_call_ref(mask_row_c, dp_bottom, dp_top, width, pad_size,
-                           mask_index);
-        checkasm_call_new(mask_row_a, dp_bottom, dp_top, width, pad_size,
-                           mask_index);
-
-        char name[64];
-        snprintf(name, sizeof(name), "w%d_pad%d", width, pad_size);
-        checkasm_check1d(uint16_t, mask_row_c, mask_row_a, width, name);
-    }
-
-    build_dp_row_pair(dp_top, dp_bottom, DP_MAX_WIDTH, DP_MAX_PAD);
-    checkasm_bench_new(mask_row_a, dp_bottom, dp_top, DP_MAX_WIDTH,
-                        DP_MAX_PAD, mask_index);
-}
 
 static void check_decimate(void)
 {
@@ -507,14 +389,11 @@ static void check_calculate_c_values(void)
 
 void checkasm_check_cambi(void)
 {
-    check_get_derivative_data_for_row();
-    checkasm_report("get_derivative_data_for_row");
+    check_count_equal_row();
+    checkasm_report("count_equal_row");
 
-    check_compute_dp_row();
-    checkasm_report("compute_dp_row");
-
-    check_compute_mask_row();
-    checkasm_report("compute_mask_row");
+    check_mask_row();
+    checkasm_report("mask_row");
 
     check_decimate();
     checkasm_report("decimate");

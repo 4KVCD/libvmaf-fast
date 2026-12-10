@@ -52,22 +52,28 @@ typedef void (*VmafCValuesRow)(float *c_values, const uint16_t *histograms, cons
                                const int *diff_weights, const int *all_diffs,
                                const float *reciprocal_lut);
 
-void get_derivative_data_for_row(const uint16_t *image_data,
-                                  uint16_t *derivative_buffer, int width,
-                                  int height, int row, int stride);
+/* The spatial mask (get_spatial_mask_for_index) counts in bytes. Row `row`
+ * comes into each column's count of the pixels equal to their right and bottom
+ * neighbours, and the row whose equal pixels (0 or 1) are in `equal` leaves;
+ * then `equal` has row's. `below` is the row below, or `row` itself for the
+ * last one; the last column counts as equal to its right. Both buffers start
+ * as 0 and stay 0 past the width. */
+typedef void (*VmafCountEqualRow)(uint8_t *counts, uint8_t *equal, const uint16_t *row, const uint16_t *below, int width);
+void cambi_count_equal_row(uint8_t *counts, uint8_t *equal, const uint16_t *row, const uint16_t *below, int width);
+
+/* mask[j] = counts[j] + ... + counts[j + filter_size - 1] > mask_index */
+typedef void (*VmafMaskRow)(uint16_t *mask, const uint8_t *counts, int width, int filter_size, int mask_index);
+void cambi_mask_row(uint16_t *mask, const uint8_t *counts, int width, int filter_size, int mask_index);
+
+/* A row of these bytes: the columns, the filter's reach on both sides (filters
+ * of up to 11 x 11: the sums stay under 128), and 32 more for the SIMD ones,
+ * which read and write whole vectors. */
+#define CAMBI_MASK_COUNTS_STRIDE(width) (((width) + 31) / 32 * 32 + 64)
 
 void decimate(VmafPicture *image, unsigned width, unsigned height);
 
 void filter_mode(const VmafPicture *image, int width, int height,
                   uint16_t *buffer);
-
-void compute_dp_row(uint32_t *dp_curr, const uint32_t *dp_prev,
-                     const uint16_t *deriv, int width, int pad_size,
-                     bool deriv_valid);
-
-void compute_mask_row(uint16_t *mask_row, const uint32_t *dp_bottom,
-                       const uint32_t *dp_top, int width, int pad_size,
-                       uint32_t mask_index);
 
 void calculate_c_values_row(float *c_values, const uint16_t *histograms,
                              const uint16_t *image, const uint16_t *mask,

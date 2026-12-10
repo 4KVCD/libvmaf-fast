@@ -95,36 +95,26 @@ static const int g_contrast_weights[32] = {1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7
 
 typedef struct CambiBuffers {
     float *c_values;
-    uint32_t *mask_dp;
+    uint8_t *mask_counts;
     uint16_t *c_values_histograms;
     uint16_t *filter_mode_buffer;
     uint16_t *diffs_to_consider;
     uint16_t *tvi_for_diff;
-    uint16_t *derivative_buffer;
     int *diff_weights;
     int *all_diffs;
     uint16_t v_band_base;
     uint16_t v_band_size;
 } CambiBuffers;
 
-typedef void (*VmafDerivativeCalculator)(const uint16_t *image_data, uint16_t *derivative_buffer, int width, int height, int row, int stride);
 typedef void (*VmafFilterMode)(const VmafPicture *image, int width, int height, uint16_t *buffer);
 typedef void (*VmafDecimate)(VmafPicture *image, unsigned width, unsigned height);
 typedef void (*VmafCalcCValues)(VmafPicture *pic, const VmafPicture *mask_pic,
                                 float *c_values, uint16_t *histograms, uint16_t window_size,
                                 const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
                                 const int *diff_weights, const int *all_diffs, int width, int height);
-typedef void (*VmafComputeDpRow)(uint32_t *dp_curr, const uint32_t *dp_prev,
-                                 const uint16_t *deriv, int width, int pad_size, bool deriv_valid);
-typedef void (*VmafComputeMaskRow)(uint16_t *mask_row, const uint32_t *dp_bottom, const uint32_t *dp_top,
-                                   int width, int pad_size, uint32_t mask_index);
 typedef bool (*VmafSparsePooling)(const float *c_values, double topk, unsigned width,
                                   unsigned height, double *result);
 
-void compute_dp_row(uint32_t *dp_curr, const uint32_t *dp_prev,
-                    const uint16_t *deriv, int width, int pad_size, bool deriv_valid);
-void compute_mask_row(uint16_t *mask_row, const uint32_t *dp_bottom, const uint32_t *dp_top,
-                      int width, int pad_size, uint32_t mask_index);
 static bool spatial_pooling_sparse(const float *c_values, double topk, unsigned width,
                                    unsigned height, double *result);
 #if ARCH_X86
@@ -162,12 +152,11 @@ typedef struct CambiState {
     int cambi_high_res_speedup;
 
     FILE *heatmaps_files[NUM_SCALES];
-    VmafDerivativeCalculator derivative_callback;
     VmafCalcCValues calc_c_values_callback;
     VmafFilterMode filter_mode_callback;
     VmafDecimate decimate_callback;
-    VmafComputeDpRow compute_dp_row_callback;
-    VmafComputeMaskRow compute_mask_row_callback;
+    VmafCountEqualRow count_equal_row_callback;
+    VmafMaskRow mask_row_callback;
     VmafSparsePooling sparse_pooling_callback;
     CambiBuffers buffers;
     VmafDictionary *feature_name_dict;
@@ -467,14 +456,6 @@ int set_contrast_arrays(const uint16_t num_diffs, uint16_t **diffs_to_consider,
     return 0;
 }
 
-void get_derivative_data_for_row(const uint16_t *image_data, uint16_t *derivative_buffer, int width, int height, int row, int stride) {
-    for (int col = 0; col < width; col++) {
-        bool horizontal_derivative = (col == width - 1 || image_data[row * stride + col] == image_data[row * stride + col + 1]);
-        bool vertical_derivative = (row == height - 1 || image_data[row * stride + col] == image_data[(row + 1) * stride + col]);
-        derivative_buffer[col] = horizontal_derivative && vertical_derivative;
-    }
-}
-
 #ifdef _WIN32
     #define PATH_SEPARATOR '\\'
 #else
@@ -605,16 +586,10 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     s->buffers.c_values_histograms = aligned_malloc(ALIGN_CEIL((alloc_w * s->buffers.v_band_size + CAMBI_HISTOGRAM_SPARE) * sizeof(uint16_t)), 32);
     if (!s->buffers.c_values_histograms) return -ENOMEM;
 
-    int pad_size = MASK_FILTER_SIZE >> 1;
-    int dp_width = alloc_w + 2 * pad_size + 1;
-    int dp_height = 2 * pad_size + 2;
-
-    s->buffers.mask_dp = aligned_malloc(ALIGN_CEIL(dp_height * dp_width * sizeof(uint32_t)), 32);
-    if (!s->buffers.mask_dp) return -ENOMEM;
+    s->buffers.mask_counts = aligned_malloc((MASK_FILTER_SIZE + 1) * CAMBI_MASK_COUNTS_STRIDE(alloc_w), 32);
+    if (!s->buffers.mask_counts) return -ENOMEM;
     s->buffers.filter_mode_buffer = aligned_malloc(ALIGN_CEIL(3 * alloc_w * sizeof(uint16_t)), 32);
     if (!s->buffers.filter_mode_buffer) return -ENOMEM;
-    s->buffers.derivative_buffer = aligned_malloc(ALIGN_CEIL(alloc_w * sizeof(uint16_t)), 32);
-    if (!s->buffers.derivative_buffer) return -ENOMEM;
 
     if (s->heatmaps_path) {
         int err = mkdirp(s->heatmaps_path, 0770);
@@ -636,33 +611,28 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         }
     }
 
-    s->derivative_callback = get_derivative_data_for_row;
     s->calc_c_values_callback = calculate_c_values;
     s->filter_mode_callback = filter_mode;
     s->decimate_callback = decimate;
-    s->compute_dp_row_callback = compute_dp_row;
-    s->compute_mask_row_callback = compute_mask_row;
+    s->count_equal_row_callback = cambi_count_equal_row;
+    s->mask_row_callback = cambi_mask_row;
     s->sparse_pooling_callback = spatial_pooling_sparse;
 
 #if ARCH_X86
     unsigned flags = vmaf_get_cpu_flags();
     if (flags & VMAF_X86_CPU_FLAG_AVX2) {
-        s->derivative_callback = get_derivative_data_for_row_avx2;
         s->calc_c_values_callback = calculate_c_values_avx2;
         s->filter_mode_callback = filter_mode_avx2;
         s->decimate_callback = decimate_avx2;
-        s->compute_dp_row_callback = compute_dp_row_avx2;
-        s->compute_mask_row_callback = compute_mask_row_avx2;
+        s->count_equal_row_callback = cambi_count_equal_row_avx2;
+        s->mask_row_callback = cambi_mask_row_avx2;
         s->sparse_pooling_callback = spatial_pooling_sparse_avx2;
     }
 #elif ARCH_AARCH64
     if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) {
-        s->derivative_callback = get_derivative_data_for_row_neon;
         s->calc_c_values_callback = calculate_c_values_neon;
         s->filter_mode_callback = filter_mode_neon;
         s->decimate_callback = decimate_neon;
-        s->compute_dp_row_callback = compute_dp_row_neon;
-        s->compute_mask_row_callback = compute_mask_row_neon;
     }
 #endif
 
@@ -1011,113 +981,71 @@ static FORCE_INLINE uint16_t get_mask_index(unsigned input_width, unsigned input
     return (filter_size * filter_size + 3 * (ceil_log2(shifted_wh) - 11) - 1)>>1;
 }
 
+/* libvmaf-fast: the spatial mask in bytes, in place of upstream's get_derivative_data_for_row, compute_dp_row
+ * and compute_mask_row (and the table of sums in get_spatial_mask_for_index). */
+void cambi_count_equal_row(uint8_t *counts, uint8_t *equal, const uint16_t *row, const uint16_t *below, int width) {
+    const int last = width - 1;
+    for (int j = 0; j < last; j++) {
+        const uint8_t is_equal = (row[j] == row[j + 1]) & (row[j] == below[j]);
+        counts[j] += is_equal - equal[j];
+        equal[j] = is_equal;
+    }
+    const uint8_t is_equal = row[last] == below[last];
+    counts[last] += is_equal - equal[last];
+    equal[last] = is_equal;
+}
+
+void cambi_mask_row(uint16_t *mask, const uint8_t *counts, int width, int filter_size, int mask_index) {
+    // a column of the filter at a time: the compiler makes SIMD of it
+    for (int j = 0; j < width; j++)
+        mask[j] = counts[j];
+    for (int k = 1; k < filter_size; k++)
+        for (int j = 0; j < width; j++)
+            mask[j] += counts[j + k];
+    for (int j = 0; j < width; j++)
+        mask[j] = mask[j] > mask_index;
+}
+
 /*
-* This function calculates the horizontal and vertical derivatives of the image using 2x1 and 1x2 kernels.
-* We say a pixel has zero_derivative=1 if it's equal to its right and bottom neighbours, and =0 otherwise (edges also count as "equal").
-* This function then computes the sum of zero_derivative on the filter_size x filter_size square around each pixel
-* and stores 1 into the corresponding mask index iff this number is larger than mask_index.
-* To calculate the square sums, it uses a dynamic programming algorithm based on inclusion-exclusion.
-* To save memory, it uses a DP matrix of only the necessary size, rather than the full matrix, and indexes its rows cyclically.
+* The mask is 1 where more than mask_index pixels of the filter_size x filter_size square around a pixel are equal to
+* both their right and their bottom neighbour (the picture's edges count as equal, pixels outside it do not count).
+* The square moves down a row at a time: `buffer` holds which pixels of its last filter_size rows are equal (row i in
+* row i % filter_size), then how many of them each column has, with pad_size columns of 0 on both sides. At most
+* 7 x 7 pixels: every number fits a byte.
 */
-/*
- * Computes one DP row using a 1D row prefix sum + element-wise add of the previous DP row.
- * Equivalent to the SAT recurrence:
- *   dp[r][c] = a[r][c] + dp[r-1][c] + dp[r][c-1] - dp[r-1][c-1]
- * but rewritten as:
- *   R[c] = a[r][c] + R[c-1]                  (1D prefix sum of derivative)
- *   dp[r][c] = dp[r-1][c] + R[c]             (element-wise add, no inter-column dep)
- */
-void compute_dp_row(uint32_t *dp_curr, const uint32_t *dp_prev,
-                    const uint16_t *deriv, int width, int pad_size,
-                    bool deriv_valid) {
-    uint32_t prefix = 0;
-    int dp_offset = pad_size + 1;
-    int actual_width = deriv_valid ? width : 0;
-    int j;
-    for (j = 0; j < actual_width; j++) {
-        prefix += deriv[j];
-        dp_curr[dp_offset + j] = dp_prev[dp_offset + j] + prefix;
-    }
-    int n = width + pad_size;
-    for (; j < n; j++) {
-        dp_curr[dp_offset + j] = dp_prev[dp_offset + j] + prefix;
-    }
-}
-
-/*
- * For each output column j in [0, width), computes
- *   result = dp_bottom[j + delta] - dp_bottom[j] - dp_top[j + delta] + dp_top[j]
- *   mask_row[j] = (result > mask_index)
- * where delta = 2*pad_size + 1.
- */
-void compute_mask_row(uint16_t *mask_row,
-                      const uint32_t *dp_bottom, const uint32_t *dp_top,
-                      int width, int pad_size, uint32_t mask_index) {
-    const int delta = 2 * pad_size + 1;
-    for (int j = 0; j < width; j++) {
-        uint32_t result = dp_bottom[j + delta] + dp_top[j] - dp_bottom[j] - dp_top[j + delta];
-        mask_row[j] = (uint16_t)(result > mask_index);
-    }
-}
-
 static void get_spatial_mask_for_index(const VmafPicture *image, VmafPicture *mask,
-                                       uint32_t *dp, uint16_t *derivative_buffer, uint16_t mask_index,
-                                       uint16_t filter_size, int width, int height, VmafDerivativeCalculator derivative_callback,
-                                       VmafComputeDpRow compute_dp_row_callback,
-                                       VmafComputeMaskRow compute_mask_row_callback) {
-    uint16_t pad_size = filter_size >> 1;
-    uint16_t *image_data = image->data[0];
+                                       uint8_t *buffer, uint16_t mask_index, uint16_t filter_size,
+                                       int width, int height, VmafCountEqualRow count_equal_row_callback,
+                                       VmafMaskRow mask_row_callback) {
+    const int pad_size = filter_size >> 1;
+    const uint16_t *image_data = image->data[0];
     uint16_t *mask_data = mask->data[0];
-    ptrdiff_t stride = image->stride[0] >> 1;
+    const ptrdiff_t stride = image->stride[0] >> 1;
+    const int buffer_stride = CAMBI_MASK_COUNTS_STRIDE(width);
+    uint8_t *counts = &buffer[filter_size * buffer_stride];
+    memset(buffer, 0, (filter_size + 1) * buffer_stride);
 
-    int dp_width = width + 2 * pad_size + 1;
-    int dp_height = 2 * pad_size + 2;
-    memset(dp, 0, dp_width * dp_height * sizeof(uint32_t));
-
-    // Initial computation: fill dp except for the last row
-    for (int i = 0; i < pad_size; i++) {
-        bool deriv_valid = (i < height);
-        if (deriv_valid) {
-            derivative_callback(image_data, derivative_buffer, width, height, i, stride);
+    for (int i = 0; i < height + pad_size; i++) {
+        uint8_t *equal = &buffer[(i % filter_size) * buffer_stride];  // of the row that leaves, then of row i
+        if (i < height) {
+            const uint16_t *row = &image_data[i * stride];
+            const uint16_t *below = i == height - 1 ? row : row + stride;
+            count_equal_row_callback(&counts[pad_size], equal, row, below, width);
+        } else {
+            for (int j = 0; j < width; j++)
+                counts[pad_size + j] -= equal[j];
         }
-        int curr_row = i + pad_size + 1;
-        compute_dp_row_callback(&dp[curr_row * dp_width], &dp[(curr_row - 1) * dp_width],
-                       derivative_buffer, width, pad_size, deriv_valid);
-    }
-
-    // Start from the last row in the dp matrix
-    int prev_row = dp_height - 2;
-    int curr_row = dp_height - 1;
-    int curr_compute = pad_size + 1;
-    int bottom = (curr_compute + pad_size) % dp_height;
-    int top = (curr_compute + dp_height - pad_size - 1) % dp_height;
-    for (int i = pad_size; i < height + pad_size; i++) {
-        bool deriv_valid = (i < height);
-        if (deriv_valid) {
-            derivative_callback(image_data, derivative_buffer, width, height, i, stride);
-        }
-        compute_dp_row_callback(&dp[curr_row * dp_width], &dp[prev_row * dp_width],
-                       derivative_buffer, width, pad_size, deriv_valid);
-        prev_row = curr_row;
-        curr_row = (curr_row + 1 == dp_height ? 0 : curr_row + 1);
-
-        // Then use the values to compute the square sum for the curr_compute row.
-        compute_mask_row_callback(&mask_data[(i - pad_size) * stride],
-                          &dp[bottom * dp_width], &dp[top * dp_width],
-                          width, pad_size, mask_index);
-        curr_compute = (curr_compute + 1 == dp_height ? 0 : curr_compute + 1);
-        bottom = (bottom + 1 == dp_height ? 0 : bottom + 1);
-        top = (top + 1 == dp_height ? 0 : top + 1);
+        if (i >= pad_size)
+            mask_row_callback(&mask_data[(i - pad_size) * stride], counts, width, filter_size, mask_index);
     }
 }
 
-static void get_spatial_mask(const VmafPicture *image, VmafPicture *mask,
-                             uint32_t *dp, uint16_t *derivative_buffer, unsigned width, unsigned height,
-                             VmafDerivativeCalculator derivative_callback,
-                             VmafComputeDpRow compute_dp_row_callback,
-                             VmafComputeMaskRow compute_mask_row_callback) {
+static void get_spatial_mask(const VmafPicture *image, VmafPicture *mask, uint8_t *buffer,
+                             unsigned width, unsigned height, VmafCountEqualRow count_equal_row_callback,
+                             VmafMaskRow mask_row_callback) {
     uint16_t mask_index = get_mask_index(width, height, MASK_FILTER_SIZE);
-    get_spatial_mask_for_index(image, mask, dp, derivative_buffer, mask_index, MASK_FILTER_SIZE, width, height, derivative_callback, compute_dp_row_callback, compute_mask_row_callback);
+    get_spatial_mask_for_index(image, mask, buffer, mask_index, MASK_FILTER_SIZE, width, height,
+                               count_equal_row_callback, mask_row_callback);
 }
 
 static float c_value_pixel(const uint16_t *histograms, uint16_t value, const int *diff_weights,
@@ -1489,12 +1417,11 @@ static bool spatial_pooling_sparse_avx2(const float *c_values, double topk, unsi
 static int cambi_score(VmafPicture *pics, uint16_t window_size, double topk,
                        const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
                        CambiBuffers buffers,
-                       VmafDerivativeCalculator derivative_callback,
                        VmafCalcCValues calc_c_values_callback,
                        VmafFilterMode filter_mode_callback,
                        VmafDecimate decimate_callback,
-                       VmafComputeDpRow compute_dp_row_callback,
-                       VmafComputeMaskRow compute_mask_row_callback,
+                       VmafCountEqualRow count_equal_row_callback,
+                       VmafMaskRow mask_row_callback,
                        VmafSparsePooling sparse_pooling_callback,
                        double *score, bool write_heatmaps, FILE *heatmaps_files[],
                        int width, int height, int frame, bool cambi_high_res_speedup) {
@@ -1506,7 +1433,7 @@ static int cambi_score(VmafPicture *pics, uint16_t window_size, double topk,
     int scaled_width = width;
     int scaled_height = height;
 
-    get_spatial_mask(image, mask, buffers.mask_dp, buffers.derivative_buffer, width, height, derivative_callback, compute_dp_row_callback, compute_mask_row_callback);
+    get_spatial_mask(image, mask, buffers.mask_counts, width, height, count_equal_row_callback, mask_row_callback);
     for (unsigned scale = 0; scale < NUM_SCALES; scale++) {
         if (scale > 0 || cambi_high_res_speedup) {
             scaled_width = (scaled_width + 1) >> 1;
@@ -1555,8 +1482,8 @@ static int preprocess_and_extract_cambi(CambiState *s, VmafPicture *pic, double 
         topk = s->cambi_topk;
     }
     err = cambi_score(s->pics, window_size, topk, num_diffs, s->buffers.tvi_for_diff, s->vlt_luma,
-                      s->buffers, s->derivative_callback, s->calc_c_values_callback,
-                      s->filter_mode_callback, s->decimate_callback, s->compute_dp_row_callback, s->compute_mask_row_callback,
+                      s->buffers, s->calc_c_values_callback,
+                      s->filter_mode_callback, s->decimate_callback, s->count_equal_row_callback, s->mask_row_callback,
                       s->sparse_pooling_callback, score,
                       write_heatmaps, s->heatmaps_files, width, height, frame, (bool) s->cambi_high_res_speedup);
 
@@ -1616,12 +1543,11 @@ static int close_cambi(VmafFeatureExtractor *fex) {
     aligned_free(s->buffers.tvi_for_diff);
     aligned_free(s->buffers.c_values);
     aligned_free(s->buffers.c_values_histograms);
-    aligned_free(s->buffers.mask_dp);
+    aligned_free(s->buffers.mask_counts);
     aligned_free(s->buffers.filter_mode_buffer);
     aligned_free(s->buffers.diffs_to_consider);
     aligned_free(s->buffers.diff_weights);
     aligned_free(s->buffers.all_diffs);
-    aligned_free(s->buffers.derivative_buffer);
 
     if (s->heatmaps_path) {
         for (int scale = 0; scale < NUM_SCALES; scale++) {
