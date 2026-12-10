@@ -6,6 +6,8 @@
 #include "libvmaf/picture.h"
 #include "feature/feature_extractor.h"
 #include "feature/feature_collector.h"
+#include "feature/arm64/motion_neon.h"
+#include "feature/integer_motion.h"
 
 enum { NOISE, ENDS, FLAT, CONTENTS };
 
@@ -94,7 +96,7 @@ static char *test_motion_neon_matches_scalar()
 
     vmaf_init_cpu();
 
-    static const unsigned depths[] = { 8, 9, 10, 12, 14, 16 };
+    static const unsigned depths[] = { 8, 9, 10, 12, 14, 15, 16 };
     for (unsigned s = 0; s < n_sizes; s++)
         for (unsigned d = 0; d < sizeof(depths) / sizeof(depths[0]); d++)
             for (unsigned run = 0; run < 3 * CONTENTS; run++) {
@@ -119,8 +121,78 @@ static char *test_motion_neon_matches_scalar()
     return NULL;
 }
 
+// What the pipelines' pictures hold: noise, its ends, the ends in turn along a row
+// or down a column, a difference in only one column of each eight (in their lower
+// or upper half), or the largest difference everywhere, of either sign.
+enum { P_NOISE, P_ENDS, P_COLUMNS, P_ROWS, P_LOWER, P_UPPER, P_LARGEST, P_SMALLEST, P_CONTENTS };
+
+static unsigned pipeline_sample(unsigned max, int content, int picture, int x, int y)
+{
+    switch (content) {
+    case P_NOISE: return (unsigned)rand() % (max + 1);
+    case P_ENDS: return rand() & 1 ? max : 0;
+    case P_COLUMNS: return (x + picture) & 1 ? max : 0;
+    case P_ROWS: return (y + picture) & 1 ? max : 0;
+    case P_LOWER: return picture && x % 8 == 1 ? max : 0;
+    case P_UPPER: return picture && x % 8 == 6 ? max : 0;
+    default: return picture == (content == P_SMALLEST) ? max : 0;
+    }
+}
+
+// The pipelines themselves, with odd strides and starts of the pictures.
+static int pipelines_match(int w, int h, unsigned bpc, int content)
+{
+    // Below 3 rows or columns, the mirrored ones lie up to two outside of what is
+    // there, in the C code too: those have to exist to compare the two.
+    enum { EDGE = 2 };
+    const int rows = h < 3 ? h + 2 * EDGE : h, first = h < 3 ? EDGE : 0;
+    const unsigned max = (1u << bpc) - 1;
+    uint8_t *data[2];
+    const uint8_t *pic[2];
+    ptrdiff_t stride[2];
+    for (int p = 0; p < 2; p++) {
+        const int step = w + 3 + 4 * p, start = 1 + p;
+        // As large as the picture exactly, so a sanitizer sees a read past its end.
+        const size_t size = (size_t)step * (rows - 1) + start + w, bytes = bpc > 8 ? 2 : 1;
+        data[p] = malloc(size * bytes);
+        for (size_t k = 0; k < size; k++) {
+            const unsigned value = pipeline_sample(max, content, p, (int)(k % step) - start, (int)(k / step));
+            if (bpc > 8)
+                ((uint16_t *)data[p])[k] = (uint16_t)value;
+            else
+                data[p][k] = (uint8_t)value;
+        }
+        stride[p] = step * (ptrdiff_t)bytes;
+        pic[p] = data[p] + first * stride[p] + start * (ptrdiff_t)bytes;
+    }
+
+    const int edge = w < 3 ? EDGE : 0;
+    int32_t *const row = calloc(w + 2 * edge, sizeof *row);
+    const uint64_t c = (bpc > 8 ? motion_score_pipeline_16 : motion_score_pipeline_8)
+        (pic[0], stride[0], pic[1], stride[1], row + edge, w, h, bpc);
+    const uint64_t neon = (bpc > 8 ? motion_score_pipeline_16_neon : motion_score_pipeline_8_neon)
+        (pic[0], stride[0], pic[1], stride[1], row + edge, w, h, bpc);
+    free(row);
+    free(data[0]);
+    free(data[1]);
+    return c == neon;
+}
+
+static char *test_pipelines_match_c()
+{
+    srand(1);
+    for (int w = 1; w <= 70; w++)
+        for (int h = 1; h <= 8; h++)
+            for (unsigned bpc = 8; bpc <= 16; bpc++)
+                for (int content = 0; content < P_CONTENTS; content++)
+                    mu_assert("the NEON pipeline differs from the C one",
+                              pipelines_match(w, h, bpc, content));
+    return NULL;
+}
+
 char *run_tests()
 {
     mu_run_test(test_motion_neon_matches_scalar);
+    mu_run_test(test_pipelines_match_c);
     return NULL;
 }

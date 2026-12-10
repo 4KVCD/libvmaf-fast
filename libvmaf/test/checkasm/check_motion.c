@@ -59,26 +59,21 @@ static motion_pipeline_fn get_pipeline_8(unsigned cpu_flags)
     return fn;
 }
 
-static motion_pipeline_fn get_pipeline_16(unsigned cpu_flags, unsigned bpc)
+static motion_pipeline_fn get_pipeline_16(unsigned cpu_flags)
 {
-#if ARCH_X86
-    (void) bpc;
     motion_pipeline_fn fn = motion_score_pipeline_16;
+#if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
         fn = motion_score_pipeline_16_avx2;
 #if HAVE_AVX512
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512)
         fn = motion_score_pipeline_16_avx512;
 #endif
-    return fn;
 #elif ARCH_AARCH64
-    return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) && bpc <= 14 ?
-        motion_score_pipeline_16_neon : motion_score_pipeline_16;
-#else
-    (void) cpu_flags;
-    (void) bpc;
-    return 0;
+    if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
+        fn = motion_score_pipeline_16_neon;
 #endif
+    return fn;
 }
 
 #define MAX_WIDTH  256
@@ -141,7 +136,7 @@ static void check_motion_16(unsigned bpc)
     checkasm_declare(uint64_t, const uint8_t *, ptrdiff_t, const uint8_t *,
                       ptrdiff_t, int32_t *, unsigned, unsigned, unsigned);
 
-    if (checkasm_check_func(get_pipeline_16(checkasm_get_cpu_flags(), bpc),
+    if (checkasm_check_func(get_pipeline_16(checkasm_get_cpu_flags()),
                              "motion_score_pipeline_16_%dbpc", bpc))
     {
         INITIALIZE_BUF(prev);

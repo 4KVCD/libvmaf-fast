@@ -293,7 +293,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) {
         if (bpc == 8)
             s->pipeline = motion_score_pipeline_8_neon;
-        else if (bpc <= 14)
+        else
             s->pipeline = motion_score_pipeline_16_neon;
     }
 #endif
