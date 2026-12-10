@@ -33,6 +33,8 @@
 
 #if ARCH_X86
 #include "feature/x86/cambi_avx2.h"
+#elif ARCH_AARCH64
+#include "feature/arm64/cambi_neon.h"
 #endif
 
 static VmafCountEqualRow get_count_equal_row(unsigned cpu_flags)
@@ -49,6 +51,8 @@ static VmafMaskRow get_mask_row(unsigned cpu_flags)
 {
 #if ARCH_X86
     return cpu_flags & VMAF_X86_CPU_FLAG_AVX2 ? cambi_mask_row_avx2 : cambi_mask_row;
+#elif ARCH_AARCH64
+    return cpu_flags & VMAF_ARM_CPU_FLAG_NEON ? cambi_mask_row_neon : cambi_mask_row;
 #else
     (void) cpu_flags;
     return 0;

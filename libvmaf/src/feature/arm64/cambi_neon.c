@@ -29,6 +29,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "libvmaf/picture.h"
 #include "cambi_neon.h"
@@ -386,6 +387,35 @@ void cambi_u16_round_shr_row_neon(const uint16_t *src, uint16_t *dst, int width,
     }
     for (; j < width; j++)
         dst[j] = (src[j] + (1 << (shift - 1))) >> shift;
+}
+
+/* cambi_mask_row of 32 columns */
+static inline void mask_32(uint16_t *mask, const uint8_t *counts, int filter_size, uint8x16_t mask_index)
+{
+    uint8x16_t sums[2] = { vld1q_u8(counts), vld1q_u8(&counts[16]) };
+    for (int k = 1; k < filter_size; k++) {
+        sums[0] = vaddq_u8(sums[0], vld1q_u8(&counts[k]));
+        sums[1] = vaddq_u8(sums[1], vld1q_u8(&counts[k + 16]));
+    }
+    for (int i = 0; i < 2; i++) {
+        const uint8x16_t bytes = vandq_u8(vcgtq_u8(sums[i], mask_index), vdupq_n_u8(1));
+        vst1q_u16(&mask[16 * i], vmovl_u8(vget_low_u8(bytes)));
+        vst1q_u16(&mask[16 * i + 8], vmovl_high_u8(bytes));
+    }
+}
+
+/* CAMBI_MASK_COUNTS_STRIDE leaves room to read 32 counts from every column */
+void cambi_mask_row_neon(uint16_t *mask, const uint8_t *counts, int width, int filter_size, int mask_index)
+{
+    const uint8x16_t index = vdupq_n_u8((uint8_t)mask_index);
+    int j = 0;
+    for (; j + 32 <= width; j += 32)
+        mask_32(&mask[j], &counts[j], filter_size, index);
+    if (j < width) {
+        uint16_t last[32];
+        mask_32(last, &counts[j], filter_size, index);
+        memcpy(&mask[j], last, (width - j) * sizeof(*mask));
+    }
 }
 
 /* The largest sample of a row, two running maxima for 16 samples a step. */

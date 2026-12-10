@@ -633,6 +633,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         s->calc_c_values_callback = calculate_c_values_neon;
         s->filter_mode_callback = filter_mode_neon;
         s->decimate_callback = decimate_neon;
+        s->mask_row_callback = cambi_mask_row_neon;
     }
 #endif
 

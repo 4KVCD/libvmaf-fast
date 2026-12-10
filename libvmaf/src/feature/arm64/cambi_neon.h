@@ -30,6 +30,7 @@ struct VmafPicture;
 void decimate_neon(struct VmafPicture *image, unsigned width, unsigned height);
 void filter_mode_neon(const struct VmafPicture *image, int width, int height, uint16_t *buffer);
 
+void cambi_mask_row_neon(uint16_t *mask, const uint8_t *counts, int width, int filter_size, int mask_index);
 void cambi_update_run_neon(uint16_t *counts, int first, int last, int pad_size, int width, int sign);
 void cambi_update_histograms_neon(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
                                   int leaving, int entering, int width, ptrdiff_t stride,
