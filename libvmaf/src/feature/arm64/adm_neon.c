@@ -1008,23 +1008,19 @@ void adm_decouple_s123_neon(AdmBuffer *buf, int w, int h, int stride,
 static inline uint64_t i4_adm_cubes(const int32_t *row, int left, int right, bool quarter,
                                     int shift_cub)
 {
-    // The C code adds a whole unit, not half of one, to the squares. Doubled (or
-    // times four), their high halves are the shifted ones.
-    const uint64x2_t unit = vdupq_n_u64(1ull << 32);
-    const uint64x2_t round = vdupq_n_u64(1ull << (shift_cub - 1));
     const int64x2_t shift = vdupq_n_s64(-shift_cub);
     uint64x2_t sum_lo = vdupq_n_u64(0), sum_hi = vdupq_n_u64(0);
     int j = left;
     for (; j + 4 <= right; j += 4) {
-        const uint32x4_t a = vreinterpretq_u32_s32(vabsq_s32(vld1q_s32(row + j)));
-        const uint32x4_t twice = vaddq_u32(a, a), b = quarter ? twice : a;
-        const uint64x2_t square_lo = vmlal_u32(unit, vget_low_u32(twice), vget_low_u32(b));
-        const uint64x2_t square_hi = vmlal_high_u32(unit, twice, b);
-        const uint32x4_t square = vuzp2q_u32(vreinterpretq_u32_u64(square_lo), vreinterpretq_u32_u64(square_hi));
-        const uint64x2_t cube_lo = vmlal_u32(round, vget_low_u32(square), vget_low_u32(a));
-        const uint64x2_t cube_hi = vmlal_high_u32(round, square, a);
-        sum_lo = vaddq_u64(sum_lo, vshlq_u64(cube_lo, shift));
-        sum_hi = vaddq_u64(sum_hi, vshlq_u64(cube_hi, shift));
+        // The square's doubled high half. Twice as large for a quarter, which still fits:
+        // the coefficients of scale 2 stay below 2^30.
+        const int32x4_t a = vabsq_s32(vld1q_s32(row + j));
+        const int32x4_t high = quarter ? vqdmulhq_s32(vaddq_s32(a, a), a) : vqdmulhq_s32(a, a);
+        // (The C code adds a whole unit, not half of one, to the squares.)
+        const uint32x4_t square = vaddq_u32(vreinterpretq_u32_s32(high), vdupq_n_u32(1));
+        const uint32x4_t u = vreinterpretq_u32_s32(a);
+        sum_lo = vaddq_u64(sum_lo, vrshlq_u64(vmull_u32(vget_low_u32(square), vget_low_u32(u)), shift));
+        sum_hi = vaddq_u64(sum_hi, vrshlq_u64(vmull_high_u32(square, u), shift));
     }
     uint64_t sum = vaddvq_u64(vaddq_u64(sum_lo, sum_hi));
     for (; j < right; ++j) {
