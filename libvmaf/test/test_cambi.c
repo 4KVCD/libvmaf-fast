@@ -475,25 +475,26 @@ static char *test_update_histograms()
     return NULL;
 }
 
-/* A picture with fewer rows than half the window, as a very wide one has at
- * the small scales (354x16's last scale has 1 row, the window 3 pixels on each
- * side): nothing is written outside its c-values, and they are those of the
- * same rows in a taller picture whose other rows are masked. The rows below
- * the picture, left from the scale before, do not count. */
-static char *test_fewer_rows_than_half_the_window()
+/* A picture with fewer rows or columns than half the window, as a very wide or
+ * narrow one has at the small scales (354x16's last scale has 1 row, the window
+ * 3 pixels on each side): nothing is written outside its c-values, and they are
+ * those of the same pixels in a larger picture that is masked around them. The
+ * pixels below and right of the picture, left from the scale before, do not
+ * count. */
+static char *test_smaller_than_half_the_window()
 {
-    enum { WIDTH = 24, TALL = 20, GUARD = 8 * WIDTH, NUM_DIFFS = 4 };
+    enum { LARGE = 24, SMALL = 9, GUARD = 8 * LARGE, NUM_DIFFS = 4 };
     const uint16_t tvi_for_diff[NUM_DIFFS] = { 178, 305, 432, 559 };
-    uint16_t *diffs = NULL, *histograms = malloc((WIDTH * 560 + CAMBI_HISTOGRAM_SPARE) * sizeof(uint16_t));
+    uint16_t *diffs = NULL, *histograms = malloc((LARGE * 560 + CAMBI_HISTOGRAM_SPARE) * sizeof(uint16_t));
     int *weights = NULL, *all_diffs = NULL;
-    float expected[TALL * WIDTH], buffer[GUARD + TALL * WIDTH + GUARD];
-    VmafPicture image, mask, tall_mask;
+    float expected[LARGE * LARGE], buffer[GUARD + LARGE * LARGE + GUARD];
+    VmafPicture image, mask, large_mask;
     VmafCalcCValues passes[2] = { calculate_c_values };
     int err = set_contrast_arrays(NUM_DIFFS, &diffs, &weights, &all_diffs);
-    err |= vmaf_picture_alloc(&image, VMAF_PIX_FMT_YUV400P, 10, WIDTH, TALL);
-    err |= vmaf_picture_alloc(&mask, VMAF_PIX_FMT_YUV400P, 10, WIDTH, TALL);
-    err |= vmaf_picture_alloc(&tall_mask, VMAF_PIX_FMT_YUV400P, 10, WIDTH, TALL);
-    mu_assert("test_fewer_rows_than_half_the_window alloc error", !err && histograms);
+    err |= vmaf_picture_alloc(&image, VMAF_PIX_FMT_YUV400P, 10, LARGE, LARGE);
+    err |= vmaf_picture_alloc(&mask, VMAF_PIX_FMT_YUV400P, 10, LARGE, LARGE);
+    err |= vmaf_picture_alloc(&large_mask, VMAF_PIX_FMT_YUV400P, 10, LARGE, LARGE);
+    mu_assert("test_smaller_than_half_the_window alloc error", !err && histograms);
     vmaf_init_cpu();
 #if ARCH_X86
     if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2) passes[1] = calculate_c_values_avx2;
@@ -501,33 +502,36 @@ static char *test_fewer_rows_than_half_the_window()
     if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) passes[1] = calculate_c_values_neon;
 #endif
     const ptrdiff_t stride = image.stride[0] / 2;
-    for (int i = 0; i < TALL * stride; i++) {
-        ((uint16_t *) image.data[0])[i] = 100 + i % stride / 5 % 3;
+    for (int i = 0; i < LARGE * stride; i++) {
+        ((uint16_t *) image.data[0])[i] = 100 + i % stride % 3;
         ((uint16_t *) mask.data[0])[i] = 1;
     }
-    for (int height = 1; height <= 9; height++) {
-        memset(tall_mask.data[0], 0, TALL * tall_mask.stride[0]);
-        memcpy(tall_mask.data[0], mask.data[0], height * mask.stride[0]);
-        for (int window_size = 3; window_size <= 13; window_size += 2) {
+    for (int n = 0; n < 2 * SMALL; n++) {
+        const int width = n < SMALL ? LARGE : n - SMALL + 1, height = n < SMALL ? n + 1 : LARGE;
+        memset(large_mask.data[0], 0, LARGE * large_mask.stride[0]);
+        for (int i = 0; i < height; i++)
+            memcpy((uint16_t *) large_mask.data[0] + i * stride, mask.data[0], width * sizeof(uint16_t));
+        for (int window_size = 3; window_size <= 2 * SMALL + 7; window_size += 2) {
+            calculate_c_values(&image, &large_mask, expected, histograms, window_size, NUM_DIFFS, tvi_for_diff, 0,
+                               weights, all_diffs, LARGE, LARGE);
+            mu_assert("no banding to compare", width == 1 || expected[0] > 0.0f);
             for (int p = 0; p < 2 && passes[p]; p++) {
-                passes[0](&image, &tall_mask, expected, histograms, window_size, NUM_DIFFS, tvi_for_diff, 0, weights,
-                          all_diffs, WIDTH, TALL);
-                mu_assert("no banding to compare", expected[4] > 0.0f);
-                for (int i = 0; i < GUARD + TALL * WIDTH + GUARD; i++)
+                for (int i = 0; i < GUARD + LARGE * LARGE + GUARD; i++)
                     buffer[i] = -1.0f;
                 passes[p](&image, &mask, &buffer[GUARD], histograms, window_size, NUM_DIFFS, tvi_for_diff, 0, weights,
-                          all_diffs, WIDTH, height);
-                mu_assert("c-values of a picture with few rows",
-                          !memcmp(&buffer[GUARD], expected, height * WIDTH * sizeof(float)));
+                          all_diffs, width, height);
+                for (int i = 0; i < height; i++)
+                    mu_assert("c-values of a small picture",
+                              !memcmp(&buffer[GUARD + i * width], &expected[i * LARGE], width * sizeof(float)));
                 for (int i = 0; i < GUARD; i++)
                     mu_assert("c-values written outside the picture",
-                              buffer[i] == -1.0f && buffer[GUARD + height * WIDTH + i] == -1.0f);
+                              buffer[i] == -1.0f && buffer[GUARD + height * width + i] == -1.0f);
             }
         }
     }
     vmaf_picture_unref(&image);
     vmaf_picture_unref(&mask);
-    vmaf_picture_unref(&tall_mask);
+    vmaf_picture_unref(&large_mask);
     aligned_free(diffs);
     aligned_free(weights);
     aligned_free(all_diffs);
@@ -1095,7 +1099,7 @@ char *run_tests()
     mu_run_test(test_get_spatial_mask_for_index);
 
     mu_run_test(test_calculate_c_values);
-    mu_run_test(test_fewer_rows_than_half_the_window);
+    mu_run_test(test_smaller_than_half_the_window);
     mu_run_test(test_c_value_pixel);
     mu_run_test(test_update_run);
     mu_run_test(test_update_histograms);

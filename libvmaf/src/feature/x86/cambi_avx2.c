@@ -179,20 +179,19 @@ static inline int lowest_bit(uint32_t m) {
 void cambi_update_histograms_avx2(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
                                   int leaving, int entering, int width, ptrdiff_t stride, uint16_t pad_size,
                                   uint16_t v_band_base, uint16_t v_band_size) {
-    const int cols = MAX(width, pad_size);
     const __m256i base = _mm256_set1_epi16((short)v_band_base), size = _mm256_set1_epi16((short)v_band_size);
     const __m256i no_values = _mm256_set1_epi16(-1);
     CambiRun removed = { CAMBI_NO_VALUE, 0 }, added = { CAMBI_NO_VALUE, 0 };
     __m256i removed_before = no_values, added_before = no_values;
-    for (int j = 0; j < cols; j += 16) {
+    for (int j = 0; j < width; j += 16) {
         __m256i old_rows = no_values, new_rows = no_values;
         if (leaving != CAMBI_NO_ROW)
             old_rows = histogram_rows(&image[leaving * stride + j], &mask[leaving * stride + j], base, size);
         if (entering != CAMBI_NO_ROW)
             new_rows = histogram_rows(&image[entering * stride + j], &mask[entering * stride + j], base, size);
         __m256i unchanged = _mm256_cmpeq_epi16(old_rows, new_rows);
-        if (cols - j < 16)  // nothing from column `cols` on
-            unchanged = _mm256_or_si256(unchanged, _mm256_xor_si256(first_lanes(cols - j), no_values));
+        if (width - j < 16)  // nothing from column `width` on
+            unchanged = _mm256_or_si256(unchanged, _mm256_xor_si256(first_lanes(width - j), no_values));
         old_rows = _mm256_or_si256(old_rows, unchanged);
         new_rows = _mm256_or_si256(new_rows, unchanged);
 
@@ -210,8 +209,8 @@ void cambi_update_histograms_avx2(uint16_t *histograms, const uint16_t *image, c
             cambi_continue_run(&added, row[k], j + k, histograms, width, pad_size, 1, cambi_update_run_avx2);
         }
     }
-    cambi_continue_run(&removed, CAMBI_NO_VALUE, cols, histograms, width, pad_size, -1, cambi_update_run_avx2);
-    cambi_continue_run(&added, CAMBI_NO_VALUE, cols, histograms, width, pad_size, 1, cambi_update_run_avx2);
+    cambi_continue_run(&removed, CAMBI_NO_VALUE, width, histograms, width, pad_size, -1, cambi_update_run_avx2);
+    cambi_continue_run(&added, CAMBI_NO_VALUE, width, histograms, width, pad_size, 1, cambi_update_run_avx2);
 }
 
 void calculate_c_values_row_avx2(

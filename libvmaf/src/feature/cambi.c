@@ -1149,8 +1149,6 @@ static FORCE_INLINE uint16_t histogram_row(uint16_t value, uint16_t mask, uint16
 static void update_histograms(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
                               int leaving, int entering, int width, ptrdiff_t stride, uint16_t pad_size,
                               uint16_t v_band_base, uint16_t v_band_size) {
-    // a picture narrower than half the window counts its rows' padding too
-    const int cols = MAX(width, pad_size);
     const uint16_t *old_image = NULL, *old_mask = NULL, *new_image = NULL, *new_mask = NULL;
     if (leaving != CAMBI_NO_ROW) {
         old_image = &image[leaving * stride];
@@ -1161,7 +1159,7 @@ static void update_histograms(uint16_t *histograms, const uint16_t *image, const
         new_mask = &mask[entering * stride];
     }
     CambiRun removed = { CAMBI_NO_VALUE, 0 }, added = { CAMBI_NO_VALUE, 0 };
-    for (int j = 0; j < cols; j++) {
+    for (int j = 0; j < width; j++) {
         uint16_t old_row = old_image ? histogram_row(old_image[j], old_mask[j], v_band_base, v_band_size) : CAMBI_NO_VALUE;
         uint16_t new_row = new_image ? histogram_row(new_image[j], new_mask[j], v_band_base, v_band_size) : CAMBI_NO_VALUE;
         if (old_row == new_row)
@@ -1169,8 +1167,8 @@ static void update_histograms(uint16_t *histograms, const uint16_t *image, const
         cambi_continue_run(&removed, old_row, j, histograms, width, pad_size, -1, update_run);
         cambi_continue_run(&added, new_row, j, histograms, width, pad_size, 1, update_run);
     }
-    cambi_continue_run(&removed, CAMBI_NO_VALUE, cols, histograms, width, pad_size, -1, update_run);
-    cambi_continue_run(&added, CAMBI_NO_VALUE, cols, histograms, width, pad_size, 1, update_run);
+    cambi_continue_run(&removed, CAMBI_NO_VALUE, width, histograms, width, pad_size, -1, update_run);
+    cambi_continue_run(&added, CAMBI_NO_VALUE, width, histograms, width, pad_size, 1, update_run);
 }
 
 void cambi_c_values_pass(const VmafPicture *pic, const VmafPicture *mask_pic,
