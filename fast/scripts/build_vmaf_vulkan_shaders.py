@@ -5,7 +5,7 @@ for the other systems' builds (build_vmaf_vulkan_macos.sh).
 
 The shaders, their definitions and their order are read from
 build_vmaf_vulkan.ps1's $shaders table, so that there is one list; the
-NoContraction decorations are added as its Add-NoContraction adds them.
+NoContraction decorations are added as embed_shaders.cpp adds them there.
 
     python3 build_vmaf_vulkan_shaders.py [--moltenvk] SLANGC OUTPUT_FOLDER [DEFINITION ...]
 
@@ -58,7 +58,7 @@ def shader_table() -> list[tuple[str, str, list[str]]]:
 
 def add_no_contraction(spirv: bytes) -> bytes:
     """Every float multiply, add, subtract and negation decorated
-    NoContraction (build_vmaf_vulkan.ps1's Add-NoContraction): the
+    NoContraction (as embed_shaders.cpp's without_contraction): the
     decorations before the module's first."""
     words = list(struct.unpack(f"<{len(spirv) // 4}I", spirv))
     if words[0] != 0x07230203:

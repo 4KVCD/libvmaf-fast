@@ -7,13 +7,19 @@
 # pow() and log2() as libvmaf does, and needs only Windows and a Vulkan
 # driver (vulkan-1.dll is loaded when first used).
 #
-# Needs git and Visual Studio 2022 Build Tools (C++). Slang is downloaded.
+# Needs git, Visual Studio 2022 Build Tools (C++) and Ninja, which their
+# CMake tools bring (see Find-Ninja). Slang is downloaded.
+#
+# A build after a change builds only what the change reaches. A DLL to be
+# released is built with -Clean.
 param(
     [string]$SlangVersion = '2026.10.2',
     [string]$SlangSha256 = 'f21fca4ba78bfb366ef3b282b4926e3efca61c2ffd72a482b024c9f8413331d0',
     [string]$VulkanHeadersCommit = '3c65a01745e4a1134d32b9c2c456472212dba16d',  # 2026-09-25
-    [string]$WorkDirectory = (Join-Path $env:TEMP 'vmaf-vulkan-build'),
-    [string]$OutputDirectory = ''  # default: fast/dist/vmaf_vulkan
+    [string]$WorkDirectory = (Join-Path $env:TEMP 'vmaf-vulkan-build'),  # Slang and the headers, for every checkout
+    [string]$OutputDirectory = '',  # default: fast/dist/vmaf_vulkan
+    [string]$Python = 'python',  # one with Ninja (pip install ninja), where there is no other
+    [switch]$Clean  # builds everything anew, in an emptied build folder
 )
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
@@ -134,7 +140,7 @@ $shaders = [ordered]@{
     'adm_fused_next_sum64'     = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'SLIDE=1', 'BAND=8', 'NEXT_SCALE=1', 'WAVE_INT64=1'
     'adm_rowsum'        = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'ROWSUM=1'
     # VMAF v1's SpEED chroma (shaders/speed.slang): float sums in libvmaf's
-    # order, each multiply and add rounded (NO_CONTRACTION: see Add-NoContraction).
+    # order, each multiply and add rounded (NO_CONTRACTION: see embed_shaders.cpp).
     'speed_dec'         = 'speed', 'STAGE=1', 'NO_CONTRACTION=1'
     'speed_dec_img'     = 'speed', 'STAGE=1', 'NO_CONTRACTION=1', 'FROM_IMAGE=1'
     'speed_dec_split'   = 'speed', 'STAGE=1', 'NO_CONTRACTION=1', 'SPLIT=1'  # vv_export_part's two buffers
@@ -163,42 +169,6 @@ $shaders = [ordered]@{
     'ms_ssim_next_16'   = 'ms_ssim', 'STAGE=2', 'BPC16=1', 'NO_CONTRACTION=1'
 }
 
-# A SPIR-V module with every float multiply, add, subtract and negation
-# decorated NoContraction, which forbids the driver to fuse a multiply and an
-# add (Vulkan otherwise lets it). Slang drops HLSL's `precise`, which is what
-# would ask for this. The decorations go before the module's first.
-function Add-NoContraction([byte[]]$bytes) {
-    $count = $bytes.Length / 4
-    $words = New-Object 'uint32[]' $count
-    [Buffer]::BlockCopy($bytes, 0, $words, 0, $bytes.Length)
-    if ($words[0] -ne 0x07230203) { throw 'not a SPIR-V module' }
-    $ids = [System.Collections.Generic.List[uint32]]::new()
-    $first = -1
-    $i = 5
-    while ($i -lt $count) {
-        $opcode = $words[$i] -band 0xFFFF
-        $length = $words[$i] -shr 16
-        if ($length -eq 0 -or $i + $length -gt $count) { throw 'a malformed SPIR-V module' }
-        if ($first -lt 0 -and ($opcode -eq 71 -or $opcode -eq 72)) { $first = $i }  # OpDecorate, OpMemberDecorate
-        if ($opcode -in 127, 129, 131, 133) { $ids.Add($words[$i + 2]) }  # OpFNegate, OpFAdd, OpFSub, OpFMul
-        $i += $length
-    }
-    if ($first -lt 0) { throw 'a SPIR-V module without decorations' }
-    $patched = New-Object 'uint32[]' ($count + 3 * $ids.Count)
-    [Array]::Copy($words, 0, $patched, 0, $first)
-    $at = $first
-    foreach ($id in $ids) {
-        $patched[$at] = [uint32]0x00030047  # OpDecorate, 3 words
-        $patched[$at + 1] = $id
-        $patched[$at + 2] = [uint32]42      # NoContraction
-        $at += 3
-    }
-    [Array]::Copy($words, $first, $patched, $at, $count - $first)
-    $out = New-Object 'byte[]' ($patched.Length * 4)
-    [Buffer]::BlockCopy($patched, 0, $out, 0, $out.Length)
-    return , $out
-}
-
 function Invoke-Checked([string]$what, [scriptblock]$command) {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -207,139 +177,196 @@ function Invoke-Checked([string]$what, [scriptblock]$command) {
     if ($LASTEXITCODE -ne 0) { throw "$what failed (exit code $LASTEXITCODE)" }
 }
 
+# Makes $Folder with $Make, which is given another folder to fill: renamed
+# when it is whole, so that a download cut short, or another checkout's build
+# doing the same, never leaves half of it there.
+function New-WholeFolder([string]$Folder, [scriptblock]$Make) {
+    if (Test-Path -LiteralPath $Folder) { return }
+    $partial = "$Folder.partial-$PID"
+    try {
+        & $Make $partial
+        if (-not (Test-Path -LiteralPath $Folder)) { Move-Item -LiteralPath $partial -Destination $Folder }
+    } finally {
+        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force }
+    }
+}
+
+# Ninja: Visual Studio's (its CMake tools bring one), one on the PATH, or the
+# Python's that builds libvmaf (README.md).
+function Find-Ninja([string]$VisualStudio) {
+    $own = Join-Path $VisualStudio 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
+    if (Test-Path -LiteralPath $own) { return $own }
+    $onPath = Get-Command ninja.exe -ErrorAction SilentlyContinue
+    if ($onPath) { return $onPath.Source }
+    if (Get-Command $Python -ErrorAction SilentlyContinue) {
+        $ErrorActionPreference = 'Continue'  # (a Python without it says so on stderr)
+        $found = & $Python -c "import ninja, os; print(os.path.join(ninja.BIN_DIR, 'ninja.exe'))" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $found) { return $found }
+    }
+    throw 'Ninja was not found: winget install Ninja-build.Ninja (or pip install ninja, and -Python <that Python>)'
+}
+
 New-Item -ItemType Directory -Path $WorkDirectory -Force | Out-Null
 
-# Slang, the shader compiler.
+# Slang, the shader compiler, and the Vulkan headers: in the work directory,
+# for every checkout's build.
 $slang = Join-Path $WorkDirectory "slang-$SlangVersion"
 $slangc = Join-Path $slang 'bin/slangc.exe'
-if (-not (Test-Path $slangc)) {
-    $archive = Join-Path $WorkDirectory "slang-$SlangVersion.zip"
+if ((Test-Path $slang) -and -not (Test-Path $slangc)) { Remove-Item -Recurse -Force $slang }
+New-WholeFolder $slang {
+    param($folder)
+    $archive = "$folder.zip"
     $url = "https://github.com/shader-slang/slang/releases/download/v$SlangVersion/slang-$SlangVersion-windows-x86_64.zip"
-    Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
-    $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($SlangSha256 -and $hash -ne $SlangSha256) { throw "Slang $SlangVersion has SHA-256 $hash, expected $SlangSha256" }
-    Expand-Archive -Path $archive -DestinationPath $slang -Force
+    $ProgressPreference = 'SilentlyContinue'  # (the progress bar slows Windows PowerShell's downloads)
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+        $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($SlangSha256 -and $hash -ne $SlangSha256) { throw "Slang $SlangVersion has SHA-256 $hash, expected $SlangSha256" }
+        New-Item -ItemType Directory -Path $folder | Out-Null
+        # Windows' own tar, 30 times faster than Expand-Archive (Git's, first on the PATH in Git Bash, takes C: for a computer).
+        Invoke-Checked 'Unpacking Slang' { & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $folder }
+    } finally {
+        if (Test-Path $archive) { Remove-Item -Force $archive }
+    }
 }
-
-# The Vulkan headers.
-$headers = Join-Path $WorkDirectory 'Vulkan-Headers'
-if (-not (Test-Path (Join-Path $headers '.git'))) {
+$headers = Join-Path $WorkDirectory "Vulkan-Headers-$($VulkanHeadersCommit.Substring(0, 12))"
+New-WholeFolder $headers {
+    param($folder)
     Invoke-Checked 'Cloning Vulkan-Headers' {
-        git clone --quiet --filter=blob:none --no-checkout https://github.com/KhronosGroup/Vulkan-Headers.git $headers
+        git clone --quiet --filter=blob:none --no-checkout https://github.com/KhronosGroup/Vulkan-Headers.git $folder
+    }
+    Invoke-Checked 'Checking out Vulkan-Headers' {
+        git -C $folder -c advice.detachedHead=false checkout --quiet $VulkanHeadersCommit
     }
 }
-git -C $headers cat-file -e "$VulkanHeadersCommit^{commit}" 2>$null
-if ($LASTEXITCODE -ne 0) { Invoke-Checked 'Fetching Vulkan-Headers' { git -C $headers fetch --quiet origin } }
-Invoke-Checked 'Checking out Vulkan-Headers' {
-    git -C $headers -c advice.detachedHead=false checkout --quiet --force $VulkanHeadersCommit
-}
 
-# The shaders, as a header of SPIR-V words (shaders_spv.h) and one of their
-# enumeration (shaders_enum.h).
-$build = Join-Path $WorkDirectory 'build'
-New-Item -ItemType Directory -Path $build -Force | Out-Null
-$header = [System.Text.StringBuilder]::new()
-[void]$header.AppendLine('// Generated by fast/scripts/build_vmaf_vulkan.ps1 from fast/vulkan/shaders.')
-[void]$header.AppendLine('#include <stdint.h>')
-[void]$header.AppendLine('#include <stddef.h>')
-[void]$header.AppendLine("#include `"shaders_enum.h`"`n")
-# A slangc for each shader, as many at a time as the CPU has threads (one
-# after the other, they took most of the build); each one's output is
-# printed when it is collected, in the shaders' order. The images without a
-# format: a decoder's pictures are views of 8 and 16 bits, not the 32 Slang
-# would declare, and reading them as those is undefined.
-$compiles = [ordered]@{}
-foreach ($name in $shaders.Keys) {
-    $file, $definitions = $shaders[$name]
-    $arguments = @((Join-Path $source "shaders/$file.slang"), '-target', 'spirv', '-profile', 'spirv_1_3', '-entry', 'main',
-                   '-stage', 'compute', '-O2', '-default-image-format-unknown', '-o',
-                   (Join-Path $build "$name.spv")) + @($definitions | ForEach-Object { "-D$_" })
-    $running = @($compiles.Values | Where-Object { -not $_.HasExited })
-    if ($running.Count -ge [Environment]::ProcessorCount) { $running[0].WaitForExit() }
-    $process = Start-Process -FilePath $slangc -ArgumentList ($arguments | ForEach-Object { "`"$_`"" }) -NoNewWindow -PassThru `
-        -RedirectStandardOutput (Join-Path $build "$name.out") -RedirectStandardError (Join-Path $build "$name.err")
-    $null = $process.Handle  # kept, or Windows PowerShell loses the exit code
-    $compiles[$name] = $process
-}
-foreach ($name in $compiles.Keys) {
-    $process = $compiles[$name]
-    $process.WaitForExit()
-    Get-Content (Join-Path $build "$name.out"), (Join-Path $build "$name.err") | ForEach-Object { Write-Host "$_" }
-    if ($process.ExitCode -ne 0) { throw "Compiling the shader $name failed (exit code $($process.ExitCode))" }
-}
-foreach ($name in $shaders.Keys) {
-    $file, $definitions = $shaders[$name]
-    $spirv = Join-Path $build "$name.spv"
-    $bytes = [System.IO.File]::ReadAllBytes($spirv)
-    if ($definitions -contains 'NO_CONTRACTION=1') { $bytes = Add-NoContraction $bytes }
-    $words = for ($i = 0; $i -lt $bytes.Length; $i += 4) { '0x{0:x8}' -f [System.BitConverter]::ToUInt32($bytes, $i) }
-    [void]$header.AppendLine("static const uint32_t kSpirv_$name[] = {")
-    for ($i = 0; $i -lt $words.Count; $i += 10) {
-        [void]$header.AppendLine('    ' + (($words[$i..([Math]::Min($i + 9, $words.Count - 1))]) -join ', ') + ',')
-    }
-    [void]$header.AppendLine("};`n")
-}
-[void]$header.AppendLine('static const struct { const char *name; const uint32_t *code; size_t bytes; } kShaders[kShaderCount] = {')
-foreach ($name in $shaders.Keys) { [void]$header.AppendLine("    { `"$name`", kSpirv_$name, sizeof kSpirv_$name },") }
-[void]$header.AppendLine('};')
-Set-Content -Path (Join-Path $build 'shaders_spv.h') -Encoding ascii -Value $header.ToString()
-# The shaders' enumeration, which every part of the engine includes (the
-# SPIR-V above only passes.cpp, so that the DLL holds it once).
-$enumeration = [System.Text.StringBuilder]::new()
-[void]$enumeration.AppendLine('// Generated by fast/scripts/build_vmaf_vulkan.ps1 from fast/vulkan/shaders.')
-[void]$enumeration.AppendLine("#pragma once`n")
-[void]$enumeration.AppendLine('enum {')
-foreach ($name in $shaders.Keys) { [void]$enumeration.AppendLine("    kShader_$name,") }
-[void]$enumeration.AppendLine("    kShaderCount`n};`n")
-[void]$enumeration.AppendLine('// A shader''s name, as the list above gives it (passes.cpp).')
-[void]$enumeration.AppendLine('const char *shader_name(int shader);')
-Set-Content -Path (Join-Path $build 'shaders_enum.h') -Encoding ascii -Value $enumeration.ToString()
+# The build folder, the checkout's own (git ignores build/): two checkouts
+# can be built at once.
+$buildPath = 'fast\build\vmaf_vulkan'
+$build = Join-Path $repository $buildPath
 
-# The DLL. The Visual Studio environment is taken in a child cmd, so nothing
-# of it stays in the caller's session.
-$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-$visualStudio = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if (-not $visualStudio) { throw 'Visual Studio with the C++ tools was not found' }
-New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
+# What is built from what, for Ninja: it builds again only what a change
+# reaches (a shader, a file it includes, its definitions, a compiler option),
+# as many at a time as the CPU has threads. It runs in the checkout, and every
+# path is relative to it, as Ninja takes cl's included files down: a generated
+# header under its full path would be another file to it, and what includes
+# it would be compiled one build late.
+
 # The commit it is built from, which vv_version() reports (package.ps1 checks
 # it, as it does libvmaf's): build from a clean checkout of the commit released.
 $commit = (git -C $repository rev-parse --short=8 HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $commit) { throw 'The commit being built could not be read (git rev-parse)' }
 if (git -C $repository status --porcelain --untracked-files=no) { $commit += '-dirty' }
-# SpEED's covariance kernels are libvmaf's own files, compiled as libvmaf's
-# meson.build compiles them (/arch:AVX2, /arch:AVX512), so they round as its.
+
 # The same bytes wherever the checkout and the work directory are: the
 # compiler runs in the checkout, given the sources relative to it (assert
 # keeps the path it was given), and /pathmap -- with
 # /experimental:deterministic, without which cl ignores it -- rewrites the
 # absolute paths it would keep otherwise (headers', and the source paths
 # its names for anonymous namespaces are made from, which moved code).
-$x86 = 'libvmaf\src\feature\x86'
-$vulkanSource = 'fast\vulkan'
-$deterministic = "/experimental:deterministic `"/pathmap:$([IO.Path]::GetFullPath($repository).TrimEnd('\'))=.`" " +
+$deterministic = "/Brepro /experimental:deterministic `"/pathmap:$([IO.Path]::GetFullPath($repository).TrimEnd('\'))=.`" " +
     "`"/pathmap:$([IO.Path]::GetFullPath($WorkDirectory).TrimEnd('\'))=work`""
-# (and v1_speed_cov.c, their sums four at a time, so with the same flags).
-# Every call compiles its files in parallel (/MP); a folder of objects for
-# each /arch, as v1_speed_cov.c is compiled for both.
-$kernels = @()
-foreach ($arch in 'AVX2', 'AVX512') {
-    $objects = Join-Path $build $arch.ToLowerInvariant()
-    New-Item -ItemType Directory -Path $objects -Force | Out-Null
-    $kernels += "cl /nologo /c /MP /O2 /MT /W3 /Brepro $deterministic /arch:$arch " +
-        "`"$x86\speed_$($arch.ToLowerInvariant()).c`" `"$vulkanSource\v1_speed_cov.c`" /Fo`"$objects\\`""
-    $kernels += "if errorlevel 1 exit /b 1"
+$engineFlags = "/O2 /MT /EHsc /std:c++17 /W3 /wd4244 /wd4267 /wd4305 /wd4996 $deterministic /I$buildPath /I`"$(Join-Path $headers 'include')`""
+
+$generated = "$buildPath\shaders_spv.h $buildPath\shaders_enum.h"
+
+# (The images without a format: a decoder's pictures are views of 8 and 16
+# bits, not the 32 Slang would declare, and reading them as those is undefined.)
+$graph = @(
+    "builddir = $buildPath",
+    "include $buildPath\tools.ninja",  # (written by compile.bat)
+    'rule shader',
+    "  command = `"$slangc`" `$in -target spirv -profile spirv_1_3 -entry main -stage compute -O2 -default-image-format-unknown -o `$out -depfile `$out.d `$definitions",
+    '  description = $in $definitions',
+    '  depfile = $out.d',
+    '  deps = gcc',
+    'rule compile',
+    '  command = cl /nologo /showIncludes $flags /c $in /Fo$out',
+    '  description = $in',
+    '  deps = msvc',
+    'rule program',
+    "  command = cl /nologo /O2 /EHsc /std:c++17 `$in /Fo`$out.obj /Fe`$out",
+    '  description = $in',
+    'rule embed',
+    "  command = $buildPath\embed_shaders.exe $buildPath\shaders.txt $buildPath $generated",
+    '  description = shaders_spv.h',
+    "  rspfile = $buildPath\shaders.txt",
+    '  rspfile_content = $shaders',
+    '  restat = 1',  # (a header left as it was makes nothing after it)
+    'rule library',
+    "  command = cl /nologo /LD /MT $deterministic `$in /Fe`$out /link /Brepro /IMPLIB:$buildPath\vmaf_vulkan.lib",
+    '  description = vmaf_vulkan.dll')
+$modules = foreach ($name in $shaders.Keys) {
+    $file, $definitions = $shaders[$name]
+    $module = "$buildPath\$name.spv"
+    $graph += "build ${module}: shader fast\vulkan\shaders\$file.slang"
+    $graph += "  definitions = $(($definitions | ForEach-Object { "-D$_" }) -join ' ')"
+    $module
 }
-# The engine: vmaf_vulkan.cpp (the C API) and the parts it is made of.
-$compile = "cl /nologo /LD /MP /O2 /MT /EHsc /std:c++17 /W3 /wd4244 /wd4267 /wd4305 /wd4996 /Brepro $deterministic /DVV_COMMIT=\`"$commit\`" /I`"$build`" /I`"$(Join-Path $headers 'include')`" " +
-    "`"$vulkanSource\*.cpp`" `"$vulkanSource\v1_host.c`" `"$vulkanSource\v1_speed.c`" " +
-    "`"$build\avx2\speed_avx2.obj`" `"$build\avx512\speed_avx512.obj`" `"$build\avx2\v1_speed_cov.obj`" `"$build\avx512\v1_speed_cov.obj`" /Fo`"$build\\`" /Fe`"$output`" /link /Brepro /IMPLIB:`"$build\vmaf_vulkan.lib`""
-$batch = Join-Path $build 'compile.bat'
-Set-Content -Path $batch -Encoding ascii -Value (@(
+$graph += "build $buildPath\embed_shaders.exe: program fast\scripts\embed_shaders.cpp"
+$graph += "build ${generated}: embed $modules | $buildPath\embed_shaders.exe"
+$graph += "  shaders = $($shaders.Keys | ForEach-Object {
+    if ($shaders[$_] -contains 'NO_CONTRACTION=1') { "${_}:NO_CONTRACTION" } else { $_ } })"
+
+# The engine: vmaf_vulkan.cpp (the C API) and the parts it is made of. Only
+# vmaf_vulkan.cpp is given the commit, so that a new one compiles it alone.
+$objects = @()
+$parts = @(Get-ChildItem (Join-Path $source '*.cpp') | ForEach-Object Name) + 'v1_host.c', 'v1_speed.c'
+foreach ($part in $parts) {
+    $object = "$buildPath\$([IO.Path]::ChangeExtension($part, '.obj'))"
+    $graph += "build ${object}: compile fast\vulkan\$part || $generated"
+    $graph += "  flags = $engineFlags" + $(if ($part -eq 'vmaf_vulkan.cpp') { " /DVV_COMMIT=\`"$commit\`"" })
+    $objects += $object
+}
+# SpEED's covariance kernels are libvmaf's own files, compiled as libvmaf's
+# meson.build compiles them (/arch:AVX2, /arch:AVX512), so they round as its
+# (and v1_speed_cov.c, their sums four at a time, so with the same flags); a
+# folder of objects for each /arch, as v1_speed_cov.c is compiled for both.
+foreach ($part in 'libvmaf\src\feature\x86\speed_{0}.c', 'fast\vulkan\v1_speed_cov.c') {
+    foreach ($arch in 'avx2', 'avx512') {
+        $file = $part -f $arch
+        $object = "$buildPath\$arch\$([IO.Path]::GetFileNameWithoutExtension($file)).obj"
+        $graph += "build ${object}: compile $file"
+        $graph += "  flags = /O2 /MT /W3 $deterministic /arch:$($arch.ToUpperInvariant())"
+        $objects += $object
+    }
+}
+$graph += "build $buildPath\vmaf_vulkan.dll: library $objects"
+
+# The Visual Studio environment is taken in a child cmd, so nothing of it
+# stays in the caller's session.
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$visualStudio = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (-not $visualStudio) { throw 'Visual Studio with the C++ tools was not found' }
+$ninja = Find-Ninja $visualStudio
+$batch = @(
     '@echo off',
     "set PATH=$(Split-Path $vswhere);%PATH%",
     "call `"$visualStudio\VC\Auxiliary\Build\vcvars64.bat`" >nul",
-    "cd /d `"$repository`"") + $kernels + @($compile))
-Invoke-Checked 'Compiling vmaf_vulkan.dll' { cmd /c $batch }
+    "cd /d `"$build`"",
+    # Another compiler or Windows SDK: Ninja's records go, and all is built again.
+    '(where cl & cl 2>&1 & set INCLUDE & set LIB) > tools.new',
+    'fc /b tools.new tools.txt >nul 2>&1 || (del .ninja_log .ninja_deps 2>nul & copy /y tools.new tools.txt >nul)',
+    # What cl puts before an included file's name, in its language ("Note: including file:"): how Ninja finds them.
+    "for /f `"tokens=1,2 delims=:`" %%a in ('cl /nologo /showIncludes /c probe.c ^| findstr /i stddef.h') do echo msvc_deps_prefix = %%a:%%b:> tools.ninja",
+    "cd /d `"$repository`"",
+    "`"$ninja`" -f $buildPath\build.ninja")
+
+# One build of a checkout at a time: Ninja does not look whether another runs.
+New-Item -ItemType Directory -Path $build -Force | Out-Null
+try { $lock = [IO.File]::Open("$build.lock", 'OpenOrCreate', 'ReadWrite', 'None') }
+catch [IO.IOException] { throw "Another build of this checkout is running ($build)" }
+try {
+    if ($Clean) { Get-ChildItem -LiteralPath $build -Force | Remove-Item -Recurse -Force }
+    [IO.File]::WriteAllLines("$build\build.ninja", [string[]]$graph)
+    [IO.File]::WriteAllLines("$build\probe.c", [string[]]'#include <stddef.h>')
+    [IO.File]::WriteAllLines("$build\compile.bat", [string[]]$batch)
+    Invoke-Checked 'Building vmaf_vulkan.dll' { cmd /c (Join-Path $build 'compile.bat') }
+    New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $build 'vmaf_vulkan.dll') -Destination $output
+} finally {
+    $lock.Dispose()
+}
 
 # The notice that ships with it: the shaders and the engine are a port of
 # libvmaf's feature extractors.
@@ -347,7 +374,6 @@ $licenses = Join-Path $outputDirectory 'licenses'
 if (Test-Path $licenses) { Remove-Item -Recurse -Force $licenses }  # made afresh
 New-Item -ItemType Directory -Path $licenses -Force | Out-Null
 Copy-Item (Join-Path $repository 'LICENSE') (Join-Path $licenses 'LICENSE.libvmaf.txt')
-Remove-Item (Join-Path $outputDirectory 'vmaf_vulkan.lib'), (Join-Path $outputDirectory 'vmaf_vulkan.exp') -ErrorAction SilentlyContinue
 
 $hash = (Get-FileHash $output -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host "VMAF for Vulkan ($commit): $output"

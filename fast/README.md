@@ -13,20 +13,24 @@ Everything the fork adds lives under `fast/`:
 
 ## Building
 
-Needs Windows x64, Visual Studio 2022 Build Tools (C++), git, and for libvmaf
-also the CUDA Toolkit 13.x, Python with meson and ninja
+Needs Windows x64, Visual Studio 2022 Build Tools (C++; its CMake tools have
+the Ninja that builds the Vulkan engine, else
+`winget install Ninja-build.Ninja`), git, and for libvmaf also the CUDA
+Toolkit 13.x, Python with meson and ninja
 (`pip install meson ninja pkgconf`), and nasm, cmake and xxd on PATH (Git for
 Windows has xxd in `usr\bin`). Slang, the shader compiler, and the Vulkan
 headers are downloaded at pinned versions.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File fast\scripts\build_libvmaf_cuda.ps1 -Python <python with meson> -CudaPath "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
-powershell -ExecutionPolicy Bypass -File fast\scripts\build_vmaf_vulkan.ps1
+powershell -ExecutionPolicy Bypass -File fast\scripts\build_vmaf_vulkan.ps1 -Clean
 ```
 
 They write `fast/dist/libvmaf/libvmaf.dll` and
-`fast/dist/vmaf_vulkan/vmaf_vulkan.dll`, each with its licences (libvmaf is
-built in `fast/build/libvmaf`). Both link the C runtime statically and need
+`fast/dist/vmaf_vulkan/vmaf_vulkan.dll`, each with its licences (they are
+built in `fast/build`). Without `-Clean`, the engine's script builds again only
+what a change since its last build reaches (seconds for a shader), to the
+same bytes. Both link the C runtime statically and need
 only Windows and a GPU driver at run time. Both builds are reproducible: the
 same commit, built with the same versions of the tools (Visual Studio, the
 CUDA Toolkit, meson, Slang), gives the same bytes, wherever the checkout is
