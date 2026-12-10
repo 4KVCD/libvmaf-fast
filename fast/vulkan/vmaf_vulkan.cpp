@@ -89,6 +89,7 @@ vv::Tuning vv::Tuning::read()
     };
     on("VV_ADM_FUSED", t.admFused);
     on("VV_DIRECT_FRAMES", t.directFrames);
+    on("VV_FRAMES_IN_PLACE", t.framesInPlace);
     on("VV_BAR_FRAMES", t.barFrames);
     on("VV_VIF_FUSED", t.vifFused);
     on("VV_ADM_BOTH", t.admBoth);
@@ -300,8 +301,11 @@ void vv_context::choose_routes(const CreateFlags &f, const Tuning &tuning)
     // more than the copy costs), is copied first -- with barFrames, from the
     // GPU's own memory (an RTX 5090's 4K 10-bit pair: the frames' copy 0.67
     // -> 0.07 ms of GPU time, SpEED's pass reading the chroma 0.24 -> 0.01).
+    // Not where the GPU reads both alike (framesInPlace), unless the pictures
+    // are to be converted (vv_v1_convert writes picRef and picDis: flag bit 1).
     if (v1) {
-        direct = shared && !convertsShared;
+        const bool inPlace = gpu.framesInPlace || (gpu.integratedGpu && tuning.framesInPlace);
+        direct = shared ? !convertsShared : direct && inPlace && !f.convert;
     } else {
         direct = direct && (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || barFrames || shared);
         barFrames = barFrames && direct;
@@ -350,8 +354,7 @@ VkDeviceSize vv_context::lay_out_staging()
     // In split mode each of a slot's two buffers holds one video's planes,
     // laid out alike: the luma at 0, then its chroma.
     disOffset = split ? 0 : (planeBytes + 255) & ~255u;
-    const bool apart = direct && !shared;  // VMAF v0.6.1's distorted plane in stagingDis
-    VkDeviceSize stagingBytes = apart || split ? planeBytes : (VkDeviceSize)disOffset + planeBytes;
+    VkDeviceSize stagingBytes = distorted_apart() || split ? planeBytes : (VkDeviceSize)disOffset + planeBytes;
     if (v1 && shared) {  // 4:2:0's chroma as libvmaf takes it, w/2 x h/2, its rows a word apart
         const uint32_t chromaStride = ((uint32_t)(w / 2) * (bpc > 8 ? 2 : 1) + 3) & ~3u;
         sharedChroma = (uint32_t)((stagingBytes + 255) & ~VkDeviceSize(255));
@@ -400,7 +403,6 @@ int vv_context::make_slots(const CreateFlags &f, VkDeviceSize stagingBytes)
     allocate.commandBufferCount = (uint32_t)slots.size();
     if (vk.vkAllocateCommandBuffers(device, &allocate, commands.data()) != VK_SUCCESS)
         return fail(-1, "vkAllocateCommandBuffers failed");
-    const bool apart = direct && !shared;  // VMAF v0.6.1's distorted plane in stagingDis (lay_out_staging)
     for (size_t i = 0; i < slots.size(); ++i) {
         Slot &slot = slots[i];
         slot.commands = commands[i];
@@ -410,7 +412,7 @@ int vv_context::make_slots(const CreateFlags &f, VkDeviceSize stagingBytes)
         if (int error = gpu.create_buffer(slot.staging, stagingBytes, shared ? Memory::exported : Memory::upload))
             return error;
         if (int error = split ? gpu.create_buffer(slot.stagingDis, stagingBytes, Memory::exported)
-                              : gpu.create_buffer(slot.stagingDis, apart ? planeBytes : 4, Memory::upload))
+                              : gpu.create_buffer(slot.stagingDis, distorted_apart() ? planeBytes : 4, Memory::upload))
             return error;
         if (int error = gpu.create_buffer(slot.result, kSlotsMax * 8, Memory::readback))
             return error;
@@ -484,8 +486,8 @@ int vv_context::enable_ciede(unsigned, const double *)
 int vv_context::enable_convert(const uint32_t *const plans[2], const size_t words[2])
 {
     if (!v1 || pictures || direct || chromaOnly || bpc != 16)
-        return fail(-3, "the conversion runs in a VMAF v1 context of 16 bits whose frames come through vv_submit_v1 "
-                        "or, made with flag bit 1, a decoder's copies into its shared buffers, not in one for the "
+        return fail(-3, "the conversion runs in a VMAF v1 context of 16 bits made with flag bit 1, whose frames come "
+                        "through vv_submit_v1 or a decoder's copies into its shared buffers, not in one for the "
                         "chroma alone (flag bit 4)");
     if (frames || conversion.on)
         return fail(-3, "the conversion is set once, before the first frame");
@@ -674,9 +676,9 @@ VV_EXPORT int vv_device(int index, char *name, int nameBytes, uint32_t *vendor, 
 // GPU memory a decoder shares (vv_shared_next, vv_export); with it, bit 2:
 // VMAF v1's pictures read where the decoder left them (vv_pictures, where
 // the context can: vv_pictures_mode), bit 3: each slot's planes in two
-// buffers, one for each decoder (vv_export_part), and bit 1: VMAF v1's
-// pictures to be converted (vv_v1_convert, vv_convert_source), copied out
-// of the slots rather than read there. Bit 4 (vv_create_v1, with bits 16 and
+// buffers, one for each decoder (vv_export_part). Bit 1: VMAF v1's pictures
+// are to be converted (vv_v1_convert, vv_convert_source), so copied out of
+// the slots rather than read there. Bit 4 (vv_create_v1, with bits 16 and
 // 18, not with the conversion or a decoder's textures): metrics of the chroma
 // alone (VMAF on Cb and Cr, SpEED): the luma has no room on the GPU or in the
 // slots, and is not given: vv_submit, vv_staging and vv_shared_host_plane are
@@ -922,15 +924,14 @@ VV_EXPORT int vv_submit_v1(vv_context *context, const uint8_t *const *planes, co
 }
 
 // The HDR models' picture conversion (libvmaf's vmaf_picture_convert) on the
-// GPU, for a context made by vv_create_v1 at the conversion's target size
-// and 16 bits, after vv_v1_speed if SpEED is wanted and before the first
-// frame: plans[0] the reference's, plans[1] the distorted's, as
+// GPU, for a context made by vv_create_v1 with flag bit 1 at the conversion's
+// target size and 16 bits, after vv_v1_speed if SpEED is wanted and before
+// the first frame: plans[0] the reference's, plans[1] the distorted's, as
 // vmaf_picture_convert_gpu_plan gives them (words[i] 32-bit words each).
 // Its frames then go in with vv_submit_v1 as the source pictures (4:2:0,
-// more than 8 bits), or, in a context made with flag bits 19 and 1, a
-// decoder copies them into the shared buffers (vv_convert_source). Not after
-// CIEDE2000 or MS-SSIM (-3). -4 for a plan it
-// does not run (the caller then converts on the CPU).
+// more than 8 bits), or, with flag bit 19 too, a decoder copies them into the
+// shared buffers (vv_convert_source). Not after CIEDE2000 or MS-SSIM (-3).
+// -4 for a plan it does not run (the caller then converts on the CPU).
 VV_EXPORT int vv_v1_convert(vv_context *context, const uint32_t *const *plans, const size_t *words)
 {
     return context->start_feature([&] { return context->enable_convert(plans, words); });

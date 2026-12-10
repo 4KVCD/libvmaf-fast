@@ -19,7 +19,7 @@ namespace vv {
 
 struct Slot {
     Buffer staging, result;
-    Buffer stagingDis;  // vv_context::direct: the distorted's plane (staging: the reference's)
+    Buffer stagingDis;  // vv_context::distorted_apart(): the distorted's plane (staging: the reference's)
     // With frames from a decoder (shared): a luma plane the CPU wrote instead
     // (vv_shared_host_plane: [0] the reference's, [1] the distorted's), made at
     // its first use, and whether this frame's came that way.

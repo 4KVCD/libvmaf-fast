@@ -19,7 +19,7 @@ namespace vv {
 // routes) depends on the GPU too, and is the context's (vv_context::choose_routes).
 struct CreateFlags {
     bool nativeDouble = false;  // bit 0: the GPU's double where it has one
-    bool convert = false;       // bit 1, with shared: VMAF v1's pictures converted (vv_v1_convert)
+    bool convert = false;       // bit 1: VMAF v1's pictures are to be converted (vv_v1_convert)
     bool pictures = false;      // bit 2, with shared: VMAF v1's pictures read where a decoder left them
     bool split = false;         // bit 3, with shared: each slot's planes in two buffers
     bool chromaOnly = false;    // bit 4: VMAF v1's context for metrics of the chroma alone: no room for the luma
@@ -54,6 +54,7 @@ struct CreateFlags {
 struct Tuning {
     bool admFused = true;          // VV_ADM_FUSED=0: ADM's decouple and masking as separate passes
     bool directFrames = true;      // VV_DIRECT_FRAMES=0: the frames copied into picRef and picDis
+    bool framesInPlace = false;    // VV_FRAMES_IN_PLACE=1: VMAF v1 reads them in the CPU's memory on every integrated GPU
     bool barFrames = true;         // VV_BAR_FRAMES=0: the staging buffers in system memory (no Resizable BAR)
     bool vifFused = true;          // VV_VIF_FUSED=0: VIF's two passes
     bool admBoth = true;           // VV_ADM_BOTH=0: a decouple pass for each gain limit

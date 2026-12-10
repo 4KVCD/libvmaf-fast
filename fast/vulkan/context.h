@@ -58,10 +58,11 @@ struct vv_context {
     uint32_t strideBytes = 0, planeBytes = 0;
     // The first passes read each pair's frames where they were written (the
     // frame slot's staging buffers: the reference's in staging, the
-    // distorted's in stagingDis, or in staging at disOffset where a decoder
-    // writes them), not from picRef and picDis after a copy: on integrated
-    // GPUs, discrete ones whose memory the CPU writes (barFrames), and frames
-    // a decoder writes on the GPU (shared); but not for VMAF v1.
+    // distorted's in stagingDis or in staging at disOffset, distorted_apart()),
+    // not from picRef and picDis after a copy: on integrated GPUs, discrete
+    // ones whose memory the CPU writes (barFrames), and frames a decoder
+    // writes on the GPU (shared); VMAF v1's only from a decoder and where the
+    // GPU reads the CPU's memory as fast as its own (framesInPlace).
     // VV_DIRECT_FRAMES=0 for the copy, to compare.
     bool direct = true;
     // A discrete GPU whose memory the CPU can map as a whole (Resizable BAR:
@@ -140,6 +141,8 @@ struct vv_context {
         return chroma_in_staging() ? Bound(&slot.staging, sharedChroma, 4ull * sharedChromaSpacing)
                                    : Bound(&chroma.ciedeChroma[(size_t)(&slot - slots.data())]);
     }
+    // Whether a slot's distorted plane has a buffer of its own, stagingDis: VMAF v0.6.1's the CPU writes.
+    bool distorted_apart() const { return direct && !shared && !v1; }
     // The luma planes a frame's passes read: both, or the distorted one alone (CAMBI), or neither (SpEED and VMAF on
     // Cb and Cr read the chroma): submit leaves a plane nobody reads out of the staging buffer, and commit out of
     // picRef and picDis.

@@ -129,7 +129,7 @@ int vv_context::staging(uint8_t **ref, uint8_t **dis)
         slot.pictureRef = slot.pictureDis = slot.picturePrev = -1;
     pending = &slot;
     *ref = (uint8_t *)slot.staging.mapped;
-    *dis = direct && !shared && !v1 ? (uint8_t *)slot.stagingDis.mapped
+    *dis = distorted_apart() ? (uint8_t *)slot.stagingDis.mapped
            : slot.staging.mapped ? (uint8_t *)slot.staging.mapped + disOffset : nullptr;
     return 0;
 }

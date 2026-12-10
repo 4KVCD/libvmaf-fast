@@ -36,7 +36,7 @@ V1_OPTIONS = [3.0, 1080.0, 0.0, 0.03125, 1.0, 0.0, 10000.0, 0.0, 0.0]  # vv_crea
 CAMBI_OPTIONS = [0.0, 0.0, 1000.0, 0.6, 65.0, 0.019, 2.0, 0.0]          # vv_v1_cambi's first eight, cambi.c's
 SPEED_OPTIONS = [1.0, 1.0, 0.0, 0.29, 0.0, 0.0, 1000.0]                 # vv_v1_speed's seven, speed.c's
 SHARED = 1 << 19
-CONVERTED = SHARED | 1 << 1    # the shared pictures are converted
+CONVERT = 1 << 1               # VMAF v1's pictures are converted (case() sets it)
 ALONE = (1 << 16) | (1 << 18)  # no VMAF v1 motion, no ADM
 NO_LUMA = 1 << 4               # with ALONE: no room for the luma (a build that does not know the bit has it)
 
@@ -62,6 +62,8 @@ def case(name, w=641, h=361, bits=8, frames=7, flags=0, env=None, v1=False, rout
     CAMBI case also checks the last frame's lane slots against its c-values (read_lanes)."""
     spec = dict(locals())  # (the arguments)
     spec["env"] = env or {}
+    if convert:
+        spec["flags"] |= CONVERT
     return spec
 
 
@@ -166,9 +168,9 @@ CASES = [
     case("v1_convert_both", v1=True, w=960, h=540, bits=16, convert=True, source=(640, 360, 10)),
     case("v1_convert_both_odd", v1=True, w=966, h=542, bits=16, convert=True, speed=True, source=(642, 362, 10)),
     # ... and from a decoder's shared buffers: one for both pictures, or one each
-    case("v1_convert_shared", v1=True, w=640, h=360, bits=16, convert=True, route="shared", flags=CONVERTED,
+    case("v1_convert_shared", v1=True, w=640, h=360, bits=16, convert=True, route="shared", flags=SHARED,
          speed=True, cambi=0, source=(640, 360, 10), frames=12),
-    case("v1_convert_split", v1=True, w=640, h=360, bits=16, convert=True, route="shared", flags=CONVERTED | 8,
+    case("v1_convert_split", v1=True, w=640, h=360, bits=16, convert=True, route="shared", flags=SHARED | 8,
          source=(482, 270, 10), frames=12),
     # Failures: their codes and texts
     case("fail_size", w=16, h=16, frames=0, expect_fail=True),
