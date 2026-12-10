@@ -548,23 +548,29 @@ void adm_csf_neon(AdmBuffer *buf, int w, int h, int stride, double adm_norm_view
     }
 }
 
-// dst = src * factor / 2^28, rounded: vqrdmulh takes the factor's lower 28 bits
-// times 8, and each 2^28 gives src. flt = |dst| / 30 in its own fixed point, with
-// the C code's rounding term, which is negative.
+// x * factor / 2^28, rounded: vqrdmulh takes the factor's lower 28 bits times 8, and
+// each 2^28 gives x.
+static inline int32x4_t adm_weighted(int32x4_t x, uint32_t factor)
+{
+    return vmlaq_n_s32(vqrdmulhq_n_s32(x, (factor << 3) & INT32_MAX), x, factor >> 28);
+}
+
+// |x| * factor / 2^32 with the C code's rounding term, which is -2^31: the doubled
+// product's high half, less one, halved.
+static inline int32x4_t i4_adm_fraction(int32x4_t x, int32_t factor)
+{
+    return vhsubq_s32(vqdmulhq_n_s32(vabsq_s32(x), factor), vdupq_n_s32(1));
+}
+
+// dst = src, weighted. flt = |dst| / 30 in its own fixed point.
 static inline void i4_adm_csf_row(const int32_t *src, int32_t *dst, int32_t *flt,
                                   int left, int right, uint32_t factor)
 {
-    const int32_t whole = factor >> 28, part = (factor << 3) & INT32_MAX;
-    const int64x2_t start = vdupq_n_s64(INT32_MIN);
     for (int j = left; ; j += 4) {
         if (j > right - 4) j = right - 4;
-        const int32x4_t x = vld1q_s32(src + j);
-        const int32x4_t y = vmlaq_n_s32(vqrdmulhq_n_s32(x, part), x, whole);
+        const int32x4_t y = adm_weighted(vld1q_s32(src + j), factor);
         vst1q_s32(dst + j, y);
-        const int32x4_t a = vabsq_s32(y);
-        const int64x2_t lo = vmlal_n_s32(start, vget_low_s32(a), 143165577);
-        const int64x2_t hi = vmlal_high_n_s32(start, a, 143165577);
-        vst1q_s32(flt + j, vuzp2q_s32(vreinterpretq_s32_s64(lo), vreinterpretq_s32_s64(hi)));
+        vst1q_s32(flt + j, i4_adm_fraction(y, 143165577));
         if (j == right - 4) break;
     }
 }
@@ -611,47 +617,68 @@ static void adm_cm_sum_row(const adm_dwt_band_t *f, int row, int stride,
         sum[j] = h[j] + v[j] + d[j];
 }
 
-static inline int32x4_t adm_cm_threshold_neon(const adm_dwt_band_t *a,
-                                             const int32_t *center,
-                                             const int32_t *vertical,
-                                             int offset, int col)
+// The sums of the eight neighbours of four columns, from those of their own row and of
+// all three rows.
+static inline int32x4_t adm_cm_neighbours(const int32_t *center, const int32_t *vertical)
 {
-    int32x4_t threshold = vaddq_s32(vld1q_s32(vertical + col - 1),
-                                   vld1q_s32(vertical + col));
-    threshold = vaddq_s32(threshold, vld1q_s32(vertical + col + 1));
-    threshold = vsubq_s32(threshold, vld1q_s32(center + col));
-    const int16_t *angles[3] = { a->band_h, a->band_v, a->band_d };
-    for (int band = 0; band < 3; band++) {
-        int32x4_t x = vabsq_s32(vmovl_s16(vld1_s16(angles[band] + offset)));
-        x = vmulq_n_s32(x, ONE_BY_15);
-        x = vshrq_n_s32(vaddq_s32(x, vdupq_n_s32(2048)), 12);
-        threshold = vaddw_s16(threshold, vmovn_s32(x));
+    const int32x4_t sides = vaddq_s32(vld1q_s32(vertical - 1), vld1q_s32(vertical + 1));
+    return vaddq_s32(sides, vsubq_s32(vld1q_s32(vertical), vld1q_s32(center)));
+}
+
+// The masking thresholds of eight columns: the neighbours, and a fifteenth of the
+// coefficients at a.
+static inline int32x4x2_t adm_cm_threshold_neon(const adm_dwt_band_t *a, ptrdiff_t at,
+                                                const int32_t *center, const int32_t *vertical)
+{
+    int32x4_t lo = adm_cm_neighbours(center, vertical), hi = adm_cm_neighbours(center + 4, vertical + 4);
+    const int16_t *const bands[3] = { a->band_h, a->band_v, a->band_d };
+    for (int band = 0; band < 3; ++band) {
+        // |a| * ONE_BY_15 / 2^12, rounded, within 16 bits as the C code's: 2 |a|, and the
+        // rest, |a| * 4368 / 2^15. (A magnitude of 2^15 is negative here, and its rest
+        // too: vaba adds the rest's magnitude.)
+        const int16x8_t x = vabsq_s16(vld1q_s16(bands[band] + at));
+        const int16x8_t part = vabaq_s16(vaddq_s16(x, x), vqrdmulhq_n_s16(x, 4368), vdupq_n_s16(0));
+        lo = vaddw_s16(lo, vget_low_s16(part));
+        hi = vaddw_high_s16(hi, part);
     }
+    const int32x4x2_t threshold = { { lo, hi } };
     return threshold;
 }
 
-static inline int64x2_t adm_cm_cube_neon(int32x4_t x, bool shift_30, int shift_cub)
+// Four numbers cubed, shifted right by 29 (30 if diagonal) after the square and by
+// -shift after the cube, rounded both times, and added to the sum.
+static inline int64x2_t adm_cm_cube_neon(int64x2_t sum, int32x4_t x, bool diagonal, int64x2_t shift)
 {
-    const int32x2_t lo = vget_low_s32(x), hi = vget_high_s32(x);
-    const int64x2_t round_sq = vdupq_n_s64(shift_30 ? 536870912 : 268435456);
-    const int64x2_t sq_lo = vaddq_s64(vmull_s32(lo, lo), round_sq);
-    const int64x2_t sq_hi = vaddq_s64(vmull_s32(hi, hi), round_sq);
-    const int32x2_t low = shift_30 ? vshrn_n_s64(sq_lo, 30) : vshrn_n_s64(sq_lo, 29);
-    const int32x2_t high = shift_30 ? vshrn_n_s64(sq_hi, 30) : vshrn_n_s64(sq_hi, 29);
-    const int64x2_t shift = vdupq_n_s64(-shift_cub);
-    return vaddq_s64(vrshlq_s64(vmull_s32(low, lo), shift),
-                     vrshlq_s64(vmull_s32(high, hi), shift));
+    const int64x2_t lo = vmull_s32(vget_low_s32(x), vget_low_s32(x)), hi = vmull_high_s32(x, x);
+    const int32x4_t square = diagonal ? vrshrn_high_n_s64(vrshrn_n_s64(lo, 30), hi, 30)
+                                      : vrshrn_high_n_s64(vrshrn_n_s64(lo, 29), hi, 29);
+    sum = vaddq_s64(sum, vrshlq_s64(vmull_s32(vget_low_s32(square), vget_low_s32(x)), shift));
+    return vaddq_s64(sum, vrshlq_s64(vmull_high_s32(square, x), shift));
 }
 
-static inline int64x2_t adm_cm_accum_neon(const int16_t *src, int32x4_t threshold,
-                                        uint32x4_t mask, uint16_t factor,
-                                        bool diagonal, int shift_cub)
+// What eight weighted coefficients have above the threshold, cubed and added to the sum,
+// within the mask.
+static inline int64x2_t adm_cm_accum_neon(int64x2_t sum, const int16_t *src, int32x4x2_t threshold, uint32x4x2_t mask,
+                                          uint16_t factor, bool diagonal, int64x2_t shift)
 {
-    int32x4_t x = vmulq_n_s32(vmovl_s16(vld1_s16(src)), factor);
-    threshold = diagonal ? vshlq_n_s32(threshold, 12) : vshlq_n_s32(threshold, 10);
-    x = vmaxq_s32(vsubq_s32(vabsq_s32(x), threshold), vdupq_n_s32(0));
-    x = vreinterpretq_s32_u32(vandq_u32(vreinterpretq_u32_s32(x), mask));
-    return adm_cm_cube_neon(x, diagonal, shift_cub);
+    const uint16x8_t s = vreinterpretq_u16_s16(vabsq_s16(vld1q_s16(src)));
+    // (At most 2^15 * (2^16 - 1), so signed.)
+    const int32x4_t lo = vreinterpretq_s32_u32(vmull_n_u16(vget_low_u16(s), factor));
+    const int32x4_t hi = vreinterpretq_s32_u32(vmull_high_n_u16(s, factor));
+    const int32x4_t by = vdupq_n_s32(diagonal ? 12 : 10);
+    const int32x4_t above_lo = vmaxq_s32(vsubq_s32(lo, vshlq_s32(threshold.val[0], by)), vdupq_n_s32(0));
+    const int32x4_t above_hi = vmaxq_s32(vsubq_s32(hi, vshlq_s32(threshold.val[1], by)), vdupq_n_s32(0));
+    sum = adm_cm_cube_neon(sum, vandq_s32(above_lo, vreinterpretq_s32_u32(mask.val[0])), diagonal, shift);
+    return adm_cm_cube_neon(sum, vandq_s32(above_hi, vreinterpretq_s32_u32(mask.val[1])), diagonal, shift);
+}
+
+// Eight columns' coefficients within the mask, added to the sums of the bands.
+static inline void adm_cm_block(int64x2_t sum[3], const adm_dwt_band_t *src, ptrdiff_t off, int32x4x2_t threshold,
+                                uint32x4x2_t mask, const uint16_t factor[3], int64x2_t by_hv, int64x2_t by_d)
+{
+    sum[0] = adm_cm_accum_neon(sum[0], src->band_h + off, threshold, mask, factor[0], false, by_hv);
+    sum[1] = adm_cm_accum_neon(sum[1], src->band_v + off, threshold, mask, factor[1], false, by_hv);
+    sum[2] = adm_cm_accum_neon(sum[2], src->band_d + off, threshold, mask, factor[2], true, by_d);
 }
 
 float adm_cm_neon(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
@@ -662,7 +689,7 @@ float adm_cm_neon(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
     const int left = w * ADM_BORDER_FACTOR - 0.5;
     const int top = h * ADM_BORDER_FACTOR - 0.5;
     const int right = w - left, bottom = h - top;
-    if (w < 32 || left < 1 || top < 1 || right >= w || bottom >= h || right - left < 4)
+    if (w < 32 || left < 1 || top < 1 || right >= w || bottom >= h)
         goto scalar;
 
     const adm_dwt_band_t *src = measure_aim ? &buf->decouple_a : &buf->decouple_r;
@@ -695,7 +722,13 @@ float adm_cm_neon(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
     const int shift_d = (int)ceil(log2(w) - 3);
     const int shift_inner = (int)ceil(log2(h));
     const int64_t round_inner = (uint32_t)pow(2, shift_inner - 1);
-    const int32x4_t lanes = { 0, 1, 2, 3 };
+    const int64x2_t by_hv = vdupq_n_s64(-shift_hv), by_d = vdupq_n_s64(-shift_d);
+    // (More than eight columns, as w is 32 or more.) The last eight can overlap the ones
+    // before, whose columns then do not count again.
+    const int last = right - 8, counted = (left - right) & 7;
+    const uint32x4x2_t all = { { vdupq_n_u32(UINT32_MAX), vdupq_n_u32(UINT32_MAX) } };
+    const int32x4_t lanes_lo = { 0, 1, 2, 3 }, lanes_hi = { 4, 5, 6, 7 };
+    const uint32x4x2_t rest = { { vcgeq_s32(lanes_lo, vdupq_n_s32(counted)), vcgeq_s32(lanes_hi, vdupq_n_s32(counted)) } };
     int64_t accum_h = 0, accum_v = 0, accum_d = 0;
 
     /* DWT scratch is free until the next scale. */
@@ -716,27 +749,18 @@ float adm_cm_neon(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
         }
         for (; j <= right; j++)
             vertical[j] = prev[j] + center[j] + next[j];
-        int64x2_t inner_h = vdupq_n_s64(0);
-        int64x2_t inner_v = vdupq_n_s64(0);
-        int64x2_t inner_d = vdupq_n_s64(0);
-        for (int j = left; j < right; j += 4) {
-            /* Mask samples already counted in the overlapping final vector. */
-            const int col = j < right - 4 ? j : right - 4;
-            const uint32x4_t mask = vcgeq_s32(lanes, vdupq_n_s32(j - col));
-            const int32x4_t threshold = adm_cm_threshold_neon(a, center,
-                                                        vertical, i * csf_a_stride + col, col);
-            const int off = i * src_stride + col;
-            inner_h = vaddq_s64(inner_h, adm_cm_accum_neon(src->band_h + off,
-                                  threshold, mask, i_rfactor[0], false, shift_hv));
-            inner_v = vaddq_s64(inner_v, adm_cm_accum_neon(src->band_v + off,
-                                  threshold, mask, i_rfactor[1], false, shift_hv));
-            inner_d = vaddq_s64(inner_d, adm_cm_accum_neon(src->band_d + off,
-                                  threshold, mask, i_rfactor[2], true, shift_d));
+        const ptrdiff_t at = (ptrdiff_t) i * csf_a_stride, off = (ptrdiff_t) i * src_stride;
+        int64x2_t inner[3] = { vdupq_n_s64(0), vdupq_n_s64(0), vdupq_n_s64(0) };
+        for (int col = left; col < last; col += 8) {
+            const int32x4x2_t threshold = adm_cm_threshold_neon(a, at + col, center + col, vertical + col);
+            adm_cm_block(inner, src, off + col, threshold, all, i_rfactor, by_hv, by_d);
         }
+        const int32x4x2_t threshold = adm_cm_threshold_neon(a, at + last, center + last, vertical + last);
+        adm_cm_block(inner, src, off + last, threshold, rest, i_rfactor, by_hv, by_d);
         /* The scalar path rounds once per row. */
-        accum_h += (vaddvq_s64(inner_h) + round_inner) >> shift_inner;
-        accum_v += (vaddvq_s64(inner_v) + round_inner) >> shift_inner;
-        accum_d += (vaddvq_s64(inner_d) + round_inner) >> shift_inner;
+        accum_h += (vaddvq_s64(inner[0]) + round_inner) >> shift_inner;
+        accum_v += (vaddvq_s64(inner[1]) + round_inner) >> shift_inner;
+        accum_d += (vaddvq_s64(inner[2]) + round_inner) >> shift_inner;
     }
     const float fh = (float)(accum_h / pow(2, 52 - shift_hv - shift_inner));
     const float fv = (float)(accum_v / pow(2, 52 - shift_hv - shift_inner));
@@ -1060,38 +1084,32 @@ static void i4_adm_cm_sum_row(const i4_adm_dwt_band_t *f, int row, int stride,
         sum[j] = h[j] + v[j] + d[j];
 }
 
-static inline int32x4_t i4_adm_cm_threshold_neon(const i4_adm_dwt_band_t *a,
-                                                const int32_t *center,
-                                                const int32_t *vertical,
-                                                int offset, int col)
+// The masking thresholds of four columns, as the first scale's.
+static inline int32x4_t i4_adm_cm_threshold_neon(const i4_adm_dwt_band_t *a, ptrdiff_t at,
+                                                 const int32_t *center, const int32_t *vertical)
 {
-    int32x4_t threshold = vaddq_s32(vld1q_s32(vertical + col - 1),
-                                   vld1q_s32(vertical + col));
-    threshold = vaddq_s32(threshold, vld1q_s32(vertical + col + 1));
-    threshold = vsubq_s32(threshold, vld1q_s32(center + col));
-    const int32_t *angles[3] = { a->band_h, a->band_v, a->band_d };
-    for (int band = 0; band < 3; band++) {
-        const int32x4_t x = vabsq_s32(vld1q_s32(angles[band] + offset));
-        /* Match the scalar tap's signed int32_t rounding constant. */
-        const int64x2_t rounding = vdupq_n_s64(INT32_MIN);
-        const int32x4_t c = vcombine_s32(
-            vshrn_n_s64(vaddq_s64(vmull_n_s32(vget_low_s32(x), I4_ONE_BY_15), rounding), 32),
-            vshrn_n_s64(vaddq_s64(vmull_n_s32(vget_high_s32(x), I4_ONE_BY_15), rounding), 32));
-        threshold = vaddq_s32(threshold, c);
-    }
+    int32x4_t threshold = adm_cm_neighbours(center, vertical);
+    const int32_t *const bands[3] = { a->band_h, a->band_v, a->band_d };
+    for (int band = 0; band < 3; ++band)
+        threshold = vaddq_s32(threshold, i4_adm_fraction(vld1q_s32(bands[band] + at), I4_ONE_BY_15));
     return threshold;
 }
 
-static inline int64x2_t i4_adm_cm_accum_neon(const int32_t *src, int32x4_t threshold,
-                                           uint32x4_t mask, int32_t factor, int shift_cub)
+static inline int64x2_t i4_adm_cm_accum_neon(int64x2_t sum, const int32_t *src, int32x4_t threshold,
+                                             uint32x4_t mask, uint32_t factor, int64x2_t shift)
 {
-    const int32x4_t s = vld1q_s32(src);
-    int32x4_t x = vcombine_s32(
-        vrshrn_n_s64(vmull_n_s32(vget_low_s32(s), factor), 28),
-        vrshrn_n_s64(vmull_n_s32(vget_high_s32(s), factor), 28));
-    x = vmaxq_s32(vsubq_s32(vabsq_s32(x), threshold), vdupq_n_s32(0));
-    x = vreinterpretq_s32_u32(vandq_u32(vreinterpretq_u32_s32(x), mask));
-    return adm_cm_cube_neon(x, true, shift_cub);
+    const int32x4_t x = vabsq_s32(adm_weighted(vld1q_s32(src), factor));
+    const int32x4_t above = vmaxq_s32(vsubq_s32(x, threshold), vdupq_n_s32(0));
+    return adm_cm_cube_neon(sum, vandq_s32(above, vreinterpretq_s32_u32(mask)), true, shift);
+}
+
+// Four columns' coefficients within the mask, added to the sums of the bands.
+static inline void i4_adm_cm_block(int64x2_t sum[3], const i4_adm_dwt_band_t *src, ptrdiff_t off, int32x4_t threshold,
+                                   uint32x4_t mask, const uint32_t factor[2], int64x2_t shift)
+{
+    sum[0] = i4_adm_cm_accum_neon(sum[0], src->band_h + off, threshold, mask, factor[0], shift);
+    sum[1] = i4_adm_cm_accum_neon(sum[1], src->band_v + off, threshold, mask, factor[0], shift);
+    sum[2] = i4_adm_cm_accum_neon(sum[2], src->band_d + off, threshold, mask, factor[1], shift);
 }
 
 float i4_adm_cm_neon(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
@@ -1108,16 +1126,20 @@ float i4_adm_cm_neon(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_str
     float factor[2];
     adm_csf_factors(scale, adm_norm_view_dist, adm_ref_display_height, adm_csf_mode,
                     adm_csf_scale, adm_csf_diag_scale, factor);
-    if (!(factor[0] >= 0 && factor[0] < 0.5f && factor[1] >= 0 && factor[1] < 0.5f))
+    if (!(factor[0] >= 0 && factor[0] < 1 && factor[1] >= 0 && factor[1] < 1))
         goto scalar;
-    const int32_t rf[2] = { factor[0] * pow(2, 32), factor[1] * pow(2, 32) };
+    const uint32_t rf[2] = { (uint32_t) (factor[0] * pow(2, 32)), (uint32_t) (factor[1] * pow(2, 32)) };
     const i4_adm_dwt_band_t *src = measure_aim ? &buf->i4_decouple_a : &buf->i4_decouple_r;
     const i4_adm_dwt_band_t *a = measure_aim ? &buf->i4_csf_f : &buf->i4_csf_a;
     const i4_adm_dwt_band_t *f = measure_aim ? &buf->i4_csf_a : &buf->i4_csf_f;
     const int shift_cub = (int)ceil(log2(w));
     const int shift_inner = (int)ceil(log2(h));
     const int64_t round_inner = (uint32_t)pow(2, shift_inner - 1);
+    const int64x2_t by = vdupq_n_s64(-shift_cub);
+    // The last four columns can overlap the ones before, which then do not count again.
+    const int last = right - 4, counted = (left - right) & 3;
     const int32x4_t lanes = { 0, 1, 2, 3 };
+    const uint32x4_t all = vdupq_n_u32(UINT32_MAX), rest = vcgeq_s32(lanes, vdupq_n_s32(counted));
     int64_t accum_h = 0, accum_v = 0, accum_d = 0;
     int32_t *tmp = buf->tmp_ref;
     int32_t *rows[3] = { tmp, tmp + w, tmp + 2 * w };
@@ -1136,25 +1158,17 @@ float i4_adm_cm_neon(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_str
         }
         for (; j <= right; j++)
             vertical[j] = prev[j] + center[j] + next[j];
-        int64x2_t inner_h = vdupq_n_s64(0);
-        int64x2_t inner_v = vdupq_n_s64(0);
-        int64x2_t inner_d = vdupq_n_s64(0);
-        for (j = left; j < right; j += 4) {
-            const int col = j < right - 4 ? j : right - 4;
-            const uint32x4_t mask = vcgeq_s32(lanes, vdupq_n_s32(j - col));
-            const int32x4_t threshold = i4_adm_cm_threshold_neon(a, center,
-                                                        vertical, i * csf_a_stride + col, col);
-            const int off = i * src_stride + col;
-            inner_h = vaddq_s64(inner_h, i4_adm_cm_accum_neon(src->band_h + off,
-                                  threshold, mask, rf[0], shift_cub));
-            inner_v = vaddq_s64(inner_v, i4_adm_cm_accum_neon(src->band_v + off,
-                                  threshold, mask, rf[0], shift_cub));
-            inner_d = vaddq_s64(inner_d, i4_adm_cm_accum_neon(src->band_d + off,
-                                  threshold, mask, rf[1], shift_cub));
+        const ptrdiff_t at = (ptrdiff_t) i * csf_a_stride, off = (ptrdiff_t) i * src_stride;
+        int64x2_t inner[3] = { vdupq_n_s64(0), vdupq_n_s64(0), vdupq_n_s64(0) };
+        for (int col = left; col < last; col += 4) {
+            const int32x4_t threshold = i4_adm_cm_threshold_neon(a, at + col, center + col, vertical + col);
+            i4_adm_cm_block(inner, src, off + col, threshold, all, rf, by);
         }
-        accum_h += (vaddvq_s64(inner_h) + round_inner) >> shift_inner;
-        accum_v += (vaddvq_s64(inner_v) + round_inner) >> shift_inner;
-        accum_d += (vaddvq_s64(inner_d) + round_inner) >> shift_inner;
+        const int32x4_t threshold = i4_adm_cm_threshold_neon(a, at + last, center + last, vertical + last);
+        i4_adm_cm_block(inner, src, off + last, threshold, rest, rf, by);
+        accum_h += (vaddvq_s64(inner[0]) + round_inner) >> shift_inner;
+        accum_v += (vaddvq_s64(inner[1]) + round_inner) >> shift_inner;
+        accum_d += (vaddvq_s64(inner[2]) + round_inner) >> shift_inner;
     }
     const int shifts[3] = { 45, 39, 36 };
     const float final_shift = pow(2, shifts[scale - 1] - shift_cub - shift_inner);

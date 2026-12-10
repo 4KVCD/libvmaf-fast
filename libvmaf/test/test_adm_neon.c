@@ -428,28 +428,34 @@ static char *test_masking_matches_c()
         for (int w = 32; w <= 100; ++w) {
             const int h = 32 + w % 9, rows = (h + 1) / 2, start = (run + 5 * w) % (MARGIN + 1);
             const bool aim = run & 1;
+            const int mode = run & 2; // Watson's weights, and the others
             AdmBuffer buf[2];
             mu_assert("no memory", same_noise(buf, w, h, 25, 0));
             AdmBuffer part[2] = { from_column(&buf[0], start), from_column(&buf[1], start) };
             const int pitch = (int) (buf[0].ind_size_x >> 2);
-            // The weighted bands hold magnitudes far below their type's.
+            // The weighted bands hold magnitudes far below their type's, and the rounding
+            // of scales 1 to 3 makes zeros -1: thresholds below 0 once in three.
+            const int below = run % 3 == 2 ? 1024 : 0;
             for (int k = 0; k < 2; ++k) {
                 int16_t *bands[SHORT_BANDS];
                 int32_t *i4_bands[INT_BANDS];
                 all_bands(&buf[k], bands, i4_bands);
                 for (int band = 12; band < 18; ++band) {
                     for (int j = 0; j < pitch * h; ++j)
-                        bands[band][j] &= 1023;
+                        bands[band][j] = (int16_t) ((bands[band][j] & 1023) - below);
                     for (int j = 0; j < pitch * rows; ++j)
-                        i4_bands[band][j] &= 4095;
+                        i4_bands[band][j] = (i4_bands[band][j] & 4095) - below;
                 }
+                // (A fifteenth of -2^15 wraps in the C code.)
+                for (int j = 0; j < pitch * h; j += 61)
+                    bands[aim ? 15 : 12][j] = INT16_MIN;
             }
-            const float c = adm_cm(&part[0], w, h, pitch, pitch, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
-            const float neon = adm_cm_neon(&part[1], w, h, pitch, pitch, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
+            const float c = adm_cm(&part[0], w, h, pitch, pitch, 3.0, 1080, mode, 1.0, 1.0, 0.02, aim);
+            const float neon = adm_cm_neon(&part[1], w, h, pitch, pitch, 3.0, 1080, mode, 1.0, 1.0, 0.02, aim);
             int same = !memcmp(&c, &neon, sizeof c);
             for (int scale = 1; scale <= 3; ++scale) {
-                const float i4_c = i4_adm_cm(&part[0], w, rows, pitch, pitch, scale, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
-                const float i4_neon = i4_adm_cm_neon(&part[1], w, rows, pitch, pitch, scale, 3.0, 1080, 2, 1.0, 1.0, 0.02, aim);
+                const float i4_c = i4_adm_cm(&part[0], w, rows, pitch, pitch, scale, 3.0, 1080, mode, 1.0, 1.0, 0.02, aim);
+                const float i4_neon = i4_adm_cm_neon(&part[1], w, rows, pitch, pitch, scale, 3.0, 1080, mode, 1.0, 1.0, 0.02, aim);
                 same &= !memcmp(&i4_c, &i4_neon, sizeof i4_c);
             }
             mu_assert("the NEON masking differs from the C one", same_bands_then_free(buf, h) && same);
