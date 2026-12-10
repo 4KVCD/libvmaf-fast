@@ -33,7 +33,8 @@ enum {
     kSlotCambiInvalid = kSlotCambi + V1_CAMBI_SCALES * 4,  // a sample above its bit depth's largest
     kSlotCiede = kSlotCambiInvalid + 1,  // CIEDE2000 (vv_v1_ciede): the pixels' dE00 in units of 2^-20
     // MS-SSIM (vv_v1_ms_ssim), [plane][scale][l, c, s]: the places' terms in
-    // units of 2^-32, signed (s may be negative: two's complement)
+    // units of 2^-32, signed (s may be negative: two's complement); l is the
+    // last scale's only, else 0 (its alpha is 0 at scales 0-3)
     kSlotMsSsim = kSlotCiede + 1,
     // CAMBI's, per scale: its c-values in units of 2^-24 added up by position
     // (8 lanes), as cambi.c's spatial_pooling_sparse adds them

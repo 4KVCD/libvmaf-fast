@@ -139,6 +139,8 @@ $shaders = [ordered]@{
     # next scale (STAGE 2), each multiply and add rounded (its two-sums need it).
     'ms_ssim_8'         = 'ms_ssim', 'STAGE=1', 'BPC16=0', 'NO_CONTRACTION=1'
     'ms_ssim_16'        = 'ms_ssim', 'STAGE=1', 'BPC16=1', 'NO_CONTRACTION=1'
+    'ms_ssim_tall_8'    = 'ms_ssim', 'STAGE=1', 'BPC16=0', 'PLACES=2', 'NO_CONTRACTION=1'
+    'ms_ssim_tall_16'   = 'ms_ssim', 'STAGE=1', 'BPC16=1', 'PLACES=2', 'NO_CONTRACTION=1'
     'ms_ssim_next_8'    = 'ms_ssim', 'STAGE=2', 'BPC16=0', 'NO_CONTRACTION=1'
     'ms_ssim_next_16'   = 'ms_ssim', 'STAGE=2', 'BPC16=1', 'NO_CONTRACTION=1'
 }

@@ -124,6 +124,16 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
     uint32_t constantBits[3];
     memcpy(constantBits, constants, sizeof constantBits);
     const bool wide = bpc > 8;
+    // NVIDIA's GPUs: the SSIM pass with tiles 16 x 32 (ms_ssim_tall_*: fewer
+    // rows filtered across a place). Not on Intel's iGPU (Core Ultra 9 285K:
+    // 47.4 against 46.1 pairs a second, not worth its shared memory). It needs
+    // 22,200 bytes of shared memory a group, past Vulkan's 16 KB minimum
+    // (every NVIDIA GPU has 48 KB).
+    const bool tall = env.gpu.properties.vendorID == 0x10DE
+                      && env.gpu.properties.limits.maxComputeSharedMemorySize >= 22200;
+    const auto ssimShader = tall ? (wide ? kShader_ms_ssim_tall_16 : kShader_ms_ssim_tall_8)
+                                : (wide ? kShader_ms_ssim_16 : kShader_ms_ssim_8);
+    const uint32_t ssimRows = tall ? 32 : 16;
     slotParts.resize(env.slots.size());
     for (size_t i = 0; i < env.slots.size(); ++i) {
         Slot &slot = env.slots[i];
@@ -151,9 +161,9 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
                                           (uint32_t)(kSlotMsSsim + (plane * kMsSsimScales + scale) * 3),
                                           constantBits[0], constantBits[1], constantBits[2],
                                           scale + 1 == kMsSsimScales ? 1u : 0u };  // (l: the last scale's only)
-                if (int error = env.builder.add(part.passes, wide ? kShader_ms_ssim_16 : kShader_ms_ssim_8,
+                if (int error = env.builder.add(part.passes, ssimShader,
                                             { ref, dis, &part.msSsimScales, &env.acc }, ssim, sizeof ssim,
-                                            groups(sw - 10, 16), groups(sh - 10, 16)))
+                                            groups(sw - 10, 16), groups(sh - 10, ssimRows)))
                     return error;
                 part.passes.back().overlapNext = true;
                 if (scale + 1 == kMsSsimScales)
