@@ -807,10 +807,13 @@ uint c_value(uint scale, uint i)
 groupshared uint gHist[4096];
 groupshared uint2 gLane[256];
 
-// The lanes' sums as two 32-bit words (low, high): no 64-bit arithmetic, which
-// Intel's GPUs emulate (the uint64_t sums took cambi_hist on a Core Ultra 9
-// 285K's iGPU from 1.27 to 2.35 ms at 4K). The same bits: whole numbers added
-// modulo 2^64 in any order.
+// The lanes' sums as two 32-bit words (low, high), whole numbers added modulo
+// 2^64 in any order. (cambi_hist on a Core Ultra 9 285K's iGPU went 1.19 ->
+// 2.27 ms at 4K with e029d4b2, and 2.22 with these words: the uint64_t sums
+// were not the cause, as the HIST before e029d4b2 summed in uint64_t too, with
+// a 64-bit WaveActiveSum; new since then are the lanes' shared-memory tree
+// with its barriers and the last n % 8 values' acc_add64, which was inside
+// the loop.)
 // A c-value's units of 2^-24, (bits' mantissa) << (e - 126) for e in
 // [126, 142): below 2^39, its low 32 bits and the rest.
 uint2 units_words(uint bits, uint e)
@@ -841,9 +844,10 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     // cambi.c's spatial_pooling_sparse does in doubles: value i in lane i & 7,
     // but the last n % 8 in lane 0. The stride is a multiple of 8, so a
     // thread's values are all in lane local & 7 (its own sum), but those last
-    // ones, added to lane 0 at once.
+    // ones, added to lane 0 after the loop (a thread has at most one of them:
+    // the stride is at least 256).
     const uint whole = n & ~7u;
-    uint2 sum = uint2(0, 0);
+    uint2 sum = uint2(0, 0), tail = uint2(0, 0);
     bool inexact = false;
     for (uint i = group.x * 256 + local; i < n; i += stride) {
         const uint bits = c_value(scale, i);
@@ -859,7 +863,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
                 if (i < whole)
                     sum = add_words(sum, units);
                 else
-                    acc_add64(acc, pc[11] + scale * 8, units);
+                    tail = units;
             } else {
                 inexact = true;
             }
@@ -872,6 +876,8 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         }
         InterlockedAdd(gHist[bin], 1u);
     }
+    if (level == 0 && any(tail != 0))
+        acc_add64(acc, pc[11] + scale * 8, tail);
     if (level == 0) {  // the lanes: the threads' sums, those of lane l in gLane[l] after 128..8
         gLane[local] = sum;
         GroupMemoryBarrierWithGroupSync();
