@@ -308,6 +308,7 @@ VkDescriptorSet PassBuilder::descriptor_set(int shader, const std::vector<Bound>
 int PassBuilder::add(std::vector<Pass> &list, int shader, std::initializer_list<Bound> bound, const void *constants,
                      uint32_t constantBytes, uint32_t gx, uint32_t gy)
 {
+    ++passesMade;
     if (bound.size() > kMaxBindings)
         return fail(-1, std::string("too many buffers bound to the shader ") + kShaders[shader].name);
     if (!pipelines[shader].module) {  // its pipeline compiled by compile_pipelines, once every pass is in

@@ -253,6 +253,7 @@ int VulkanDevice::open(const DeviceRequest &request)
 
 int VulkanDevice::create_buffer(Buffer &buffer, VkDeviceSize size, Memory memory)
 {
+    ++buffersMade;
     buffers.push_back(&buffer);
     return allocate(buffer, size, memory);
 }
