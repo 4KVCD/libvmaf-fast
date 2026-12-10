@@ -79,8 +79,8 @@ typedef struct CiedeState {
     VmafPicture dist;
     void (*scale_chroma_planes)(VmafPicture *in, VmafPicture *out);
     LabCacheEntry *lab_cache;
-    // A row's Lab colours (the reference's L, a, b, then the distorted
-    // video's) and its dE00 values, w floats each.
+    // The Lab colours of a row's pixels that differ (the reference's L, a, b,
+    // then the distorted video's) and their dE00 values, w floats each.
     float *row_lab[6];
     float *row_de00;
     // dE00 of a row's whole fours of pixels where the CPU has SIMD
@@ -420,6 +420,17 @@ static unsigned sample(const VmafPicture *pic, unsigned plane, unsigned i, unsig
     return ((const uint16_t *)pic->data[plane])[i * (pic->stride[plane] / 2) + j];
 }
 
+// Puts the two colours of a pixel in column n of the rows of Lab colours.
+static void store_lab(float *const row_lab[6], unsigned n, LABColor color_1, LABColor color_2)
+{
+    row_lab[0][n] = color_1.l;
+    row_lab[1][n] = color_1.a;
+    row_lab[2][n] = color_1.b;
+    row_lab[3][n] = color_2.l;
+    row_lab[4][n] = color_2.a;
+    row_lab[5][n] = color_2.b;
+}
+
 static int extract(VmafFeatureExtractor *fex,
                    VmafPicture *ref_pic, VmafPicture *ref_pic_90,
                    VmafPicture *dist_pic, VmafPicture *dist_pic_90,
@@ -453,28 +464,38 @@ static int extract(VmafFeatureExtractor *fex,
         // column (the chroma planes are half the size rounded down); the
         // upscale read past the planes there.
         const unsigned ci = min_unsigned(i >> shift, ref->h[1] - 1);
+        // Pixels that are the same in both videos are left out: their dE00 is
+        // exactly 0, scalar and SIMD, which changes no sum. The others of the
+        // whole fours of columns are packed for the SIMD code; which lane a
+        // pixel is in does not change its dE00.
+        unsigned packed = 0, scalar = 0;
         for (unsigned j = 0; j < w; j++) {
             const unsigned cj = min_unsigned(j >> shift, ref->w[1] - 1);
-            const LABColor color_1 = lab_color_cached(s->lab_cache, sample(ref, 0, i, j), sample(ref, 1, ci, cj),
-                                                      sample(ref, 2, ci, cj), ref->bpc);
-            const LABColor color_2 = lab_color_cached(s->lab_cache, sample(dist, 0, i, j), sample(dist, 1, ci, cj),
-                                                      sample(dist, 2, ci, cj), dist->bpc);
-            s->row_lab[0][j] = color_1.l;
-            s->row_lab[1][j] = color_1.a;
-            s->row_lab[2][j] = color_1.b;
-            s->row_lab[3][j] = color_2.l;
-            s->row_lab[4][j] = color_2.a;
-            s->row_lab[5][j] = color_2.b;
+            const unsigned y1 = sample(ref, 0, i, j), y2 = sample(dist, 0, i, j);
+            const unsigned u1 = sample(ref, 1, ci, cj), u2 = sample(dist, 1, ci, cj);
+            const unsigned v1 = sample(ref, 2, ci, cj), v2 = sample(dist, 2, ci, cj);
+            if (y1 == y2 && u1 == u2 && v1 == v2)
+                continue;
+            const LABColor color_1 = lab_color_cached(s->lab_cache, y1, u1, v1, ref->bpc);
+            const LABColor color_2 = lab_color_cached(s->lab_cache, y2, u2, v2, dist->bpc);
+            if (j < simd_end)
+                store_lab(s->row_lab, packed++, color_1, color_2);
+            else
+                s->row_de00[simd_end + scalar++] = ciede2000(color_1, color_2, default_ksub);
         }
-        if (simd_end)
-            s->ciede2000_simd((const float *const *)s->row_lab, simd_end, powf(25., 7), s->row_de00);
-        for (unsigned j = simd_end; j < w; j++) {
-            const LABColor color_1 = { .l = s->row_lab[0][j], .a = s->row_lab[1][j], .b = s->row_lab[2][j] };
-            const LABColor color_2 = { .l = s->row_lab[3][j], .a = s->row_lab[4][j], .b = s->row_lab[5][j] };
-            s->row_de00[j] = ciede2000(color_1, color_2, default_ksub);
+        if (packed) {
+            // the last four filled up with its last pixel, whose copies' dE00
+            // are not added
+            unsigned n = packed;
+            for (; n & 3; n++)
+                for (unsigned k = 0; k < 6; k++)
+                    s->row_lab[k][n] = s->row_lab[k][packed - 1];
+            s->ciede2000_simd((const float *const *)s->row_lab, n, powf(25., 7), s->row_de00);
         }
         // added in raster order, as one pixel at a time did
-        for (unsigned j = 0; j < w; j++)
+        for (unsigned j = 0; j < packed; j++)
+            de00_sum += s->row_de00[j];
+        for (unsigned j = simd_end; j < simd_end + scalar; j++)
             de00_sum += s->row_de00[j];
     }
 

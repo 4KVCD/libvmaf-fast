@@ -85,7 +85,8 @@ static unsigned next_random(unsigned *seed)
  * the CPU has AVX2 or NEON) is the scalar one but for rare last-bit
  * differences of its own atan2, sin, cos, exp and powers: colours near each
  * other (a lossy video's error), far apart, greys and identical pairs,
- * 10-bit. */
+ * 10-bit. An identical pair's is exactly 0 in both: extract() leaves those
+ * pixels out. */
 static char *test_simd_matches_scalar()
 {
     CiedeState s = { 0 };
@@ -122,6 +123,7 @@ static char *test_simd_matches_scalar()
         const LABColor color_1 = { .l = s.row_lab[0][i], .a = s.row_lab[1][i], .b = s.row_lab[2][i] };
         const LABColor color_2 = { .l = s.row_lab[3][i], .a = s.row_lab[4][i], .b = s.row_lab[5][i] };
         const float de00 = ciede2000(color_1, color_2, default_ksub);
+        mu_assert("the dE00 of an identical pair is not 0", i % 8 != 7 || (de00 == 0 && s.row_de00[i] == 0));
         if (de00 == s.row_de00[i])
             continue;
         differ++;
@@ -133,12 +135,13 @@ static char *test_simd_matches_scalar()
     return NULL;
 }
 
-/* libvmaf-fast: a 4:2:0 picture of odd size (9x5: a SIMD four, its scalar
- * remainder, chroma 4x2) scores the mean of the scalar dE00 of every pixel,
- * the last row and column reading the last chroma row and column. */
+/* libvmaf-fast: a 4:2:0 picture of odd size (21x5: SIMD fours, their scalar
+ * remainder, chroma 10x2) scores the mean of the scalar dE00 of every pixel,
+ * the last row and column reading the last chroma row and column. Some pixels
+ * are the same in both pictures, the last row's all. */
 static char *test_extract_odd_size()
 {
-    enum { W = 9, H = 5 };
+    enum { W = 21, H = 5 };
     VmafPicture pic[2];
     unsigned seed = 7;
     for (unsigned k = 0; k < 2; k++) {
@@ -148,6 +151,10 @@ static char *test_extract_odd_size()
                 uint16_t *row = (uint16_t *)pic[k].data[p] + i * (pic[k].stride[p] / 2);
                 for (unsigned j = 0; j < pic[k].w[p]; j++)
                     row[j] = 64 + next_random(&seed) % 877;
+                const uint16_t *first = (uint16_t *)pic[0].data[p] + i * (pic[0].stride[p] / 2);
+                for (unsigned j = 0; j < pic[k].w[p]; j++)
+                    if (i + 1 == pic[k].h[p] || (p ? j % 2 : j % 3) == 0)
+                        row[j] = first[j];
             }
         }
     }
