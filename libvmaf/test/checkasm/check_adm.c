@@ -111,11 +111,7 @@ static adm_dwt2_16_fn get_dwt2_16(unsigned cpu_flags)
 #if ARCH_X86
     adm_dwt2_16_fn fn = adm_dwt2_16;
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
-        fn = adm_dwt2_16_avx2;
-#if HAVE_AVX512
-    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512)
-        fn = adm_dwt2_16_avx512;
-#endif
+        fn = adm_dwt2_16_avx2;  /* with AVX-512 too: integer_adm.c, init() */
     return fn;
 #elif ARCH_AARCH64
     return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) ? adm_dwt2_16_neon : adm_dwt2_16;

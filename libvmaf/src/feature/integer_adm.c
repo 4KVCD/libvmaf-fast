@@ -3343,7 +3343,10 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 #if HAVE_AVX512
     if (flags & VMAF_X86_CPU_FLAG_AVX512) {
         s->dwt2_8 = adm_dwt2_8_avx512;
-        s->dwt2_16 = adm_dwt2_16_avx512;
+        /*
+         * libvmaf-fast: dwt2_16 stays AVX2. Going down, the AVX-512 one is plain
+         * C: 50.8 million cycles for a 3840x2160 picture, against 8.2 in AVX2.
+         */
         s->adm_decouple = adm_decouple_avx512;
         s->adm_decouple_s123 = adm_decouple_s123_avx512;
         s->adm_csf = adm_csf_avx512;
