@@ -131,16 +131,17 @@ float _iqa_ssim_ws(float *ref, float *cmp, int w, int h, const struct _kernel *k
  * w x h input pixels in workspace (6 * w * h floats) and returns the number
  * of output pixels, (w - k->w + 1) x (h - k->h + 1). _iqa_ssim_terms writes
  * each output pixel's l, c and s into terms (_iqa_ssim_terms_bytes of them,
- * 8-byte aligned). _iqa_ssim_add_pixel_terms then adds each pixel's
- * l * c * s, l, c and s to the running sums in pixel order. Stripes whose
- * terms are added one after the other, top to bottom, get the sums of one
- * _iqa_ssim over the picture, wherever and in whatever order their maps and
- * terms were made. */
+ * 8-byte aligned). _iqa_ssim_add_pixel_terms then adds each pixel's l, c and
+ * s to the running sums in pixel order. Without with_l (the same in both),
+ * l may be left out, and l_sum is not to be used. Stripes whose terms are
+ * added one after the other, top to bottom, get the sums of one _iqa_ssim
+ * over the picture, wherever and in whatever order their maps and terms were
+ * made. */
 int _iqa_ssim_maps(float *ref, float *cmp, int w, int h, const struct _kernel *k,
                    float *workspace);
 size_t _iqa_ssim_terms_bytes(int pixels);
-void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, void *terms);
-void _iqa_ssim_add_pixel_terms(const void *terms, int pixels, double *ssim_sum, double *l_sum,
+void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, int with_l, void *terms);
+void _iqa_ssim_add_pixel_terms(const void *terms, int pixels, int with_l, double *l_sum,
                                double *c_sum, double *s_sum);
 
 #endif /* _SSIM_TOOLS_H_ */

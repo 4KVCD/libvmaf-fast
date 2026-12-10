@@ -33,8 +33,9 @@ void ssim_accumulate_neon(const float *ref_mu, const float *cmp_mu, const float 
                           float C2, float C3, double *ssim_sum, double *l_sum, double *c_sum,
                           double *s_sum);
 
-/* ssim_accumulate_neon in two steps, as x86/ssim_avx2.h's ssim_terms_avx2
- * and ssim_add_terms_avx2: the same sums. */
+/* ssim_accumulate_neon in two steps: the same sums. (x86/ssim_avx2.h's
+ * ssim_terms_avx2 and ssim_add_terms_avx2 also take l as NULL, and the latter
+ * has no ssim_sum: these do not yet, see iqa/ssim_tools.c.) */
 void ssim_terms_neon(const float *ref_mu, const float *cmp_mu, const float *ref_sigma_sqd,
                      const float *cmp_sigma_sqd, const float *sigma_both, int n, float C1,
                      float C2, float C3, double *l, double *c, float *s);

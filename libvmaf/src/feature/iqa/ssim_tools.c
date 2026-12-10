@@ -52,7 +52,6 @@
 #define ssim_variance_simd ssim_variance_avx2
 #define ssim_accumulate_simd ssim_accumulate_avx2
 #define ssim_terms_simd ssim_terms_avx2
-#define ssim_add_terms_simd ssim_add_terms_avx2
 #elif ARCH_AARCH64
 #include "../arm64/ssim_neon.h"
 #define SSIM_SIMD_FLAG VMAF_ARM_CPU_FLAG_NEON
@@ -60,7 +59,6 @@
 #define ssim_variance_simd ssim_variance_neon
 #define ssim_accumulate_simd ssim_accumulate_neon
 #define ssim_terms_simd ssim_terms_neon
-#define ssim_add_terms_simd ssim_add_terms_neon
 #endif
 
 #define MAX(x, y) (((x) > (y)) ? (x) : (y))
@@ -256,7 +254,7 @@ size_t _iqa_ssim_terms_bytes(int pixels)
     return (size_t)pixels * (2 * sizeof(double) + sizeof(float));
 }
 
-void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, void *terms)
+void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, int with_l, void *terms)
 {
     /* the maps where _iqa_ssim_maps put them for its w x h input */
     const size_t n = (size_t)w * h;
@@ -270,6 +268,11 @@ void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, void *ter
     float *s = (float *)(c + pixels);
 #ifdef SSIM_SIMD_FLAG
     if (ssim_simd()) {
+#if ARCH_X86
+        if (!with_l)
+            l = NULL;
+#endif
+        /* NEON's always makes l */
         ssim_terms_simd(ref_mu, cmp_mu, ref_sigma_sqd, cmp_sigma_sqd, sigma_both, pixels,
                         C1, C2, C3, l, c, s);
         return;
@@ -278,7 +281,8 @@ void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, void *ter
     /* ssim_add_terms' scalar terms, kept for the additions */
     for (int i = 0; i < pixels; ++i) {
         const float sigma_ref_sigma_cmp = sqrt(ref_sigma_sqd[i] * cmp_sigma_sqd[i]);
-        l[i] = (2.0 * ref_mu[i] * cmp_mu[i] + C1) / (ref_mu[i]*ref_mu[i] + cmp_mu[i]*cmp_mu[i] + C1);
+        if (with_l)
+            l[i] = (2.0 * ref_mu[i] * cmp_mu[i] + C1) / (ref_mu[i]*ref_mu[i] + cmp_mu[i]*cmp_mu[i] + C1);
         c[i] = (2.0 * sigma_ref_sigma_cmp + C2) /  (ref_sigma_sqd[i] + cmp_sigma_sqd[i] + C2);
         const float clamped_sigma_both = (sigma_both[i] < 0.0f &&
                 sigma_ref_sigma_cmp <= 0.0f) ? 0.0f : sigma_both[i];
@@ -286,25 +290,30 @@ void _iqa_ssim_terms(const float *workspace, int w, int h, int pixels, void *ter
     }
 }
 
-void _iqa_ssim_add_pixel_terms(const void *terms, int pixels, double *ssim_sum, double *l_sum,
+void _iqa_ssim_add_pixel_terms(const void *terms, int pixels, int with_l, double *l_sum,
                                double *c_sum, double *s_sum)
 {
     const double *l = terms;
     const double *c = l + pixels;
     const float *s = (const float *)(c + pixels);
-#ifdef SSIM_SIMD_FLAG
+#if ARCH_X86
     if (ssim_simd()) {
-        ssim_add_terms_simd(l, c, s, pixels, ssim_sum, l_sum, c_sum, s_sum);
+        ssim_add_terms_avx2(with_l ? l : NULL, c, s, pixels, l_sum, c_sum, s_sum);
+        return;
+    }
+#elif ARCH_AARCH64
+    if (ssim_simd()) {
+        double ssim_sum = 0.0; /* the sum of l * c * s, which nobody needs */
+        ssim_add_terms_neon(l, c, s, pixels, &ssim_sum, l_sum, c_sum, s_sum);
         return;
     }
 #endif
     /* ssim_add_terms' scalar additions */
     for (int i = 0; i < pixels; ++i) {
-        const double s_i = s[i];
-        *ssim_sum += l[i] * c[i] * s_i;
-        *l_sum += l[i];
+        if (with_l)
+            *l_sum += l[i];
         *c_sum += c[i];
-        *s_sum += s_i;
+        *s_sum += s[i];
     }
 }
 
