@@ -3,232 +3,240 @@
 
 #include <arm_neon.h>
 
-// Signed 32 Bits //
-// The macro instance int32x4_t accumulators and accumlates the multiplication of 4 int16x8_t vectors with a 4 elements filter.
-#define NEON_ADM_INSTANCE_ACCUM_AND_MACC_VEC_4_ELEMS_ARR_BY_4_ELEMENTS_FILTER_S32X4_LH(accum_name, init_vec, vec_name, filter_vec) \
-    int32x4_t accum_name##_l = vmlal_lane_s16(init_vec, vget_low_s16(vec_name[0]), filter_vec, 0);                                 \
-    int32x4_t accum_name##_h = vmlal_high_lane_s16(init_vec, vec_name[0], filter_vec, 0);                                          \
-    accum_name##_l = vmlal_lane_s16(accum_name##_l, vget_low_s16(vec_name[1]), filter_vec, 1);                                     \
-    accum_name##_h = vmlal_high_lane_s16(accum_name##_h, vec_name[1], filter_vec, 1);                                              \
-    accum_name##_l = vmlal_lane_s16(accum_name##_l, vget_low_s16(vec_name[2]), filter_vec, 2);                                     \
-    accum_name##_h = vmlal_high_lane_s16(accum_name##_h, vec_name[2], filter_vec, 2);                                              \
-    accum_name##_l = vmlal_lane_s16(accum_name##_l, vget_low_s16(vec_name[3]), filter_vec, 3);                                     \
-    accum_name##_h = vmlal_high_lane_s16(accum_name##_h, vec_name[3], filter_vec, 3);
-
-// The macro instance int32x4_t accumulators and accumlates the multiplication of 2 int16x8x2_t vectors with a 4 elements filter.
-#define NEON_ADM_INSTANCE_ACCUM_AND_MACC_PAIR_VEC_BY_4_ELEMENTS_FILTER_S32X4_LH(accum_name, vec_pair_1, vec_pair_2, init_vec, filter_vec) \
-    int32x4_t accum_name##_l = vmlal_lane_s16(init_vec, vget_low_s16(vec_pair_1.val[0]), filter_vec, 0);                                  \
-    int32x4_t accum_name##_h = vmlal_high_lane_s16(init_vec, vec_pair_1.val[0], filter_vec, 0);                                           \
-    accum_name##_l = vmlal_lane_s16(accum_name##_l, vget_low_s16(vec_pair_1.val[1]), filter_vec, 1);                                      \
-    accum_name##_h = vmlal_high_lane_s16(accum_name##_h, vec_pair_1.val[1], filter_vec, 1);                                               \
-    accum_name##_l = vmlal_lane_s16(accum_name##_l, vget_low_s16(vec_pair_2.val[0]), filter_vec, 2);                                      \
-    accum_name##_h = vmlal_high_lane_s16(accum_name##_h, vec_pair_2.val[0], filter_vec, 2);                                               \
-    accum_name##_l = vmlal_lane_s16(accum_name##_l, vget_low_s16(vec_pair_2.val[1]), filter_vec, 3);                                      \
-    accum_name##_h = vmlal_high_lane_s16(accum_name##_h, vec_pair_2.val[1], filter_vec, 3);
-
-// The macro takes low and high accumulators, shift them, unzip them into single int16x8_t vector, and stores it
-#define NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(accum_name, shift_vec, store_pointer)  \
-    {                                                                                                   \
-        int16x8_t accum_name = vuzp1q_s16(vreinterpretq_s16_s32(vshlq_s32(accum_name##_l, shift_vec)),  \
-                                          vreinterpretq_s16_s32(vshlq_s32(accum_name##_h, shift_vec))); \
-        vst1q_s16(store_pointer, accum_name);                                                           \
-    }
-
-void adm_dwt2_8_neon(const uint8_t *src, const adm_dwt_band_t *dst,
-                     AdmBuffer *buf, int w, int h, int src_stride,
-                     int dst_stride)
+// Four taps over eight samples each, added to init (modulo 2^32, as the C code's
+// sums), as two int32x4_t.
+static inline int32x4x2_t adm_dwt_taps_s16(int32x4_t init, int16x8_t s0, int16x8_t s1,
+                                          int16x8_t s2, int16x8_t s3, int16x4_t filter)
 {
-    const int16_t shift_VP = 8;
-    const int16_t shift_HP = 16;
-    const int32_t add_shift_VP = 128;
-    const int32_t add_shift_HP = 32768;
+    int32x4x2_t sum;
+    sum.val[0] = vmlal_lane_s16(init, vget_low_s16(s0), filter, 0);
+    sum.val[1] = vmlal_high_lane_s16(init, s0, filter, 0);
+    sum.val[0] = vmlal_lane_s16(sum.val[0], vget_low_s16(s1), filter, 1);
+    sum.val[1] = vmlal_high_lane_s16(sum.val[1], s1, filter, 1);
+    sum.val[0] = vmlal_lane_s16(sum.val[0], vget_low_s16(s2), filter, 2);
+    sum.val[1] = vmlal_high_lane_s16(sum.val[1], s2, filter, 2);
+    sum.val[0] = vmlal_lane_s16(sum.val[0], vget_low_s16(s3), filter, 3);
+    sum.val[1] = vmlal_high_lane_s16(sum.val[1], s3, filter, 3);
+    return sum;
+}
 
-    int **ind_y = buf->ind_y;
-    int **ind_x = buf->ind_x;
+// The high halves of the sums (a shift by 16).
+static inline int16x8_t adm_high_halves(int32x4x2_t sum)
+{
+    return vuzp2q_s16(vreinterpretq_s16_s32(sum.val[0]), vreinterpretq_s16_s32(sum.val[1]));
+}
 
-    int16_t *tmplo = (int16_t *)buf->tmp_ref;
-    int16_t *tmphi = tmplo + w;
+// The magnitudes of dwt2_db2_coeffs_lo and dwt2_db2_coeffs_hi, whose signs are
+// + + + - and - - + -: so they multiply unsigned samples of 16 bits.
+static inline uint16x4_t adm_dwt2_magnitudes(const int16_t filter[4])
+{
+    return vreinterpret_u16_s16(vabs_s16(vld1_s16(filter)));
+}
 
-    const int16x4_t filter_lo_vec = vld1_s16(dwt2_db2_coeffs_lo);
-    const int16x4_t filter_hi_vec = vld1_s16(dwt2_db2_coeffs_hi);
-    const int32x4_t normalize_vec_vp_lo = vdupq_n_s32((-1 * (int32_t)dwt2_db2_coeffs_lo_sum * add_shift_VP) + add_shift_VP);
-    const int32x4_t normalize_vec_vp_hi = vdupq_n_s32((-1 * (int32_t)dwt2_db2_coeffs_hi_sum * add_shift_VP) + add_shift_VP);
-    const int32x4_t shift_vp_vec = vdupq_n_s32(-shift_VP);
-    const int32x4_t add_shift_hp_vec = vdupq_n_s32(add_shift_HP);
-    const int32x4_t shift_hp_vec = vdupq_n_s32(-shift_HP);
+// a * taps[lane] added to the sum, or subtracted from it.
+#define ADM_ADD_TAP(sum, a, taps, lane) do { \
+    (sum).val[0] = vmlal_lane_u16((sum).val[0], vget_low_u16(a), taps, lane); \
+    (sum).val[1] = vmlal_high_lane_u16((sum).val[1], a, taps, lane); \
+} while (0)
+#define ADM_SUB_TAP(sum, a, taps, lane) do { \
+    (sum).val[0] = vmlsl_lane_u16((sum).val[0], vget_low_u16(a), taps, lane); \
+    (sum).val[1] = vmlsl_high_lane_u16((sum).val[1], a, taps, lane); \
+} while (0)
 
-    const int16_t *filter_lo = dwt2_db2_coeffs_lo;
-    const int16_t *filter_hi = dwt2_db2_coeffs_hi;
-    const int w_half = (w + 1) / 2;
-    const int half_w_mod8 = (w_half - 2) - ((w_half - 3) % 8);
+// The low halves of the sums shifted right by -shift, as signed ones.
+static inline int16x8_t adm_shift_narrow(uint32x4x2_t sum, int32x4_t shift)
+{
+    const int32x4_t lo = vshlq_s32(vreinterpretq_s32_u32(sum.val[0]), shift);
+    const int32x4_t hi = vshlq_s32(vreinterpretq_s32_u32(sum.val[1]), shift);
+    return vuzp1q_s16(vreinterpretq_s16_s32(lo), vreinterpretq_s16_s32(hi));
+}
 
-    for (int i = 0; i < (h + 1) / 2; ++i)
-    {
-        /* Vertical pass. */
-        const uint8_t *p_src_0 = src + ind_y[0][i] * src_stride;
-        const uint8_t *p_src_1 = src + ind_y[1][i] * src_stride;
-        const uint8_t *p_src_2 = src + ind_y[2][i] * src_stride;
-        const uint8_t *p_src_3 = src + ind_y[3][i] * src_stride;
-
-        for (int j = 0; j < w - 15; j += 16, p_src_0 += 16, p_src_1 += 16, p_src_2 += 16, p_src_3 += 16)
-        {
-            uint8x16_t u_8[4];
-            int16x8_t s_16_l[4], s_16_h[4];
-
-            u_8[0] = vld1q_u8(p_src_0);
-            u_8[1] = vld1q_u8(p_src_1);
-            u_8[2] = vld1q_u8(p_src_2);
-            u_8[3] = vld1q_u8(p_src_3);
-
-            s_16_l[0] = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(u_8[0])));
-            s_16_h[0] = vreinterpretq_s16_u16(vmovl_high_u8(u_8[0]));
-            s_16_l[1] = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(u_8[1])));
-            s_16_h[1] = vreinterpretq_s16_u16(vmovl_high_u8(u_8[1]));
-            s_16_l[2] = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(u_8[2])));
-            s_16_h[2] = vreinterpretq_s16_u16(vmovl_high_u8(u_8[2]));
-            s_16_l[3] = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(u_8[3])));
-            s_16_h[3] = vreinterpretq_s16_u16(vmovl_high_u8(u_8[3]));
-
-            NEON_ADM_INSTANCE_ACCUM_AND_MACC_VEC_4_ELEMS_ARR_BY_4_ELEMENTS_FILTER_S32X4_LH(accum_lo_l, normalize_vec_vp_lo, s_16_l, filter_lo_vec);
-            NEON_ADM_INSTANCE_ACCUM_AND_MACC_VEC_4_ELEMS_ARR_BY_4_ELEMENTS_FILTER_S32X4_LH(accum_lo_h, normalize_vec_vp_lo, s_16_h, filter_lo_vec);
-            NEON_ADM_INSTANCE_ACCUM_AND_MACC_VEC_4_ELEMS_ARR_BY_4_ELEMENTS_FILTER_S32X4_LH(accum_hi_l, normalize_vec_vp_hi, s_16_l, filter_hi_vec);
-            NEON_ADM_INSTANCE_ACCUM_AND_MACC_VEC_4_ELEMS_ARR_BY_4_ELEMENTS_FILTER_S32X4_LH(accum_hi_h, normalize_vec_vp_hi, s_16_h, filter_hi_vec);
-
-            NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(accum_lo_l, shift_vp_vec, tmplo + j);
-            NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(accum_lo_h, shift_vp_vec, tmplo + j + 8);
-            NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(accum_hi_l, shift_vp_vec, tmphi + j);
-            NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(accum_hi_h, shift_vp_vec, tmphi + j + 8);
+// A row's w samples (of 9 to 16 bits) through the vertical low-pass filter and,
+// unless hi is NULL, the high-pass filter. The sums start from half a unit, to
+// round, less the filter's sum times half the samples' range, as the C code's.
+static inline void adm_dwt2_16_vertical(const uint16_t *const src[4], int16_t *lo, int16_t *hi,
+                                        int w, int bits)
+{
+    const uint16x4_t taps_lo = adm_dwt2_magnitudes(dwt2_db2_coeffs_lo);
+    const uint16x4_t taps_hi = adm_dwt2_magnitudes(dwt2_db2_coeffs_hi);
+    const uint32_t half = 1u << (bits - 1);
+    const uint32_t start_lo = half - half * (uint32_t) dwt2_db2_coeffs_lo_sum;
+    const uint32_t start_hi = half - half * (uint32_t) dwt2_db2_coeffs_hi_sum;
+    const int32x4_t shift = vdupq_n_s32(-bits);
+    int j = 0;
+    for (; j + 8 <= w; j += 8) {
+        const uint16x8_t s0 = vld1q_u16(src[0] + j);
+        const uint16x8_t s1 = vld1q_u16(src[1] + j);
+        const uint16x8_t s2 = vld1q_u16(src[2] + j);
+        const uint16x8_t s3 = vld1q_u16(src[3] + j);
+        uint32x4x2_t sum_lo = { { vdupq_n_u32(start_lo), vdupq_n_u32(start_lo) } };
+        ADM_ADD_TAP(sum_lo, s0, taps_lo, 0);
+        ADM_ADD_TAP(sum_lo, s1, taps_lo, 1);
+        ADM_ADD_TAP(sum_lo, s2, taps_lo, 2);
+        ADM_SUB_TAP(sum_lo, s3, taps_lo, 3);
+        vst1q_s16(lo + j, adm_shift_narrow(sum_lo, shift));
+        if (hi) {
+            uint32x4x2_t sum_hi = { { vdupq_n_u32(start_hi), vdupq_n_u32(start_hi) } };
+            ADM_SUB_TAP(sum_hi, s0, taps_hi, 0);
+            ADM_SUB_TAP(sum_hi, s1, taps_hi, 1);
+            ADM_ADD_TAP(sum_hi, s2, taps_hi, 2);
+            ADM_SUB_TAP(sum_hi, s3, taps_hi, 3);
+            vst1q_s16(hi + j, adm_shift_narrow(sum_hi, shift));
         }
-
-        for (int j = w - (w % 16); j < w; ++j)
-        {
-            const int32_t u_s0 = src[ind_y[0][i] * src_stride + j];
-            const int32_t u_s1 = src[ind_y[1][i] * src_stride + j];
-            const int32_t u_s2 = src[ind_y[2][i] * src_stride + j];
-            const int32_t u_s3 = src[ind_y[3][i] * src_stride + j];
-
-            int32_t accum_vp = (int32_t)filter_lo[0] * u_s0 + (int32_t)filter_lo[1] * u_s1 +
-                               (int32_t)filter_lo[2] * u_s2 + (int32_t)filter_lo[3] * u_s3;
-            accum_vp -= (int32_t)dwt2_db2_coeffs_lo_sum * add_shift_VP;
-            tmplo[j] = (accum_vp + add_shift_VP) >> shift_VP;
-
-            accum_vp = (int32_t)filter_hi[0] * u_s0 + (int32_t)filter_hi[1] * u_s1 +
-                       (int32_t)filter_hi[2] * u_s2 + (int32_t)filter_hi[3] * u_s3;
-            accum_vp -= (int32_t)dwt2_db2_coeffs_hi_sum * add_shift_VP;
-            tmphi[j] = (accum_vp + add_shift_VP) >> shift_VP;
+    }
+    for (; j < w; ++j) {
+        uint32_t sum_lo = start_lo, sum_hi = start_hi;
+        for (int k = 0; k < 4; ++k) {
+            sum_lo += (uint32_t) dwt2_db2_coeffs_lo[k] * src[k][j];
+            sum_hi += (uint32_t) dwt2_db2_coeffs_hi[k] * src[k][j];
         }
+        lo[j] = (int16_t) ((int32_t) sum_lo >> bits);
+        if (hi)
+            hi[j] = (int16_t) ((int32_t) sum_hi >> bits);
+    }
+}
 
-        /* Horizontal pass (lo and hi). */
-        // j = 0 is a special case (entry src_ind_x[0][0] is mirrored 101 instead of -1).
-        // Note that j = ((w + 1) / 2) has same mirroring yet that value is ignored/overriden so no need to implement it seperatly.
-        /* from: dwt2_src_indices_filt()
-            src_ind_x[0][0] = 1;
-            src_ind_x[1][0] = 0;
-            src_ind_x[2][0] = 1;
-            src_ind_x[3][0] = 2;
-        */
-        int32_t accum_a = add_shift_HP;
-        int32_t accum_v = add_shift_HP;
-        int32_t accum_h = add_shift_HP;
-        int32_t accum_d = add_shift_HP;
+// Output j of adm_dwt2_horizontal, from the samples ind_x names (mirrored at
+// the row's ends).
+static inline void adm_dwt2_column(const int16_t *in, int16_t *lo, int16_t *hi, int j,
+                                   int *const ind_x[4])
+{
+    int32_t sum_lo = 32768, sum_hi = 32768;
+    for (int k = 0; k < 4; ++k) {
+        sum_lo += dwt2_db2_coeffs_lo[k] * in[ind_x[k][j]];
+        sum_hi += dwt2_db2_coeffs_hi[k] * in[ind_x[k][j]];
+    }
+    lo[j] = (int16_t) (sum_lo >> 16);
+    if (hi)
+        hi[j] = (int16_t) (sum_hi >> 16);
+}
 
-        for (int idx = 0; idx < 4; idx++)
-        {
-            int j_idx = ind_x[idx][0];
-            int16_t s_lo = tmplo[j_idx];
-            int16_t s_hi = tmphi[j_idx];
-            accum_a += (int32_t)dwt2_db2_coeffs_lo[idx] * s_lo;
-            accum_v += (int32_t)dwt2_db2_coeffs_hi[idx] * s_lo;
-            accum_h += (int32_t)dwt2_db2_coeffs_lo[idx] * s_hi;
-            accum_d += (int32_t)dwt2_db2_coeffs_hi[idx] * s_hi;
+// A filtered row of w samples through the horizontal low-pass filter and,
+// unless hi is NULL, the high-pass filter: output j from samples 2 j - 1 to
+// 2 j + 2.
+static inline void adm_dwt2_horizontal(const int16_t *in, int16_t *lo, int16_t *hi, int w,
+                                       int *const ind_x[4])
+{
+    const int16x4_t taps_lo = vld1_s16(dwt2_db2_coeffs_lo), taps_hi = vld1_s16(dwt2_db2_coeffs_hi);
+    const int32x4_t round = vdupq_n_s32(32768);
+    adm_dwt2_column(in, lo, hi, 0, ind_x);
+    int j = 1;
+    for (; 2 * j + 17 <= w; j += 8) {
+        const int16x8x2_t s01 = vld2q_s16(in + 2 * j - 1);
+        const int16x8x2_t s23 = vld2q_s16(in + 2 * j + 1);
+        vst1q_s16(lo + j, adm_high_halves(adm_dwt_taps_s16(round, s01.val[0], s01.val[1],
+                                                           s23.val[0], s23.val[1], taps_lo)));
+        if (hi)
+            vst1q_s16(hi + j, adm_high_halves(adm_dwt_taps_s16(round, s01.val[0], s01.val[1],
+                                                               s23.val[0], s23.val[1], taps_hi)));
+    }
+    for (; j < (w + 1) / 2; ++j)
+        adm_dwt2_column(in, lo, hi, j, ind_x);
+}
+
+static inline int16x8_t adm_samples_u8(const uint8_t *at)
+{
+    return vreinterpretq_s16_u16(vmovl_u8(vld1_u8(at)));
+}
+
+// As adm_dwt2_16_vertical, for samples of 8 bits.
+static inline void adm_dwt2_8_vertical(const uint8_t *const src[4], int16_t *lo, int16_t *hi, int w)
+{
+    const int16x4_t taps_lo = vld1_s16(dwt2_db2_coeffs_lo), taps_hi = vld1_s16(dwt2_db2_coeffs_hi);
+    const int32_t start_lo = 128 - 128 * dwt2_db2_coeffs_lo_sum, start_hi = 128 - 128 * dwt2_db2_coeffs_hi_sum;
+    const int32x4_t from_lo = vdupq_n_s32(start_lo), from_hi = vdupq_n_s32(start_hi);
+    int j = 0;
+    for (; j + 8 <= w; j += 8) {
+        const int16x8_t s0 = adm_samples_u8(src[0] + j);
+        const int16x8_t s1 = adm_samples_u8(src[1] + j);
+        const int16x8_t s2 = adm_samples_u8(src[2] + j);
+        const int16x8_t s3 = adm_samples_u8(src[3] + j);
+        const int32x4x2_t sum_lo = adm_dwt_taps_s16(from_lo, s0, s1, s2, s3, taps_lo);
+        vst1q_s16(lo + j, vshrn_high_n_s32(vshrn_n_s32(sum_lo.val[0], 8), sum_lo.val[1], 8));
+        if (hi) {
+            const int32x4x2_t sum_hi = adm_dwt_taps_s16(from_hi, s0, s1, s2, s3, taps_hi);
+            vst1q_s16(hi + j, vshrn_high_n_s32(vshrn_n_s32(sum_hi.val[0], 8), sum_hi.val[1], 8));
         }
-
-        dst->band_a[i * dst_stride] = accum_a >> shift_HP;
-        dst->band_v[i * dst_stride] = accum_v >> shift_HP;
-        dst->band_h[i * dst_stride] = accum_h >> shift_HP;
-        dst->band_d[i * dst_stride] = accum_d >> shift_HP;
-
-        /* Vectorize code assumes w is even (assumption is valid as we call the whole function only in case !(w%8) )
-            As so the whole ind_x can be ignored as:
-                ind1 = 2 * j;
-                ind0 = ind1 - 1;
-                ind2 = ind1 + 1;
-                ind3 = ind1 + 2;
-                src_ind_x[0][j] = ind0; \\ 2*j-1
-                src_ind_x[1][j] = ind1; \\ 2*j
-                src_ind_x[2][j] = ind2; \\ 2*j+1
-                src_ind_x[3][j] = ind3; \\ 2*j+2
-         */
-
-        int16_t *p_low = tmplo + 2;  // 2*j (j=1) - 1 --> 2 -1 = 1
-        int16_t *p_high = tmphi + 2; // 2*j (j=1) - 1 --> 2 -1 = 1
-        int stride_h = i * dst_stride + 1;
-        for (int j = 1; j < half_w_mod8; j += 8, p_low += 16, p_high += 16, stride_h += 8)
-        {
-            int16x8x2_t low_s0s1_vec_s16, low_s2s3_vec_s16;
-            int16x8x2_t high_s0s1_vec_s16, high_s2s3_vec_s16;
-
-            low_s0s1_vec_s16 = vld2q_s16(p_low - 1);
-            low_s2s3_vec_s16 = vld2q_s16(p_low + 1);
-            high_s0s1_vec_s16 = vld2q_s16(p_high - 1);
-            high_s2s3_vec_s16 = vld2q_s16(p_high + 1);
-
-            NEON_ADM_INSTANCE_ACCUM_AND_MACC_PAIR_VEC_BY_4_ELEMENTS_FILTER_S32X4_LH(low_accum_vec_lo, low_s0s1_vec_s16, low_s2s3_vec_s16, add_shift_hp_vec, filter_lo_vec);
-            NEON_ADM_INSTANCE_ACCUM_AND_MACC_PAIR_VEC_BY_4_ELEMENTS_FILTER_S32X4_LH(low_accum_vec_hi, low_s0s1_vec_s16, low_s2s3_vec_s16, add_shift_hp_vec, filter_hi_vec);
-            NEON_ADM_INSTANCE_ACCUM_AND_MACC_PAIR_VEC_BY_4_ELEMENTS_FILTER_S32X4_LH(high_accum_vec_lo, high_s0s1_vec_s16, high_s2s3_vec_s16, add_shift_hp_vec, filter_lo_vec);
-            NEON_ADM_INSTANCE_ACCUM_AND_MACC_PAIR_VEC_BY_4_ELEMENTS_FILTER_S32X4_LH(high_accum_vec_hi, high_s0s1_vec_s16, high_s2s3_vec_s16, add_shift_hp_vec, filter_hi_vec);
-
-            NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(low_accum_vec_lo, shift_hp_vec, (dst->band_a + stride_h));
-            NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(low_accum_vec_hi, shift_hp_vec, (dst->band_v + stride_h));
-            NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(high_accum_vec_lo, shift_hp_vec, (dst->band_h + stride_h));
-            NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(high_accum_vec_hi, shift_hp_vec, (dst->band_d + stride_h));
+    }
+    for (; j < w; ++j) {
+        int32_t sum_lo = start_lo, sum_hi = start_hi;
+        for (int k = 0; k < 4; ++k) {
+            sum_lo += dwt2_db2_coeffs_lo[k] * src[k][j];
+            sum_hi += dwt2_db2_coeffs_hi[k] * src[k][j];
         }
+        lo[j] = (int16_t) (sum_lo >> 8);
+        if (hi)
+            hi[j] = (int16_t) (sum_hi >> 8);
+    }
+}
 
-        for (int j = half_w_mod8; j < w_half; ++j)
-        {
-            int j0 = ind_x[0][j];
-            int j1 = ind_x[1][j];
-            int j2 = ind_x[2][j];
-            int j3 = ind_x[3][j];
+static inline void adm_dwt2_8_rows(const uint8_t *src, AdmBuffer *buf, int row, int src_stride,
+                                   const uint8_t *rows[4])
+{
+    for (int k = 0; k < 4; ++k)
+        rows[k] = src + (ptrdiff_t) buf->ind_y[k][row] * src_stride;
+}
 
-            int16_t s0 = tmplo[j0];
-            int16_t s1 = tmplo[j1];
-            int16_t s2 = tmplo[j2];
-            int16_t s3 = tmplo[j3];
+static inline void adm_dwt2_16_rows(const uint16_t *src, AdmBuffer *buf, int row, int src_stride,
+                                    const uint16_t *rows[4])
+{
+    for (int k = 0; k < 4; ++k)
+        rows[k] = src + (ptrdiff_t) buf->ind_y[k][row] * src_stride;
+}
 
-            int32_t accum = add_shift_HP;
-            accum += (int32_t)filter_lo[0] * s0;
-            accum += (int32_t)filter_lo[1] * s1;
-            accum += (int32_t)filter_lo[2] * s2;
-            accum += (int32_t)filter_lo[3] * s3;
-            dst->band_a[i * dst_stride + j] = (int16_t)(accum >> shift_HP);
+// A row's two vertical results into its four bands.
+static inline void adm_dwt2_bands(const int16_t *lo, const int16_t *hi, const adm_dwt_band_t *dst,
+                                  ptrdiff_t at, int w, int *const ind_x[4])
+{
+    adm_dwt2_horizontal(lo, dst->band_a + at, dst->band_v + at, w, ind_x);
+    adm_dwt2_horizontal(hi, dst->band_h + at, dst->band_d + at, w, ind_x);
+}
 
-            accum = add_shift_HP;
-            accum += (int32_t)filter_hi[0] * s0;
-            accum += (int32_t)filter_hi[1] * s1;
-            accum += (int32_t)filter_hi[2] * s2;
-            accum += (int32_t)filter_hi[3] * s3;
-            dst->band_v[i * dst_stride + j] = (int16_t)(accum >> shift_HP);
+void adm_dwt2_8_neon(const uint8_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf,
+                     int w, int h, int src_stride, int dst_stride)
+{
+    int16_t *const lo = (int16_t *) buf->tmp_ref, *const hi = lo + w;
+    for (int i = 0; i < (h + 1) / 2; ++i) {
+        const uint8_t *rows[4];
+        adm_dwt2_8_rows(src, buf, i, src_stride, rows);
+        adm_dwt2_8_vertical(rows, lo, hi, w);
+        adm_dwt2_bands(lo, hi, dst, (ptrdiff_t) i * dst_stride, w, buf->ind_x);
+    }
+}
 
-            s0 = tmphi[j0];
-            s1 = tmphi[j1];
-            s2 = tmphi[j2];
-            s3 = tmphi[j3];
+void adm_dwt2_16_neon(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf,
+                      int w, int h, int src_stride, int dst_stride, int inp_size_bits)
+{
+    int16_t *const lo = (int16_t *) buf->tmp_ref, *const hi = lo + w;
+    for (int i = 0; i < (h + 1) / 2; ++i) {
+        const uint16_t *rows[4];
+        adm_dwt2_16_rows(src, buf, i, src_stride, rows);
+        adm_dwt2_16_vertical(rows, lo, hi, w, inp_size_bits);
+        adm_dwt2_bands(lo, hi, dst, (ptrdiff_t) i * dst_stride, w, buf->ind_x);
+    }
+}
 
-            accum = add_shift_HP;
-            accum += (int32_t)filter_lo[0] * s0;
-            accum += (int32_t)filter_lo[1] * s1;
-            accum += (int32_t)filter_lo[2] * s2;
-            accum += (int32_t)filter_lo[3] * s3;
-            dst->band_h[i * dst_stride + j] = (int16_t)(accum >> shift_HP);
+void adm_dwt2_8_lo_neon(const uint8_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf,
+                        int w, int h, int src_stride, int dst_stride)
+{
+    int16_t *const lo = (int16_t *) buf->tmp_ref;
+    for (int i = 0; i < (h + 1) / 2; ++i) {
+        const uint8_t *rows[4];
+        adm_dwt2_8_rows(src, buf, i, src_stride, rows);
+        adm_dwt2_8_vertical(rows, lo, NULL, w);
+        adm_dwt2_horizontal(lo, dst->band_a + (ptrdiff_t) i * dst_stride, NULL, w, buf->ind_x);
+    }
+}
 
-            accum = add_shift_HP;
-            accum += (int32_t)filter_hi[0] * s0;
-            accum += (int32_t)filter_hi[1] * s1;
-            accum += (int32_t)filter_hi[2] * s2;
-            accum += (int32_t)filter_hi[3] * s3;
-            dst->band_d[i * dst_stride + j] = (int16_t)(accum >> shift_HP);
-        }
+void adm_dwt2_16_lo_neon(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf,
+                         int w, int h, int src_stride, int dst_stride, int inp_size_bits)
+{
+    int16_t *const lo = (int16_t *) buf->tmp_ref;
+    for (int i = 0; i < (h + 1) / 2; ++i) {
+        const uint16_t *rows[4];
+        adm_dwt2_16_rows(src, buf, i, src_stride, rows);
+        adm_dwt2_16_vertical(rows, lo, NULL, w, inp_size_bits);
+        adm_dwt2_horizontal(lo, dst->band_a + (ptrdiff_t) i * dst_stride, NULL, w, buf->ind_x);
     }
 }
 

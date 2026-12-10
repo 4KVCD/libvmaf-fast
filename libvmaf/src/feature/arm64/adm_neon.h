@@ -8,6 +8,19 @@ void adm_dwt2_8_neon(const uint8_t *src, const adm_dwt_band_t *dst,
                      AdmBuffer *buf, int w, int h, int src_stride,
                      int dst_stride);
 
+void adm_dwt2_16_neon(const uint16_t *src, const adm_dwt_band_t *dst,
+                      AdmBuffer *buf, int w, int h, int src_stride,
+                      int dst_stride, int inp_size_bits);
+
+// The wavelet's band_a alone (ADM without its scale 0).
+void adm_dwt2_8_lo_neon(const uint8_t *src, const adm_dwt_band_t *dst,
+                        AdmBuffer *buf, int w, int h, int src_stride,
+                        int dst_stride);
+
+void adm_dwt2_16_lo_neon(const uint16_t *src, const adm_dwt_band_t *dst,
+                         AdmBuffer *buf, int w, int h, int src_stride,
+                         int dst_stride, int inp_size_bits);
+
 void adm_decouple_neon(AdmBuffer *buf, int w, int h, int stride,
                        double adm_enhn_gain_limit, int32_t *adm_div_lookup);
 

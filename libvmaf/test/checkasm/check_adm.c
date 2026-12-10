@@ -99,7 +99,8 @@ static adm_dwt2_8_fn get_dwt2_8(unsigned cpu_flags, int w)
         fn = adm_dwt2_8_avx512;
 #endif
 #elif ARCH_AARCH64
-    if ((cpu_flags & VMAF_ARM_CPU_FLAG_NEON) && !(w % 8))
+    (void) w;
+    if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
         fn = adm_dwt2_8_neon;
 #endif
     return fn;
@@ -116,6 +117,8 @@ static adm_dwt2_16_fn get_dwt2_16(unsigned cpu_flags)
         fn = adm_dwt2_16_avx512;
 #endif
     return fn;
+#elif ARCH_AARCH64
+    return (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) ? adm_dwt2_16_neon : adm_dwt2_16;
 #else
     (void) cpu_flags;
     return 0;
