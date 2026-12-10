@@ -43,6 +43,14 @@ float adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
                     double adm_csf_diag_scale, double adm_noise_weight,
                     bool measure_aim);
 
+/*
+ * Columns 0 to columns - 1 of a row inside the picture: src, csf_a and csf_f are
+ * where the bands h, v and d have column 0, accum gets a sum for each. rfactor is
+ * taken as signed.
+ */
+void i4_adm_cm_row_avx2(const int32_t *const src[3], const int32_t *const csf_a[3], const int32_t *const csf_f[3],
+                        ptrdiff_t stride, int columns, const uint32_t rfactor[3], int shift_cub, int64_t accum[3]);
+
 float i4_adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride, int scale,
                        double adm_norm_view_dist, int adm_ref_display_height,
                        int adm_csf_mode, double adm_csf_scale,
