@@ -259,12 +259,8 @@ float ciede2000(float3 c1, float3 c2)
 
 // Each subgroup's sum, at a place it takes from gSubgroups: the subgroups'
 // lanes need not be consecutive SV_GroupIndex values (Intel's iGPU's are
-// not: a place from the index counted every sum twice there). The sums are
-// 32-bit (no 64-bit adds or subgroup sums, which Intel's GPUs emulate; only
-// a dE00 of 1024 or more, which none is, takes the 64-bit way): a thread's sum
-// of at most 4 pixels below 2^30 each is below 2^32, split into its high and
-// low 16 bits; a group's 256 threads add up to below 2^24 in each.
-groupshared uint2 gSum[256];  // (the low parts' sum, the high parts')
+// not: a place from the index counted every sum twice there).
+groupshared uint64_t gSum[256];
 groupshared uint gSubgroups;
 
 // Chroma plane `plane`'s sample at (x, y) (planes: ref U, ref V, dis U,
@@ -291,7 +287,7 @@ void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
     if (local == 0)
         gSubgroups = 0;
     GroupMemoryBarrierWithGroupSync();
-    uint sum = 0;
+    uint64_t sum = 0;
     if (cx < cw && cy < ch) {
         const float refU = float(chroma_pixel(0, cx, cy, chromaStride, planeWords));
         const float refV = float(chroma_pixel(1, cx, cy, chromaStride, planeWords));
@@ -310,15 +306,11 @@ void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
                     continue;
                 const float3 a = lab(float(refY), refU, refV, scale);
                 const float3 b = lab(float(disY), disU, disV, scale);
-                const float units = ciede2000(a, b) * 1048576.0 + 0.5;
-                if (units < 1073741824.0)  // (2^30: dE00 below 1024, as every real one)
-                    sum += uint(units);
-                else
-                    acc_add64(acc, pc[7], uint64_t(units));
+                sum += uint64_t(ciede2000(a, b) * 1048576.0 + 0.5);
             }
         }
     }
-    const uint2 total = uint2(WaveActiveSum(sum & 0xFFFFu), WaveActiveSum(sum >> 16));
+    const uint64_t total = WaveActiveSum(sum);
     if (WaveIsFirstLane()) {
         uint place;
         InterlockedAdd(gSubgroups, 1u, place);
@@ -326,13 +318,10 @@ void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
     if (local == 0) {
-        uint2 all = uint2(0, 0);
+        uint64_t all = 0;
         for (uint i = 0; i < gSubgroups; ++i)
             all += gSum[i];
-        // all.y * 2^16 + all.x as two words (each below 2^24: no carry past them)
-        const uint low = all.x + (all.y << 16);
-        const uint2 words = uint2(low, (all.y >> 16) + (low < all.x ? 1u : 0u));
-        if (any(words != 0))
-            acc_add64(acc, pc[7], words);
+        if (all != 0)
+            acc_add64(acc, pc[7], all);
     }
 }
