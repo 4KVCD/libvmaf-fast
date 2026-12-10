@@ -60,7 +60,9 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     }
     for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
         const VkDeviceSize n = (VkDeviceSize)c.scale_w[scale] * c.scale_h[scale];
-        if (int error = gpu.create_buffer(cambiFiltered[scale], n * 4, Memory::device))
+        // (its rows on a multiple of 4 words: shaders/cambi.slang's filtered_stride)
+        const VkDeviceSize filtered = (((VkDeviceSize)c.scale_w[scale] + 3) & ~(VkDeviceSize)3) * c.scale_h[scale];
+        if (int error = gpu.create_buffer(cambiFiltered[scale], filtered * 4, Memory::device))
             return error;
         if (int error = gpu.create_buffer(cambiC[scale], n * 4, Memory::device))
             return error;

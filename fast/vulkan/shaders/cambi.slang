@@ -58,8 +58,16 @@
 
 // A scale's filtered image (FRONT, MODE; CVALUES read it) holds a word a
 // pixel: its value (10 bits; up to 17 from invalid 16-bit samples, whose
-// frame fails) and, in bit 31, whether the pixel is masked.
+// frame fails) and, in bit 31, whether the pixel is masked. Its rows start on a
+// multiple of 4 words, so that CVALUES_SLIDE loads four pixels at once; what is
+// past a row's last pixel is never written, nor counted.
 #define MASKED 0x80000000u
+
+// The words from one row of a filtered image w pixels wide to the next.
+int filtered_stride(int w)
+{
+    return (w + 3) & ~3;
+}
 
 // Whether a pixel of the filtered image is counted (calculate_c_values: masked
 // and in the band): its word less MASKED and the band's base, below the band's
@@ -237,7 +245,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         const uint64_t row = uint64_t(gZeroWords[(ly + r) * 2]) | (uint64_t(gZeroWords[(ly + r) * 2 + 1]) << 32);
         sum += countbits(uint(row >> uint(lx - 3)) & 0x7Fu);
     }
-    const uint at = uint(outY) * pc[8] + uint(outX);
+    const int at = outY * filtered_stride(int(pc[8])) + outX;
     // MODE of scale 0 too: filter_mode of the outputs' PRE values, the 3 x 3
     // around it STEP pixels apart (the outputs' picture pixels), across then
     // down; the first and last rows and columns of the outputs as they are.
@@ -268,7 +276,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
 // The scale's pixel (x, y): imageIn's at every step-th column and row (its word).
 uint word_at(int x, int y)
 {
-    return imageIn[(y * int(pc[3])) * int(pc[2]) + x * int(pc[3])];
+    return imageIn[(y * int(pc[3])) * filtered_stride(int(pc[2])) + x * int(pc[3])];
 }
 
 uint at(int x, int y)
@@ -291,7 +299,7 @@ void main(uint3 id : SV_DispatchThreadID)
     const uint own = word_at(x, y);
     const uint filtered = y == 0 || y == h - 1
         ? own & ~MASKED : mode3(across(x, y - 1, w), across(x, y, w), across(x, y + 1, w));
-    imageOut[y * w + x] = filtered | (own & MASKED);
+    imageOut[y * filtered_stride(w) + x] = filtered | (own & MASKED);
 }
 
 #elif STAGE == 6  // CVALUES
@@ -308,7 +316,7 @@ void main(uint3 id : SV_DispatchThreadID)
     const int w = int(pc[0]), h = int(pc[1]), x = int(id.x), y = int(id.y);
     if (x >= w || y >= h) return;
     float c = 0.0;
-    const uint word = image[y * w + x];
+    const uint word = image[y * filtered_stride(w) + x];
     const int I = int(word & ~MASKED);
     const int bandBase = int(pc[4]), bandSize = int(pc[5]);
     const int compact = I - bandBase;
@@ -319,7 +327,7 @@ void main(uint3 id : SV_DispatchThreadID)
         const int pad = int(pc[2]);
         for (int r = max(y - pad, 0); r <= min(y + pad, h - 1); ++r) {
             for (int col = max(x - pad, 0); col <= min(x + pad, w - 1); ++col) {
-                const uint other = image[r * w + col];
+                const uint other = image[r * filtered_stride(w) + col];
                 const int delta = int(other & ~MASKED) - I;
                 if (delta >= -NUM_DIFFS && delta <= NUM_DIFFS && counted(other, pc[4], pc[5]))
                     counts[delta + NUM_DIFFS] += 1;
@@ -353,7 +361,10 @@ void main(uint3 id : SV_DispatchThreadID)
 // 56k .. 56k + 55, which read their value +- 4), only the windows the tile's
 // pixels are in: one or two where the picture is flat, which is where pixels
 // are masked. For pads up to 32 (CVALUES otherwise).
-[[vk::binding(0, 0)]] StructuredBuffer<uint> image;  // filtered (MASKED)
+// A thread loads and counts the four pixels of a row whose counts share a word:
+// loading and counting them one by one was half of the pass on an RTX 3070, of
+// which the atomics only 3 %.
+[[vk::binding(0, 0)]] StructuredBuffer<uint4> image;  // filtered (MASKED), four pixels of a row
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> cValues;
 [[vk::binding(2, 0)]] StructuredBuffer<float> reciprocal;
 // pc: w, h, pad, vltLuma, bandBase, bandSize, tvi[0..3] (+ num_diffs), weights[0..3], rows per workgroup
@@ -368,41 +379,49 @@ void main(uint3 id : SV_DispatchThreadID)
 #define CORE 56          // VALUES - 2 * NUM_DIFFS
 #define MAX_ROWS 128     // rows per workgroup, at most
 
-groupshared uint gCounts[VALUES * WORDS];  // [value - the window's first][column], a byte each
+groupshared uint gCounts[VALUES * WORDS + 1];  // [value - the window's first][column], a byte each (+ 1: window_count)
 groupshared uint gWindows;                 // the windows the tile's pixels are in (bits)
 groupshared uint gRowWindows[MAX_ROWS];   // and each row's
 
 // A pixel not counted (above every window's values: one compare tells).
 #define NONE 0x10000
 
-// Row r's pixel in local column lc: its value less the band's base if it is
-// masked and in the band (counted), else NONE. Read ahead of its use: the
-// loads are what a row's step waits for.
-int pixel_compact(int r, int x0, int pad, uint lc)
+// Four pixels of row r, from column col (a multiple of 4): each one's value less
+// the band's base if it is masked and in the band (counted) and left of column
+// `right`, else NONE. Read ahead of their use: the loads are what a row's step
+// waits for.
+int4 pixels_at(int r, int col, int right)
 {
-    const int w = int(pc[0]), h = int(pc[1]);
-    const int col = x0 - pad + int(lc);
-    if (r < 0 || r >= h || col < 0 || col >= w || int(lc) >= S + 2 * pad) return NONE;
-    const uint compact = image[r * w + col] - MASKED - pc[4];  // (counted(): below the band's size)
+    if (r < 0 || r >= int(pc[1]) || col < 0 || col >= right) return int4(NONE);
+    const uint4 compact = image[(r * filtered_stride(int(pc[0])) + col) >> 2] - (MASKED + pc[4]);  // (counted())
+    return select(and(compact < uint4(pc[5]), col + int4(0, 1, 2, 3) < int4(right)), int4(compact), int4(NONE));
+}
+
+// The tile's pixel (x, y), as pixels_at's.
+int pixel_at(int x, int y)
+{
+    if (x >= int(pc[0])) return NONE;
+    const uint compact = image[(y * filtered_stride(int(pc[0])) + x) >> 2][x & 3] - (MASKED + pc[4]);
     return compact < pc[5] ? int(compact) : NONE;
 }
 
-// A counted pixel of local column lc added (or taken away), if its value is
-// in the window that starts at `first`.
-void count_pixel(int compact, uint lc, int first, bool remove)
+// The counted pixels of word j's four columns added (or taken away), those
+// whose values are in the window that starts at `first`.
+void count_pixels(int4 compact, uint j, int first, bool remove)
 {
-    const uint local = uint(compact - first);  // (NONE and values below the window: past VALUES too)
-    if (local >= VALUES) return;
-    const uint one = 1u << ((lc & 3u) * 8u);
-    // (local below 64: masked so, the compiler multiplies in 24 bits)
-    InterlockedAdd(gCounts[(local & 63u) * WORDS + (lc >> 2)], remove ? 0u - one : one);
+    const uint4 local = uint4(compact - first);  // (NONE and values below the window: past VALUES too)
+    [unroll] for (uint i = 0; i < 4; ++i) {
+        const uint one = 1u << (i * 8u);
+        // (local below 64: masked so, the compiler multiplies in 24 bits)
+        if (local[i] < VALUES) InterlockedAdd(gCounts[(local[i] & 63u) * WORDS + j], remove ? 0u - one : one);
+    }
 }
 
 #define MAX_WORDS ((2 * MAX_PAD + 3) / 4 + 1)  // the words a window's 2 * pad + 1 columns are in, at most
 
-// The pixels of value first + local in the window of the tile's column t: a
-// fixed number of words read (those past the window's last, inside gCounts,
-// left out), so that their reads are made together. A byte is at most 65
+// The pixels of value first + local in the window that starts at local column
+// t: a fixed number of words read (those past the window's last, inside
+// gCounts, left out), so that their reads are made together. A byte is at most 65
 // (2 * pad + 1 rows), so three words add up bytewise without a carry (at
 // most 195) before they are split into 16-bit halves.
 uint window_count(int local, uint t, int pad)
@@ -442,9 +461,9 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
     uint windows = 0;
     for (int y = y0; y < y1; ++y) {
         if (x >= w) break;
-        const uint compact = image[y * w + x] - MASKED - uint(bandBase);
-        if (compact < uint(bandSize)) {  // (counted())
-            const uint bit = 1u << (compact / CORE);
+        const int compact = pixel_at(x, y);
+        if (compact != NONE) {
+            const uint bit = 1u << (uint(compact) / CORE);
             windows |= bit;
             InterlockedOr(gRowWindows[y - y0], bit);
         } else {
@@ -453,6 +472,9 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
     }
     InterlockedOr(gWindows, windows);
     GroupMemoryBarrierWithGroupSync();
+    // The local columns start at `left`, on a multiple of 4: up to 3 of them
+    // are in no window, which window_count leaves out.
+    const int margin = (pad + 3) & ~3, left = x0 - margin, right = min(x0 + S + pad, w);
     uint todo = gWindows;
     while (todo != 0) {
         const int k = int(firstbitlow(todo));
@@ -471,36 +493,32 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
         ye += y0;
         for (uint i = t; i < VALUES * WORDS; i += 64) gCounts[i] = 0;
         GroupMemoryBarrierWithGroupSync();
-        // The window of row ys, eight rows' loads at a time.
-        for (int r0 = ys - pad; r0 < ys + pad; r0 += 8) {
-            int v[16];
-            [unroll] for (int j = 0; j < 8; ++j) {
-                v[j] = r0 + j < ys + pad ? pixel_compact(r0 + j, x0, pad, t) : NONE;
-                v[8 + j] = r0 + j < ys + pad ? pixel_compact(r0 + j, x0, pad, t + 64) : NONE;
+        // The window of row ys, word by word, four loads at a time.
+        const int words = 2 * pad * WORDS;
+        for (int i0 = int(t); i0 < words; i0 += 256) {
+            int4 v[4];
+            [unroll] for (int j = 0; j < 4; ++j) {
+                const int i = i0 + 64 * j;
+                v[j] = i < words ? pixels_at(ys - pad + i / WORDS, left + 4 * (i % WORDS), right) : int4(NONE);
             }
-            [unroll] for (int j = 0; j < 8; ++j) {
-                count_pixel(v[j], t, first, false);
-                count_pixel(v[8 + j], t + 64, first, false);
-            }
+            [unroll] for (int j = 0; j < 4; ++j) count_pixels(v[j], uint(i0 + 64 * j) % WORDS, first, false);
         }
-        // Each row's step: its entering and leaving rows' pixels, and its own
-        // (the tile's column), read one step ahead.
-        int add0 = pixel_compact(ys + pad, x0, pad, t), add1 = pixel_compact(ys + pad, x0, pad, t + 64);
-        int remove0 = NONE, remove1 = NONE;
-        int own = x < w ? pixel_compact(ys, x0, pad, t + uint(pad)) : NONE;
+        // Each row's step: the entering row's words by the first WORDS threads,
+        // the leaving row's by the next, and each thread's own pixel (the
+        // tile's column), read one step ahead.
+        const bool remove = t >= WORDS, counts4 = t < 2 * WORDS;
+        const uint word = remove ? t - WORDS : t;
+        const int col = left + 4 * int(word);
+        int4 next = remove ? int4(NONE) : pixels_at(ys + pad, col, right);
+        int own = pixel_at(x, ys);
         for (int y = ys; y <= ye; ++y) {
-            const int a0 = add0, a1 = add1, r0 = remove0, r1 = remove1, o = own;
+            const int4 pixels = next;
+            const int o = own;
             if (y < ye) {
-                add0 = pixel_compact(y + 1 + pad, x0, pad, t);
-                add1 = pixel_compact(y + 1 + pad, x0, pad, t + 64);
-                remove0 = pixel_compact(y - pad, x0, pad, t);
-                remove1 = pixel_compact(y - pad, x0, pad, t + 64);
-                own = x < w ? pixel_compact(y + 1, x0, pad, t + uint(pad)) : NONE;
+                if (counts4) next = pixels_at(remove ? y - pad : y + 1 + pad, col, right);
+                own = pixel_at(x, y + 1);
             }
-            count_pixel(a0, t, first, false);
-            count_pixel(a1, t + 64, first, false);
-            count_pixel(r0, t, first, true);
-            count_pixel(r1, t + 64, first, true);
+            if (counts4) count_pixels(pixels, word, first, remove);
             if ((gRowWindows[y - y0] & bit) == 0) continue;  // nothing to read: no barrier
             GroupMemoryBarrierWithGroupSync();
             if (o != NONE && o / CORE == k) {
@@ -510,7 +528,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
                 // The counts of its value and its value +- 1 .. 4, all read together.
                 uint counts[2 * NUM_DIFFS + 1];
                 [unroll] for (int m = 0; m < 2 * NUM_DIFFS + 1; ++m)
-                    counts[m] = window_count(local + m - NUM_DIFFS, t, pad);
+                    counts[m] = window_count(local + m - NUM_DIFFS, t + uint(margin - pad), pad);
                 const uint p0 = counts[NUM_DIFFS];
                 const int value = I + NUM_DIFFS;
                 [unroll] for (int d = 0; d < NUM_DIFFS; ++d) {
@@ -620,7 +638,7 @@ void main(uint3 group : SV_GroupID)
             const uint below = across(x, y + STEP, edge, seen);
             const int outY = y / STEP;
             const uint filtered = outY == 0 || outY == outH - 1 ? pre_at(x, y, seen) : mode3(above, middle, below);
-            imageOut[outY * outW + x / STEP] = filtered | (sum > pc[6] ? MASKED : 0u);
+            imageOut[outY * filtered_stride(outW) + x / STEP] = filtered | (sum > pc[6] ? MASKED : 0u);
             above = middle;
             middle = below;
         }
@@ -665,7 +683,7 @@ void main(uint3 group : SV_GroupID)
 int compact_at(int x, int y)
 {
     if (x < 0 || x >= int(pc[0]) || y < 0 || y >= int(pc[1])) return NONE;
-    const uint compact = image[y * int(pc[0]) + x] - MASKED - pc[4];
+    const uint compact = image[y * filtered_stride(int(pc[0])) + x] - MASKED - pc[4];
     return compact < pc[5] ? int(compact) : NONE;
 }
 
