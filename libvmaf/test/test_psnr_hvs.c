@@ -19,6 +19,8 @@
 /*
  * libvmaf-fast: psnr_hvs scores 8 blocks at a time with AVX2 and NEON.
  * Its scores must be the scalar code's to the last bit.
+ * Fails on Arm where GCC builds the library: there only the NEON code fuses its
+ * products, with clang the scalar code does, too.
  */
 
 #include <stdint.h>
