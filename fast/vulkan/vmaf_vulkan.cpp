@@ -444,35 +444,19 @@ int vv_context::build_passes()
     return error;
 }
 
-// The features VMAF v1's contexts start before their first frame: the
-// context's checks, then the feature's own set-up (cambi_feature.cpp,
-// speed_feature.cpp, ciede_ms_ssim.cpp).
-int vv_context::enable_cambi(const double *values)
-{
-    if (!v1)
-        return fail(-3, "CAMBI is calculated in a VMAF v1 context only");
-    if (frames || cambi.on)
-        return fail(-3, "CAMBI is started before the first frame");
-    return cambi.enable(build_env(), values);
-}
+// The YUV context's metrics' starts (yuv_metrics.cpp's lines, after its checks common to all): each its own checks,
+// then its feature's set-up (cambi_feature.cpp, speed_feature.cpp, ciede_ms_ssim.cpp, vmaf_planes.cpp).
+int vv_context::enable_cambi(unsigned, const double *values) { return cambi.enable(build_env(), values); }
 
-int vv_context::enable_speed(const double *values)
+int vv_context::enable_speed(unsigned, const double *values)
 {
-    if (!v1)
-        return fail(-3, "SpEED is calculated in a VMAF v1 context only");
-    if (frames || speed.on)
-        return fail(-3, "SpEED is started before the first frame");
     if (conversion.on)  // whose passes write the chroma where SpEED would not read it
         return fail(-3, "SpEED is started before the conversion (vv_v1_convert)");
     return speed.enable(build_env(), values, convertsShared);
 }
 
-int vv_context::enable_ciede()
+int vv_context::enable_ciede(unsigned, const double *)
 {
-    if (!v1)
-        return fail(-3, "CIEDE2000 is calculated in a VMAF v1 context only");
-    if (frames || ciede.on)
-        return fail(-3, "CIEDE2000 is started before the first frame");
     // Converted frames (the conversion writes SpEED's chroma only) and a
     // decoder's frames whose chroma is not where the pass reads it: the
     // caller scores those on the CPU.
@@ -578,14 +562,9 @@ int vv_context::set_pictures(HANDLE reference, uint32_t referenceW, uint32_t ref
 
 int vv_context::make_chroma_copies() { return chroma.make(build_env(), chroma_in_staging()); }
 
-int vv_context::enable_ms_ssim(int planes)
+int vv_context::enable_ms_ssim(unsigned mask, const double *)
 {
-    if (!v1)
-        return fail(-3, "MS-SSIM is calculated in a VMAF v1 context only");
-    if (frames || msSsim.planes)
-        return fail(-3, "MS-SSIM is started once, before the first frame");
-    if (planes != 1 && planes != 3)
-        return fail(-3, "MS-SSIM takes the luma (1) or Y, Cb and Cr (3)");
+    const int planes = mask == 7 ? 3 : 1;  // (the luma, or Y, Cb and Cr: yuv_metrics.cpp's line)
     // The chroma as CIEDE2000's: from the planes vv_submit_v1 copies into the
     // slots, or the decoders into their staging. The luma also where a
     // decoder writes it into the shared slots: the passes then read it there
@@ -602,14 +581,8 @@ int vv_context::enable_ms_ssim(int planes)
                          [this](Slot &slot) { return chroma_planes(slot); });
 }
 
-int vv_context::enable_vmaf(unsigned planes)
+int vv_context::enable_vmaf(unsigned planes, const double *)
 {
-    if (!v1)
-        return fail(-3, "VMAF on planes is calculated in a VMAF v1 context (a VMAF context's luma: vv_features)");
-    if (frames || vmafPlanes.mask)
-        return fail(-3, "VMAF on planes is started once, before the first frame");
-    if (!planes || planes > 7)
-        return fail(-3, "VMAF on planes takes Y (1), Cb (2) and Cr (4)");
     const bool chromaRead = (planes & 6) != 0;
     // The chroma as CIEDE2000's (vv_submit_v1's copies, or the decoders' in staging); not converted pictures nor a
     // decoder's textures.
@@ -692,17 +665,20 @@ VV_EXPORT int vv_device(int index, char *name, int nameBytes, uint32_t *vendor, 
 // pictures to be converted (vv_v1_convert, vv_convert_source), copied out
 // of the slots rather than read there. Bits 28-30: the scale-0 decouple
 // shader's VARIANT, for the diagnosis.
-VV_EXPORT int vv_create(vv_context **out, int device, int width, int height, int bitDepth, int flags)
+// A context made by `init`, or nullptr and its error.
+template <typename Init> static int make_context(vv_context **out, Init init)
 {
     vv_context *context = new vv_context();
-    int error = context->init(device, width, height, bitDepth, flags);
-    if (error) {
+    const int error = init(*context);
+    if (error)
         delete context;
-        *out = nullptr;
-        return error;
-    }
-    *out = context;
-    return 0;
+    *out = error ? nullptr : context;
+    return error;
+}
+
+VV_EXPORT int vv_create(vv_context **out, int device, int width, int height, int bitDepth, int flags)
+{
+    return make_context(out, [&](vv_context &c) { return c.init(device, width, height, bitDepth, flags); });
 }
 
 VV_EXPORT void vv_destroy(vv_context *context) { delete context; }
@@ -875,14 +851,14 @@ VV_EXPORT int vv_flush(vv_context *context) { return context->flush(); }
 // pictures' size or the order of the calls leaves the context as it was.
 VV_EXPORT int vv_v1_cambi(vv_context *context, const double *options)
 {
-    return context->start_feature([&] { return context->enable_cambi(options); });
+    return context->start_metric("cambi", 1, options, 9);
 }
 // Every frame's CAMBI score (cambi.c's, with cambi_max_val), after vv_flush;
 // NaN for a frame that was not scored. Returns the number of frames, or -5
 // when a frame has a sample above its bit depth's largest (as cambi.c fails).
 VV_EXPORT int vv_v1_cambi_scores(vv_context *context, double *out, unsigned frames)
 {
-    return context->cambi_scores(out, frames);
+    return context->cambi_scores(-1, out, frames);
 }
 
 // For tests and benchmarks of a context made with flag bit 19 (frames from
@@ -911,7 +887,7 @@ VV_EXPORT int vv_test_fill_chroma(vv_context *context, int slot, const uint8_t *
 // bit depth picture_copy reads as 8 bits).
 VV_EXPORT int vv_v1_speed(vv_context *context, const double *options)
 {
-    return context->start_feature([&] { return context->enable_speed(options); });
+    return context->start_metric("speed_chroma", 6, options, 7);
 }
 
 // The next frame pair, with its chroma: `planes` and `strides` of the
@@ -1004,7 +980,7 @@ VV_EXPORT int vv_shared_chroma(vv_context *context, uint64_t *offset, uint32_t *
 // number of frames.
 VV_EXPORT int vv_v1_speed_scores(vv_context *context, double *out, unsigned frames)
 {
-    return context->speed_scores(out, frames);
+    return context->speed_scores(-1, out, frames);
 }
 
 // CIEDE2000 (libvmaf's ciede.c) of the frame pairs on the GPU, for a context
@@ -1016,7 +992,7 @@ VV_EXPORT int vv_v1_speed_scores(vv_context *context, double *out, unsigned fram
 // a decoder or are converted (the caller scores those on the CPU).
 VV_EXPORT int vv_v1_ciede(vv_context *context)
 {
-    return context->start_feature([&] { return context->enable_ciede(); });
+    return context->start_metric("ciede2000", 7, nullptr, 0);
 }
 
 // Every frame's CIEDE2000 score, after vv_flush; NaN for a frame that was
@@ -1024,7 +1000,7 @@ VV_EXPORT int vv_v1_ciede(vv_context *context)
 // of frames.
 VV_EXPORT int vv_v1_ciede_scores(vv_context *context, double *out, unsigned frames)
 {
-    return context->ciede_scores(out, frames);
+    return context->ciede_scores(-1, out, frames);
 }
 
 // MS-SSIM (libvmaf's float_ms_ssim) of the frame pairs on the GPU: of the
@@ -1040,7 +1016,7 @@ VV_EXPORT int vv_v1_ciede_scores(vv_context *context, double *out, unsigned fram
 // (or, with 3, chroma planes) too small for the five scales.
 VV_EXPORT int vv_v1_ms_ssim(vv_context *context, int planes)
 {
-    return context->start_feature([&] { return context->enable_ms_ssim(planes); });
+    return context->start_metric("ms_ssim", planes == 3 ? 7 : planes == 1 ? 1 : 0, nullptr, 0);
 }
 
 // Every frame's MS-SSIM of a plane (0 Y, 1 Cb, 2 Cr), after vv_flush, as
@@ -1048,7 +1024,7 @@ VV_EXPORT int vv_v1_ms_ssim(vv_context *context, int planes)
 // the number of frames.
 VV_EXPORT int vv_v1_ms_ssim_scores(vv_context *context, double *out, unsigned frames, int plane)
 {
-    return context->ms_ssim_scores(out, frames, plane);
+    return context->ms_ssim_scores(plane, out, frames);
 }
 
 // VMAF v0.6.1's and NEG's features (vv_features') of the frame pairs' planes
@@ -1064,7 +1040,7 @@ VV_EXPORT int vv_v1_ms_ssim_scores(vv_context *context, double *out, unsigned fr
 // chroma planes smaller than 32 x 32.
 VV_EXPORT int vv_v1_vmaf(vv_context *context, unsigned planes)
 {
-    return context->start_feature([&] { return context->enable_vmaf(planes); });
+    return context->start_metric("vmaf", planes, nullptr, 0);
 }
 
 // A frame's VMAF features of a plane (0 Y, 1 Cb, 2 Cr), as vv_features
@@ -1072,6 +1048,48 @@ VV_EXPORT int vv_v1_vmaf(vv_context *context, unsigned planes)
 VV_EXPORT int vv_v1_vmaf_features(vv_context *context, int plane, unsigned index, double *out)
 {
     return context->vmaf_features(plane, index, out);
+}
+
+// The YUV context's metrics by name (yuv_metrics.cpp's table): line `index`'s name, the sets of planes it is
+// started on (a bit 1 << p for each set p of planes: 1 Y, 2 Cb, 4 Cr), the doubles its start takes, the doubles a
+// frame its scores are, and 1 if it scores each plane apart. Returns the number of metrics (an index out of range
+// writes nothing).
+VV_EXPORT int vv_metric(int index, const char **name, unsigned *sets, int *options, int *values, int *byPlane)
+{
+    return metric_line(index, name, sets, options, values, byPlane);
+}
+
+// The kind of context a set of metrics (`names`, each on `planes`) takes: 0 a VMAF context (vv_create: VMAF on Y
+// alone), 1 the YUV context (vv_create_v1, every other set in one context); -3 for a name not in the table, planes
+// it is not started on, or a name given twice.
+VV_EXPORT int vv_context_kind(const char *const *names, const unsigned *planes, int count)
+{
+    return context_kind(names, planes, count);
+}
+
+// A metric started by name (vv_metric's) on `planes` (1 Y, 2 Cb, 4 Cr), with its `count` options, in a context made
+// by vv_create_v1 before its first frame: as its own export (vv_v1_cambi, vv_v1_speed, vv_v1_ciede, vv_v1_ms_ssim,
+// vv_v1_vmaf), whose errors it gives.
+VV_EXPORT int vv_v1_start(vv_context *context, const char *name, unsigned planes, const double *options, int count)
+{
+    return context->start_metric(name, planes, options, count);
+}
+
+// A metric's scores by name, after vv_flush: `frames` frames' values (vv_metric's count a frame), of `plane`
+// (0 Y, 1 Cb, 2 Cr: one it was started on) for a metric that scores each plane apart, else -1. As its own export
+// gives them: NaN for a frame not scored, but VMAF's features as vv_features' (an unscored frame's motion, its
+// other features 0). Returns the number of frames.
+VV_EXPORT int vv_scores(vv_context *context, const char *name, int plane, double *out, unsigned frames)
+{
+    return context->metric_scores(name, plane, out, frames);
+}
+
+// For tests: the context's GPU queue submissions (set-up's too) and the frames' fences waited for, so far.
+VV_EXPORT int vv_counts(vv_context *context, uint64_t *submits, uint64_t *fenceWaits)
+{
+    *submits = context->gpu.submitted();
+    *fenceWaits = context->fenceWaits;
+    return 0;
 }
 
 // Profiling, for the speed work: started before the first frame, it times
@@ -1137,15 +1155,9 @@ VV_EXPORT int vv_create_v1_ex(vv_context **out, int device, int width, int heigh
     *out = nullptr;
     if (count < 9)
         return fail(-3, "VMAF v1: fewer options than its nine");
-    vv_context *context = new vv_context();
-    int error = context->init_v1(device, width, height, bitDepth, flags, options, count);
-    if (error) {
-        delete context;
-        *out = nullptr;
-        return error;
-    }
-    *out = context;
-    return 0;
+    return make_context(out, [&](vv_context &c) {
+        return c.init_v1(device, width, height, bitDepth, flags, options, count);
+    });
 }
 
 // Every frame's VMAF v1 features, after vv_flush: six doubles per frame --

@@ -84,7 +84,7 @@ int vv_context::shared_device(uint8_t *deviceUuid, uint8_t *driverUuid, uint32_t
     return 0;
 }
 
-int vv_context::cambi_scores(double *out, unsigned frames)
+int vv_context::cambi_scores(int, double *out, unsigned frames)
 {
     if (!cambi.on)
         return fail(-3, "CAMBI is not calculated in this context");
@@ -204,7 +204,7 @@ int vv_context::shared_chroma(uint64_t *offset, uint32_t *spacing, uint32_t *str
     return 0;
 }
 
-int vv_context::speed_scores(double *out, unsigned frames)
+int vv_context::speed_scores(int, double *out, unsigned frames)
 {
     if (!speed.on)
         return fail(-3, "SpEED is not calculated in this context");
@@ -218,7 +218,7 @@ int vv_context::speed_scores(double *out, unsigned frames)
     return (int)count;
 }
 
-int vv_context::ciede_scores(double *out, unsigned frames)
+int vv_context::ciede_scores(int, double *out, unsigned frames)
 {
     if (!ciede.on)
         return fail(-3, "CIEDE2000 is not calculated in this context");
@@ -228,7 +228,7 @@ int vv_context::ciede_scores(double *out, unsigned frames)
     return (int)records.size();
 }
 
-int vv_context::ms_ssim_scores(double *out, unsigned frames, int plane)
+int vv_context::ms_ssim_scores(int plane, double *out, unsigned frames)
 {
     if (plane < 0 || plane >= msSsim.planes)
         return fail(-3, "MS-SSIM of this plane is not calculated in this context");
@@ -340,4 +340,13 @@ int vv_context::vmaf_features(int plane, unsigned index, double *out)
         return fail(-3, "VMAF of this plane is not calculated in this context (vv_v1_vmaf)");
     const VmafPlanes::Plane &p = vmafPlanes.planes[plane];
     return VmafFeatures::features(p.records, index, (unsigned)p.w, (unsigned)p.h, out);
+}
+
+int vv_context::vmaf_scores(int plane, double *out, unsigned frames)
+{
+    const VmafPlanes::Plane &p = vmafPlanes.planes[plane];
+    const unsigned n = (unsigned)std::min<size_t>(frames, p.records.size());
+    for (unsigned i = 0; i < n; ++i)
+        VmafFeatures::features(p.records, i, (unsigned)p.w, (unsigned)p.h, out + (size_t)i * kFeatures);
+    return (int)p.records.size();
 }

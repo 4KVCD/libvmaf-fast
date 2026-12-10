@@ -69,6 +69,12 @@ struct VulkanDevice {
     VkResult submit(VkCommandBuffer commands, VkFence fence, VkSemaphore wait, uint64_t value);
     // One command buffer run to its end (set-up, tests): submitted, then the device waited for.
     VkResult run_now(VkCommandBuffer commands);
+    // The queue's submissions so far, these two's (vv_counts)
+    uint64_t submitted()
+    {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        return submits;
+    }
     void wait_idle();
 
     InstanceApi *api = nullptr;
@@ -133,6 +139,7 @@ private:
     // The queue is used from two threads once a context's submit thread runs: vkQueueSubmit and
     // vkDeviceWaitIdle hold this.
     std::mutex queueMutex;
+    uint64_t submits = 0;  // (submitted's, counted under queueMutex)
     // Every buffer create_buffer made, for free_buffers(): they live in the context's parts.
     std::vector<Buffer *> buffers;
 };

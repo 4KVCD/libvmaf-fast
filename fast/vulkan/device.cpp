@@ -413,6 +413,7 @@ VkResult VulkanDevice::submit(VkCommandBuffer commands, VkFence fence, VkSemapho
         submitInfo.pWaitDstStageMask = &afterStages;
     }
     std::lock_guard<std::mutex> lock(queueMutex);
+    ++submits;
     return vk.vkQueueSubmit(queue, 1, &submitInfo, fence);
 }
 
@@ -422,6 +423,7 @@ VkResult VulkanDevice::run_now(VkCommandBuffer commands)
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &commands;
     std::lock_guard<std::mutex> lock(queueMutex);
+    ++submits;
     const VkResult result = vk.vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
     return result == VK_SUCCESS ? vk.vkDeviceWaitIdle(device) : result;
 }

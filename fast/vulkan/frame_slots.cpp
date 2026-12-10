@@ -39,6 +39,7 @@ int vv_context::wait_frame(Slot &slot)
         }
     }
     VkResult result = vk.vkWaitForFences(gpu.device, 1, &slot.fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+    ++fenceWaits;
     profiler.cpu_add(Profiler::kCpuWait, waitStart);
     slot.busy = false;
     if (result != VK_SUCCESS) {

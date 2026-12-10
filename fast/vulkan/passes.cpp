@@ -79,7 +79,10 @@ VkResult Pipelines::compile_one(int shader, const std::vector<uint32_t> &words, 
 // were compiled a thread each, although the calls may run at once. One at a
 // time costs nothing where the driver's shader cache has the pipelines, and
 // up to a second for a size it has not met (a 10-bit VMAF context near 4K on
-// an RTX 5090: 0.65 s instead of 0.18 s).
+// an RTX 5090: 0.65 s instead of 0.18 s). Not threads again, on any GPU's
+// driver: 71b7b9be made it one at a time after two such crashes in
+// VideoMetricsLab's golden suite (driver 616.92), which 1,600 threaded
+// creations then did not reproduce, so no measurement can show threads safe.
 int Pipelines::compile(const std::vector<Pass *> &passes)
 {
     struct Job { int shader; std::vector<uint32_t> words; VkPipeline made = VK_NULL_HANDLE; VkResult result = VK_SUCCESS; };
