@@ -161,6 +161,28 @@ struct vv_context {
     Blocks<FrameRecord> records;                        // every frame's, from its commit on
     std::vector<std::array<uint64_t, kSlots>> rawSums;  // the first kRawFrames frames' sums (vv_sums)
     bool failed = false;
+    // A feature's start (enable_*: vv_v1_cambi and the others'). One that fails once it has begun to make
+    // buffers or passes (made) leaves them half made, so it ends the context: every later start, every call
+    // that hands out a frame's memory and every one that records GPU work is refused, with the start's error
+    // (ended) or, where the call checks its arguments or the order first, with that check's; and the caller
+    // makes a new context without the feature. A start's refusal (options, sizes, the order of the calls) comes
+    // before anything is made and leaves the context as it was.
+    int endedCode = 0;
+    std::string endedWhy;
+    int ended() const { return endedCode ? fail(endedCode, endedWhy) : 0; }
+    unsigned made() const { return gpu.buffersMade + builder.passesMade; }  // the buffers and passes asked for
+    template <typename Start> int start_feature(Start start)
+    {
+        if (int error = ended())
+            return error;
+        const unsigned before = made();
+        const int error = start();
+        if (error && made() != before) {
+            endedCode = error;
+            endedWhy = g_error;
+        }
+        return error;
+    }
 
 
     ~vv_context();

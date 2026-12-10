@@ -29,6 +29,7 @@
 #include "feature_name.h"
 #include "log.h"
 #include "mem.h"
+#include "mul_add.h"
 #include "opt.h"
 #include "picture.h"
 #include "picture_copy.h"
@@ -45,6 +46,10 @@
 #if HAVE_AVX512
 #include "x86/speed_avx512.h"
 #endif
+#endif
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma STDC FP_CONTRACT OFF // see mul_add.h
 #endif
 
 typedef double (*compute_cov_kernel_fn)(const float *data_x, const float *data_y,
@@ -151,15 +156,6 @@ static void matrix_transpose(Matrix *m)
     }
 }
 
-static void matrix_zero(Matrix *m)
-{
-    for (int i = 0; i < m->rows; i++) {
-        for (int j = 0; j < m->cols; j++) {
-            m->data[i * m->cols + j] = 0;
-        }
-    }
-}
-
 static void matrix_identity(Matrix *m)
 {
     for (int i = 0; i < m->rows; i++) {
@@ -180,18 +176,42 @@ static void matrix_copy(Matrix *dst, const Matrix *src)
     }
 }
 
-static void matrix_mul(Matrix *dst, const Matrix *x, const Matrix *y)
+// How many columns a product or the solver takes at once. Their sums then stay
+// in registers instead of going through memory at every step.
+enum { COLUMNS_AT_ONCE = 8 };
+
+// dst = x * y, or of it only the rows from row and the columns from col, each
+// sum without its terms before first. dst must not overlap x or y.
+static void matrix_mul_from(Matrix *dst, const Matrix *x, const Matrix *y,
+                            int row, int col, int first)
 {
     assert(x->cols == y->rows);
-    matrix_zero(dst);
-    for (int i = 0; i < x->rows; i++) {
-        for (int k = 0; k < x->cols; k++) {
-            for (int j = 0; j < y->cols; j++) {
-                dst->data[i * dst->cols + j] +=
-                    x->data[i * x->cols + k] * y->data[k * y->cols + j];
+    const int cols = y->cols;
+    for (int i = row; i < x->rows; i++) {
+        const float *x_row = x->data + i * x->cols;
+        float *dst_row = dst->data + i * dst->cols;
+        int j = col;
+        for (; j + COLUMNS_AT_ONCE <= cols; j += COLUMNS_AT_ONCE) {
+            float sum[COLUMNS_AT_ONCE] = { 0 };
+            for (int k = first; k < x->cols; k++) {
+                const float *y_row = y->data + k * cols + j;
+                for (int n = 0; n < COLUMNS_AT_ONCE; n++)
+                    ADD_MUL(sum[n], x_row[k], y_row[n]);
             }
+            memcpy(dst_row + j, sum, sizeof(sum));
+        }
+        for (; j < cols; j++) {
+            float sum = 0;
+            for (int k = first; k < x->cols; k++)
+                ADD_MUL(sum, x_row[k], y->data[k * cols + j]);
+            dst_row[j] = sum;
         }
     }
+}
+
+static void matrix_mul(Matrix *dst, const Matrix *x, const Matrix *y)
+{
+    matrix_mul_from(dst, x, y, 0, 0, 0);
 }
 
 static void matrix_minor(Matrix *mat, int d)
@@ -231,8 +251,16 @@ static float vector_norm(const float *x, int n)
 {
     float sum = 0;
     for (int i = 0; i < n; i++)
-        sum += x[i] * x[i];
+        SUM_MUL(sum, x[i], x[i], i, n);
     return sqrt(sum);
+}
+
+static bool all_finite(const float *x, int n)
+{
+    bool finite = true;
+    for (int i = 0; i < n; i++)
+        finite &= isfinite(x[i]) != 0;
+    return finite;
 }
 
 static void vector_div(const float *x, float d, float *y, int n)
@@ -256,7 +284,7 @@ static int get_sign(float x)
 static float pythagoras(float x, float y)
 {
     //hypotenuse length of the right triangle with sides x and y
-    return sqrt(x * x + y * y);
+    return sqrt(MUL_ADD(x, x, y * y));
 }
 
 static float compute_column_norm(float *A, int col, int start_row, int size)
@@ -264,7 +292,7 @@ static float compute_column_norm(float *A, int col, int start_row, int size)
     // euclidean norm of the column vector A[start_row:size, col]
     float norm = 0;
     for (int i = start_row; i < size; i++)
-        norm += A[i * size + col] * A[i * size + col];
+        ADD_MUL(norm, A[i * size + col], A[i * size + col]);
     return sqrt(norm);
 }
 
@@ -305,7 +333,7 @@ static void tridiagonal_multiply(float *A, float *v, float *x, float tau_i,
     for (int i = start; i < size; i++) {
         x[i] = 0.0f;
         for (int j = start; j < size; j++)
-            x[i] += tau_i * A[i * size + j] * v[j];
+            ADD_MUL(x[i], tau_i * A[i * size + j], v[j]);
     }
 }
 
@@ -316,7 +344,7 @@ static float tridiagonal_dot_product(float *x, float *v, int start, int size)
 {
     float res = 0;
     for (int i = start; i < size; i++)
-        res += x[i] * v[i];
+        SUM_MUL(res, x[i], v[i], i - start, size - start);
     return res;
 }
 
@@ -326,7 +354,7 @@ static float tridiagonal_dot_product(float *x, float *v, int start, int size)
 static void tridiagonal_axpy(float *x, float *v, float alpha, int start, int size)
 {
     for (int i = start; i < size; i++)
-        x[i] += alpha * v[i];
+        ADD_MUL(x[i], alpha, v[i]);
 }
 
 // A -= x * v' + v * x'
@@ -336,7 +364,7 @@ static void tridiagonal_syr2(float *A, float *x, float *v, int start, int size)
 {
     for (int i = start; i < size; i++) {
         for (int j = start; j < size; j++) {
-            A[i * size + j] -= x[i] * v[j] + v[i] * x[j];
+            A[i * size + j] -= MUL_ADD(x[i], v[j], v[i] * x[j]);
         }
     }
 }
@@ -401,11 +429,12 @@ static float trailing_eigenvalue(float *d, float *sd, int n)
     float dt = (ta - tb) / 2.0;
 
     if (dt > 0)
-        return tb - tab * (tab / (dt + pythagoras(dt, tab)));
+        SUB_MUL(tb, tab, tab / (dt + pythagoras(dt, tab)));
     else if (dt == 0)
-        return tb - fabsf(tab);
+        tb -= fabsf(tab);
     else
-        return tb + tab * (tab / (-dt + pythagoras(dt, tab)));
+        ADD_MUL(tb, tab, tab / (-dt + pythagoras(dt, tab)));
+    return tb;
 }
 
 static void create_givens(const float a, const float b, float *c, float *s)
@@ -415,12 +444,12 @@ static void create_givens(const float a, const float b, float *c, float *s)
         *s = 0;
     } else if (fabsf(b) > fabsf(a)) {
         float t = -a / b;
-        float s1 = 1.0 / sqrt(1 + t * t);
+        float s1 = 1.0 / sqrt(MUL_ADD(t, t, 1));
         *s = s1;
         *c = s1 * t;
     } else {
         float t = -b / a;
-        float c1 = 1.0 / sqrt(1 + t * t);
+        float c1 = 1.0 / sqrt(MUL_ADD(t, t, 1));
         *c = c1;
         *s = c1 * t;
     }
@@ -448,9 +477,9 @@ static void qr_step(float *d, float *sd, int n)
         float c, s;
         create_givens(x, z, &c, &s);
 
-        float ap1 = c * (c * ap - s * bp) + s * (s * aq - c * bp);
-        float bp1 = c * (s * ap + c * bp) - s * (s * bp + c * aq);
-        float aq1 = s * (s * ap + c * bp) + c * (s * bp + c * aq);
+        float ap1 = MUL_ADD(c, MUL_SUB(c, ap, s * bp), s * MUL_SUB(s, aq, c * bp));
+        float bp1 = MUL_SUB(c, MUL_ADD(s, ap, c * bp), s * MUL_ADD(s, bp, c * aq));
+        float aq1 = MUL_ADD(s, MUL_ADD(s, ap, c * bp), c * MUL_ADD(s, bp, c * aq));
 
         ak = ap1;
         bk = bp1;
@@ -471,13 +500,13 @@ static void qr_step(float *d, float *sd, int n)
         create_givens(x, z, &c, &s);
 
         /* compute G' T G */
-        float bk1 = c * bk - s * zk;
+        float bk1 = MUL_SUB(c, bk, s * zk);
 
-        float ap1 = c * (c * ap - s * bp) + s * (s * aq - c * bp);
-        float bp1 = c * (s * ap + c * bp) - s * (s * bp + c * aq);
+        float ap1 = MUL_ADD(c, MUL_SUB(c, ap, s * bp), s * MUL_SUB(s, aq, c * bp));
+        float bp1 = MUL_SUB(c, MUL_ADD(s, ap, c * bp), s * MUL_ADD(s, bp, c * aq));
         float zp1 = -s * bq;
 
-        float aq1 = s * (s * ap + c * bp) + c * (s * bp + c * aq);
+        float aq1 = MUL_ADD(s, MUL_ADD(s, ap, c * bp), c * MUL_ADD(s, bp, c * aq));
         float bq1 = c * bq;
 
         ak = ap1;
@@ -601,12 +630,27 @@ static void matrix_qr_decomposition(Matrix *A, Matrix *Q, Matrix *R,
         vec[k] += sign * norm;
 
         vector_div(vec, vector_norm(vec, size), vec, size);
+
+        // vec is 0 before element k, so tmp_q is the identity outside its block
+        // from (k, k): the sums can start at term k, and Q's rows before k stay
+        // as they are. Of tmp_z the next step reads only the block from
+        // (k + 1, k + 1). An infinity or a NaN times 0 is not 0: then the whole
+        // products are computed.
+        const bool finite = all_finite(vec, size) &&
+                            all_finite(tmp_z->data, size * size);
+        const int from = finite ? k : 0;
+        const int next = finite ? k + 1 : 0;
         matrix_identity_minus_v_vt(tmp_q, vec);
 
-        matrix_mul(tmp_mul, tmp_q, tmp_z);
-        matrix_copy(tmp_z, tmp_mul);
-        matrix_mul(tmp_mul, tmp_q, Q);
-        matrix_copy(Q, tmp_mul);
+        matrix_mul_from(tmp_mul, tmp_q, tmp_z, next, next, from);
+        for (int i = next; i < size; i++) {
+            memcpy(tmp_z->data + i * size + next,
+                   tmp_mul->data + i * size + next,
+                   (size - next) * sizeof(float));
+        }
+        matrix_mul_from(tmp_mul, tmp_q, Q, from, 0, from);
+        memcpy(Q->data + from * size, tmp_mul->data + from * size,
+               (size - from) * size * sizeof(float));
     }
 
     matrix_mul(R, Q, A);
@@ -627,13 +671,26 @@ static int solve_triangular_system(const Matrix *R, Matrix *X, const Matrix *B)
         if (fabsf(denominator) < EIGENVALUE_EPS) {
             return -EINVAL;
         }
-        for (int j = 0; j < X->cols; j++) {
-            float independent_term = B->data[i * B->cols + j];
+        const int cols = X->cols;
+        int j = 0;
+        for (; j + COLUMNS_AT_ONCE <= cols; j += COLUMNS_AT_ONCE) {
+            float term[COLUMNS_AT_ONCE];
+            memcpy(term, B->data + i * cols + j, sizeof(term));
             for (int k = i + 1; k < R->rows; k++) {
-                independent_term -=
-                    (X->data[k * X->cols + j] * R->data[i * R->cols + k]);
+                const float *solved = X->data + k * cols + j;
+                for (int n = 0; n < COLUMNS_AT_ONCE; n++)
+                    SUB_MUL(term[n], solved[n], R->data[i * R->cols + k]);
             }
-            X->data[i * X->cols + j] = independent_term / denominator;
+            for (int n = 0; n < COLUMNS_AT_ONCE; n++)
+                X->data[i * cols + j + n] = term[n] / denominator;
+        }
+        for (; j < cols; j++) {
+            float term = B->data[i * cols + j];
+            for (int k = i + 1; k < R->rows; k++) {
+                SUB_MUL(term, X->data[k * cols + j],
+                        R->data[i * R->cols + k]);
+            }
+            X->data[i * cols + j] = term / denominator;
         }
     }
     return 0;
@@ -698,7 +755,7 @@ double compute_cov_kernel_scalar(const float *data_x, const float *data_y,
         for (size_t j = 0; j < width; j++) {
             double val_x = data_x[i * stride_px + j];
             double val_y = data_y[i * stride_px + j];
-            result += (val_x - mean_x) * (val_y - mean_y);
+            SUM_MUL(result, val_x - mean_x, val_y - mean_y, j, width);
         }
     }
     return result;
@@ -799,7 +856,7 @@ static void update_entropy(SpeedDimensions dim, float *entropy, const float *S,
     for (size_t i = 0; i < dim.num_blocks_vertical; i++) {
         for (size_t j = 0; j < dim.num_blocks_horizontal; j++) {
             entropy[i * dim.num_blocks_horizontal + j] +=
-                log2(L * S[i * dim.num_blocks_horizontal + j] + sigma_nn) +
+                log2(MUL_ADD(L, S[i * dim.num_blocks_horizontal + j], sigma_nn)) +
                 log2(2 * M_PI * M_E);
         }
     }
@@ -922,10 +979,10 @@ static float get_speed_score(SpeedDimensions dim, SpeedResultBuffers ref_results
                 spatial_dis = dis_results.entropies[i] * log2(1 + (ref_results.variances[i] + dis_results.variances[i]) / 2.0);
             } else if (speed_weight_var_mode == 5) {
                 spatial_ref = ref_results.entropies[i] * log2(1 + ref_results.variances[i]);
-                spatial_dis = dis_results.entropies[i] * log2(1 + (0.75 * ref_results.variances[i] + 0.25 * dis_results.variances[i]));
+                spatial_dis = dis_results.entropies[i] * log2(1 + MUL_ADD(0.75, ref_results.variances[i], 0.25 * dis_results.variances[i]));
             } else if (speed_weight_var_mode == 6) {
                 spatial_ref = ref_results.entropies[i] * log2(1 + ref_results.variances[i]);
-                spatial_dis = dis_results.entropies[i] * log2(1 + (0.25 * ref_results.variances[i] + 0.75 * dis_results.variances[i]));
+                spatial_dis = dis_results.entropies[i] * log2(1 + MUL_ADD(0.25, ref_results.variances[i], 0.75 * dis_results.variances[i]));
             } else {
                 return -EINVAL;
             }
@@ -1035,8 +1092,8 @@ static int speed_init_dimensions(SpeedDimensions *dim, int w, int h,
 {
     dim->original_height = h;
     dim->original_width = w;
-    dim->scaled_height = (int)(dim->original_height * speed_prescale + 0.5);
-    dim->scaled_width = (int)(dim->original_width * speed_prescale + 0.5);
+    dim->scaled_height = (int)MUL_ADD(dim->original_height, speed_prescale, 0.5);
+    dim->scaled_width = (int)MUL_ADD(dim->original_width, speed_prescale, 0.5);
     dim->alloc_height = MAX(dim->original_height, dim->scaled_height);
     dim->alloc_width = MAX(dim->original_width, dim->scaled_width);
     dim->operating_height = dim->scaled_height >> NUM_SCALES;
