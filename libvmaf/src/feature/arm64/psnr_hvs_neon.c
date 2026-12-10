@@ -5,244 +5,303 @@
  */
 
 /*
- * libvmaf-fast: third_party/xiph/psnr_hvs.c's blocks, 4 neighbouring blocks
- * of a block row at a time, one block per lane, with the same scores to the
- * last bit, as x86/psnr_hvs_avx2.c: every lane does the scalar code's
- * operations on its block in the same order (float sums in pixel and
- * coefficient order, the integer DCT with the same wrapping multiplies and
- * shifts, sqrt in double), and each block's 64 error terms are added to the
- * plane's one float sum one by one, in the scalar code's order.
- * On arm64 the C code is built with floating-point contraction, so clang
- * fuses a * b + c inside one expression there: the variance sums, the
- * masking energy and the plane's error sum. Those three use fused
- * multiply-adds here too (vfmaq, fmaf), every other step stays unfused.
- * Terms of 0 are not added: fmaf(0, 0, sum) is sum for every sum the plane
- * can hold (it starts at +0 and only grows by squares, so it is never -0),
- * so the chain is only as long as the visible errors.
+ * libvmaf-fast: third_party/xiph/psnr_hvs.c's blocks, 8 neighbouring blocks of
+ * a block row at a time, one block per lane, with the same scores to the last
+ * bit. The scalar code's float sums are in pixel and coefficient order, and so
+ * are they here: each lane's are its block's. clang fuses the products in them
+ * there, so they are vfmaq here. Three things are calculated a shorter way, with
+ * the same results:
+ * - Sums of samples are integers: 64 samples of 12 bits have 18 bits, a float 24.
+ * - The DCT's values fit 16 bits for samples of up to 12 bits (see fdct8).
+ * - The plane's one sum of 64 terms a block is split among the lanes (see
+ *   add_terms).
  */
 
 #include <arm_neon.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "psnr_hvs_neon.h"
 
-#define BLOCKS 4
+#define BLOCKS 8
 
-/* Transposes 4 vectors of 4 32-bit values: r[a] lane b becomes r[b] lane a. */
-static inline void transpose4(int32x4_t r[4])
+/* A float for each block */
+typedef struct {
+    float32x4_t v[2];
+} Floats;
+
+/* Transposes 8 vectors of 8 values: r[a] lane b becomes r[b] lane a. */
+static inline void transpose8(int16x8_t r[8])
 {
-    const int32x4_t t0 = vtrn1q_s32(r[0], r[1]);  /* a0 b0 a2 b2 */
-    const int32x4_t t1 = vtrn2q_s32(r[0], r[1]);  /* a1 b1 a3 b3 */
-    const int32x4_t t2 = vtrn1q_s32(r[2], r[3]);  /* c0 d0 c2 d2 */
-    const int32x4_t t3 = vtrn2q_s32(r[2], r[3]);  /* c1 d1 c3 d3 */
-    r[0] = vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
-    r[1] = vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
-    r[2] = vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
-    r[3] = vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
-}
-
-/* OD_DCT_RSHIFT(a, 1): a / 2 rounded towards 0, as (a + (a >>> 31)) >> 1
- * with the sum wrapping and the last shift arithmetic. */
-static inline int32x4_t half_of(int32x4_t a)
-{
-    const uint32x4_t u = vreinterpretq_u32_s32(a);
-    return vshrq_n_s32(vreinterpretq_s32_u32(vsraq_n_u32(u, u, 31)), 1);
-}
-
-/* (t * c + r) >> s with the C code's wrapping 32-bit multiply and add; a
- * rounding shift would not wrap where t * c + r passes 2^31. */
-#define MUL_SHIFT(t, c, r, s) vshrq_n_s32(vmlaq_n_s32(vdupq_n_s32(r), (t), (c)), (s))
-
-/* od_bin_fdct8 of 4 lanes at once: y[k] from the inputs x[0..7]. */
-static void fdct8(int32x4_t y[8], const int32x4_t x[8])
-{
-    int32x4_t t0 = x[0], t4 = x[1], t2 = x[2], t6 = x[3];
-    int32x4_t t7 = x[4], t3 = x[5], t5 = x[6], t1 = x[7];
-    t1 = vsubq_s32(t0, t1);
-    const int32x4_t t1h = half_of(t1);
-    t0 = vsubq_s32(t0, t1h);
-    t4 = vaddq_s32(t4, t5);
-    const int32x4_t t4h = half_of(t4);
-    t5 = vsubq_s32(t5, t4h);
-    t3 = vsubq_s32(t2, t3);
-    t2 = vsubq_s32(t2, half_of(t3));
-    t6 = vaddq_s32(t6, t7);
-    const int32x4_t t6h = half_of(t6);
-    t7 = vsubq_s32(t6h, t7);
-    t0 = vaddq_s32(t0, t6h);
-    t6 = vsubq_s32(t0, t6);
-    t2 = vsubq_s32(t4h, t2);
-    t4 = vsubq_s32(t2, t4);
-    t0 = vsubq_s32(t0, MUL_SHIFT(t4, 13573, 16384, 15));
-    t4 = vaddq_s32(t4, MUL_SHIFT(t0, 11585, 8192, 14));
-    t0 = vsubq_s32(t0, MUL_SHIFT(t4, 13573, 16384, 15));
-    t6 = vsubq_s32(t6, MUL_SHIFT(t2, 21895, 16384, 15));
-    t2 = vaddq_s32(t2, MUL_SHIFT(t6, 15137, 8192, 14));
-    t6 = vsubq_s32(t6, MUL_SHIFT(t2, 21895, 16384, 15));
-    t3 = vaddq_s32(t3, MUL_SHIFT(t5, 19195, 16384, 15));
-    t5 = vaddq_s32(t5, MUL_SHIFT(t3, 11585, 8192, 14));
-    t3 = vsubq_s32(t3, MUL_SHIFT(t5, 7489, 4096, 13));
-    t7 = vsubq_s32(half_of(t5), t7);
-    t5 = vsubq_s32(t5, t7);
-    t3 = vsubq_s32(t1h, t3);
-    t1 = vsubq_s32(t1, t3);
-    t7 = vaddq_s32(t7, MUL_SHIFT(t1, 3227, 16384, 15));
-    t1 = vsubq_s32(t1, MUL_SHIFT(t7, 6393, 16384, 15));
-    t7 = vaddq_s32(t7, MUL_SHIFT(t1, 3227, 16384, 15));
-    t5 = vaddq_s32(t5, MUL_SHIFT(t3, 2485, 4096, 13));
-    t3 = vsubq_s32(t3, MUL_SHIFT(t5, 18205, 16384, 15));
-    t5 = vaddq_s32(t5, MUL_SHIFT(t3, 2485, 4096, 13));
-    y[0] = t0; y[1] = t1; y[2] = t2; y[3] = t3;
-    y[4] = t4; y[5] = t5; y[6] = t6; y[7] = t7;
-}
-
-/* od_bin_fdct8x8 in place: c[i * 8 + j] holds sample (i, j) of every lane's
- * block and then its coefficient (i vertical, j horizontal). */
-static void fdct8x8(int32x4_t c[64])
-{
-    int32x4_t z[64], in[8];
-    for (int col = 0; col < 8; ++col) {  /* the columns first */
-        for (int k = 0; k < 8; ++k)
-            in[k] = c[k * 8 + col];
-        fdct8(z + 8 * col, in);
-    }
-    for (int i = 0; i < 8; ++i) {        /* then the rows */
-        for (int m = 0; m < 8; ++m)
-            in[m] = z[8 * m + i];
-        fdct8(c + 8 * i, in);
+    for (int pass = 0; pass < 3; ++pass) {
+        int16x8_t in[8];
+        memcpy(in, r, sizeof in);
+        for (int k = 0; k < 4; ++k) {
+            r[2 * k] = vzip1q_s16(in[k], in[k + 4]);
+            r[2 * k + 1] = vzip2q_s16(in[k], in[k + 4]);
+        }
     }
 }
 
-/* The 8 samples at p widened to 16 bits: 16-bit little-endian samples above
- * 8 bits, as the C code reads them byte by byte, else bytes. */
-static inline uint16x8_t load_row(const unsigned char *p, int depth)
+/* OD_DCT_RSHIFT(a, 1): a / 2 rounded towards 0 */
+static inline int16x8_t half_of(int16x8_t a)
 {
-    if (depth > 8)
-        return vreinterpretq_u16_u8(vld1q_u8(p));
-    return vmovl_u8(vld1_u8(p));
+    return vhsubq_s16(a, vshrq_n_s16(a, 15));
 }
 
-/* One picture's 4 blocks at (x + b * step, y): their DCT coefficients into
- * c and their masking thresholds (the scalar code's s_mask after its sqrt)
- * as the result. */
-static float32x4_t picture_blocks(const unsigned char *pic, int stride, int depth, int x, int y,
-                                  int step, const float *mask, int32x4_t c[64])
+/* (t * c + (1 << (s - 1))) >> s: vqrdmulhq calculates (2 * t * d + 2^15) >> 16,
+ * which is the same for d = c << (15 - s), also without saturation, as t * d is
+ * never 2^30 */
+#define MUL_SHIFT(t, c, s) vqrdmulhq_n_s16((t), (c) << (15 - (s)))
+
+/*
+ * od_bin_fdct8 of 8 lanes at once: y[k * step] from the inputs x[k * step].
+ *
+ * Every step of od_bin_fdct8x8 fits 16 bits for samples from 0 to 4095: the DC
+ * coefficient of a white block reaches 32759, as does the step before it; all
+ * else stays within +-23200.
+ */
+static inline void fdct8(int16x8_t *y, const int16x8_t *x, int step)
 {
-    const int bytes = depth > 8 ? 2 : 1;
-    for (int i = 0; i < 8; ++i) {
-        const unsigned char *row = pic + (ptrdiff_t)(y + i) * stride;
-        int32x4_t lo[BLOCKS], hi[BLOCKS];  /* columns 0-3 and 4-7 of each block */
+    int16x8_t t0 = x[0], t4 = x[step], t2 = x[2 * step], t6 = x[3 * step];
+    int16x8_t t7 = x[4 * step], t3 = x[5 * step], t5 = x[6 * step], t1 = x[7 * step];
+    t1 = vsubq_s16(t0, t1);
+    const int16x8_t t1h = half_of(t1);
+    t0 = vsubq_s16(t0, t1h);
+    t4 = vaddq_s16(t4, t5);
+    const int16x8_t t4h = half_of(t4);
+    t5 = vsubq_s16(t5, t4h);
+    t3 = vsubq_s16(t2, t3);
+    t2 = vsubq_s16(t2, half_of(t3));
+    t6 = vaddq_s16(t6, t7);
+    const int16x8_t t6h = half_of(t6);
+    t7 = vsubq_s16(t6h, t7);
+    t0 = vaddq_s16(t0, t6h);
+    t6 = vsubq_s16(t0, t6);
+    t2 = vsubq_s16(t4h, t2);
+    t4 = vsubq_s16(t2, t4);
+    t0 = vsubq_s16(t0, MUL_SHIFT(t4, 13573, 15));
+    t4 = vaddq_s16(t4, MUL_SHIFT(t0, 11585, 14));
+    t0 = vsubq_s16(t0, MUL_SHIFT(t4, 13573, 15));
+    t6 = vsubq_s16(t6, MUL_SHIFT(t2, 21895, 15));
+    t2 = vaddq_s16(t2, MUL_SHIFT(t6, 15137, 14));
+    t6 = vsubq_s16(t6, MUL_SHIFT(t2, 21895, 15));
+    t3 = vaddq_s16(t3, MUL_SHIFT(t5, 19195, 15));
+    t5 = vaddq_s16(t5, MUL_SHIFT(t3, 11585, 14));
+    t3 = vsubq_s16(t3, MUL_SHIFT(t5, 7489, 13));
+    t7 = vsubq_s16(half_of(t5), t7);
+    t5 = vsubq_s16(t5, t7);
+    t3 = vsubq_s16(t1h, t3);
+    t1 = vsubq_s16(t1, t3);
+    t7 = vaddq_s16(t7, MUL_SHIFT(t1, 3227, 15));
+    t1 = vsubq_s16(t1, MUL_SHIFT(t7, 6393, 15));
+    t7 = vaddq_s16(t7, MUL_SHIFT(t1, 3227, 15));
+    t5 = vaddq_s16(t5, MUL_SHIFT(t3, 2485, 13));
+    t3 = vsubq_s16(t3, MUL_SHIFT(t5, 18205, 15));
+    t5 = vaddq_s16(t5, MUL_SHIFT(t3, 2485, 13));
+    y[0] = t0;
+    y[step] = t1;
+    y[2 * step] = t2;
+    y[3 * step] = t3;
+    y[4 * step] = t4;
+    y[5 * step] = t5;
+    y[6 * step] = t6;
+    y[7 * step] = t7;
+}
+
+/* od_bin_fdct8x8: coefficient (i vertical, j horizontal) of every lane's block to
+ * dct[i * 8 + j], from sample (i, j) in c[i * 8 + j] */
+static void fdct8x8(int16x8_t dct[64], const int16x8_t c[64])
+{
+    int16x8_t columns[64];
+    for (int j = 0; j < 8; ++j)
+        fdct8(columns + j, c + j, 8);
+    for (int i = 0; i < 8; ++i)
+        fdct8(dct + 8 * i, columns + 8 * i, 1);
+}
+
+/* Sample (i, j) of the blocks at pic, pic + step samples, ... to c[i * 8 + j], a
+ * block in each lane; lanes from `blocks` on are 0. Returns all samples, ored. */
+static uint16x8_t load_blocks(int16x8_t c[64], const unsigned char *pic, int stride, int depth, int step,
+                              int blocks)
+{
+    const ptrdiff_t next = (ptrdiff_t)step * (depth > 8 ? 2 : 1);
+    uint16x8_t ored = vdupq_n_u16(0);
+    for (int i = 0; i < 8; ++i, pic += stride) {
         for (int b = 0; b < BLOCKS; ++b) {
-            const uint16x8_t r = load_row(row + (ptrdiff_t)(x + b * step) * bytes, depth);
-            lo[b] = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(r)));
-            hi[b] = vreinterpretq_s32_u32(vmovl_high_u16(r));
+            uint16x8_t row = vdupq_n_u16(0);
+            if (b < blocks) /* 16-bit little-endian samples above 8 bits, else bytes */
+                row = depth > 8 ? vreinterpretq_u16_u8(vld1q_u8(pic + b * next)) : vmovl_u8(vld1_u8(pic + b * next));
+            ored = vorrq_u16(ored, row);
+            c[8 * i + b] = vreinterpretq_s16_u16(row);
         }
-        transpose4(lo);
-        transpose4(hi);
-        for (int j = 0; j < 4; ++j) {
-            c[i * 8 + j] = lo[j];
-            c[i * 8 + 4 + j] = hi[j];
-        }
+        transpose8(c + 8 * i);
     }
-
-    /* the whole block's mean and its 4 quarters' (sub: rows i / 4, columns
-     * j / 4), then their variances, each a float sum in pixel order */
-    const float32x4_t zero = vdupq_n_f32(0.f);
-    float32x4_t gmean = zero, means[4] = { zero, zero, zero, zero };
-    for (int k = 0; k < 64; ++k) {
-        const int sub = (k >> 5) + ((k >> 1) & 2);
-        const float32x4_t v = vcvtq_f32_s32(c[k]);
-        gmean = vaddq_f32(gmean, v);
-        means[sub] = vaddq_f32(means[sub], v);
-    }
-    /* / 64 and / 16 as exact multiplies by powers of two */
-    gmean = vmulq_n_f32(gmean, 1 / 64.f);
-    for (int s = 0; s < 4; ++s)
-        means[s] = vmulq_n_f32(means[s], 1 / 16.f);
-    float32x4_t gvar = zero, vars[4] = { zero, zero, zero, zero };
-    for (int k = 0; k < 64; ++k) {
-        const int sub = (k >> 5) + ((k >> 1) & 2);
-        const float32x4_t v = vcvtq_f32_s32(c[k]);
-        const float32x4_t dg = vsubq_f32(v, gmean);
-        const float32x4_t dm = vsubq_f32(v, means[sub]);
-        gvar = vfmaq_f32(gvar, dg, dg);
-        vars[sub] = vfmaq_f32(vars[sub], dm, dm);
-    }
-    gvar = vmulq_n_f32(gvar, 1 / 63.f * 64);
-    for (int s = 0; s < 4; ++s)
-        vars[s] = vmulq_n_f32(vars[s], 1 / 15.f * 16);
-    /* gvar = (vars[0] + ... + vars[3]) / gvar where gvar > 0 */
-    const float32x4_t quarters = vaddq_f32(vaddq_f32(vaddq_f32(vars[0], vars[1]), vars[2]), vars[3]);
-    gvar = vbslq_f32(vcgtq_f32(gvar, zero), vdivq_f32(quarters, gvar), gvar);
-
-    fdct8x8(c);
-
-    /* the AC coefficients' energy, weighted by the masking table */
-    float32x4_t energy = zero;
-    for (int k = 1; k < 64; ++k) {
-        const float32x4_t square = vcvtq_f32_s32(vmulq_s32(c[k], c[k]));
-        energy = vfmaq_n_f32(energy, square, mask[k]);
-    }
-    /* sqrt(energy * gvar) / 32.f, in double as the scalar code's sqrt (the
-     * / 32 as an exact multiply) */
-    const float32x4_t product = vmulq_f32(energy, gvar);
-    const float64x2_t lo = vmulq_n_f64(vsqrtq_f64(vcvt_f64_f32(vget_low_f32(product))), 1 / 32.0);
-    const float64x2_t hi = vmulq_n_f64(vsqrtq_f64(vcvt_high_f64_f32(product)), 1 / 32.0);
-    return vcvt_high_f32_f64(vcvt_f32_f64(lo), hi);
+    return ored;
 }
 
-/* Stores each block's weighted error of one coefficient in term: a = (err
- * less threshold / mask, 0 below it) * csf. Returns bit in the lanes whose a
- * is not 0 (NaN is not 0: the C code adds it). */
-static inline uint32x4_t masked_term(int32x4_t s, int32x4_t d, float32x4_t threshold, float mask,
-                                     float csf, float *term, uint32_t bit)
+static inline Floats to_floats(int16x8_t x)
 {
-    const float32x4_t err = vcvtq_f32_s32(vabdq_s32(s, d));
-    const float32x4_t below = vdivq_f32(threshold, vdupq_n_f32(mask));
-    const float32x4_t masked = vbslq_f32(vcltq_f32(err, below), vdupq_n_f32(0.f), vsubq_f32(err, below));
-    const float32x4_t weighted = vmulq_n_f32(masked, csf);
-    vst1q_f32(term, weighted);
-    return vbicq_u32(vdupq_n_u32(bit), vceqzq_f32(weighted));
+    return (Floats){ { vcvtq_f32_s32(vmovl_s16(vget_low_s16(x))), vcvtq_f32_s32(vmovl_high_s16(x)) } };
+}
+
+/*
+ * Each block's masking threshold (the scalar code's s_mask in the end): the larger
+ * of both pictures', from their samples c[p] and coefficients dct[p], p = 0 and 1.
+ * All its sums, the variances of the block and of its 4 quarters (numbered as
+ * there: 0 and 1 are the left ones) and the energy of the coefficients, are long
+ * chains, so they are calculated side by side in one loop.
+ */
+static Floats thresholds(const int16x8_t c[2][64], const int16x8_t dct[2][64], const float *mask)
+{
+    const Floats zero = { { vdupq_n_f32(0.f), vdupq_n_f32(0.f) } };
+    Floats mean[2], quarter_mean[2][4];
+    for (int p = 0; p < 2; ++p) {
+        uint32x4_t sum[2] = { vdupq_n_u32(0), vdupq_n_u32(0) };
+        for (int q = 0; q < 4; ++q) {
+            const int16x8_t *first = c[p] + 32 * (q & 1) + 4 * (q >> 1);
+            uint16x8_t quarter = vdupq_n_u16(0); /* 16 * 4095 < 2^16 */
+            for (int k = 0; k < 16; ++k)
+                quarter = vaddq_u16(quarter, vreinterpretq_u16_s16(first[8 * (k / 4) + k % 4]));
+            const uint32x4_t wide[2] = { vmovl_u16(vget_low_u16(quarter)), vmovl_high_u16(quarter) };
+            for (int h = 0; h < 2; ++h) {
+                sum[h] = vaddq_u32(sum[h], wide[h]);
+                quarter_mean[p][q].v[h] = vmulq_n_f32(vcvtq_f32_u32(wide[h]), 1 / 16.f);
+            }
+        }
+        for (int h = 0; h < 2; ++h)
+            mean[p].v[h] = vmulq_n_f32(vcvtq_f32_u32(sum[h]), 1 / 64.f);
+    }
+
+    Floats var[2] = { zero, zero }, energy[2] = { zero, zero };
+    Floats quarter_var[2][4];
+    for (int below = 0; below < 2; ++below) {
+        Floats half_var[2][2] = { { zero, zero }, { zero, zero } }; /* [p][left or right] */
+        for (int k = 32 * below; k < 32 * below + 32; ++k) {
+            const int right = k >> 2 & 1;
+            for (int p = 0; p < 2; ++p) {
+                const Floats x = to_floats(c[p][k]);
+                const int16x8_t y = dct[p][k];
+                const int32x4_t square[2] = { vmull_s16(vget_low_s16(y), vget_low_s16(y)), vmull_high_s16(y, y) };
+                for (int h = 0; h < 2; ++h) {
+                    const float32x4_t d = vsubq_f32(x.v[h], mean[p].v[h]);
+                    const float32x4_t dq = vsubq_f32(x.v[h], quarter_mean[p][below + 2 * right].v[h]);
+                    var[p].v[h] = vfmaq_f32(var[p].v[h], d, d);
+                    half_var[p][right].v[h] = vfmaq_f32(half_var[p][right].v[h], dq, dq);
+                    if (k > 0) /* without the DC */
+                        energy[p].v[h] = vfmaq_n_f32(energy[p].v[h], vcvtq_f32_s32(square[h]), mask[k]);
+                }
+            }
+        }
+        for (int p = 0; p < 2; ++p) {
+            quarter_var[p][below] = half_var[p][0];
+            quarter_var[p][below + 2] = half_var[p][1];
+        }
+    }
+
+    Floats threshold;
+    for (int h = 0; h < 2; ++h) {
+        float32x4_t square[2];
+        for (int p = 0; p < 2; ++p) {
+            float32x4_t quarters = vmulq_n_f32(quarter_var[p][0].v[h], 1 / 15.f * 16);
+            for (int q = 1; q < 4; ++q)
+                quarters = vaddq_f32(quarters, vmulq_n_f32(quarter_var[p][q].v[h], 1 / 15.f * 16));
+            const float32x4_t whole = vmulq_n_f32(var[p].v[h], 1 / 63.f * 64);
+            const float32x4_t ratio = vbslq_f32(vcgtq_f32(whole, zero.v[h]), vdivq_f32(quarters, whole), whole);
+            square[p] = vmulq_f32(energy[p].v[h], ratio);
+        }
+        /* the root of a float is the same from the scalar code's double sqrt */
+        threshold.v[h] = vmulq_n_f32(vsqrtq_f32(vmaxq_f32(square[0], square[1])), 1 / 32.f);
+    }
+    return threshold;
+}
+
+/*
+ * `sum` plus the 64 terms a^2 of each block, rounded as in the scalar code, which
+ * adds them one by one, block after block. a is the difference of a coefficient
+ * less what is masked (not for the DC, k = 0), times csf.
+ *
+ * As long as the sum stays below the next power of two, every addition rounds
+ * its term to the same unit, the sum's last bit. Then it does not matter what it
+ * is added to: each lane adds its block's terms to the power of two below the
+ * sum, and what the lanes gained is added to the sum, all of it exactly. Only a
+ * term half way between two units is rounded by what it is added to, to the even
+ * one. So each lane adds its terms to a second sum as well, which starts one unit
+ * higher: after such a term the two are no longer one unit apart. Then, and where
+ * the sum passes the power of two, the terms are added in the scalar code's order
+ * (about 1 group in 1000 of a 4K picture).
+ */
+static float add_terms(float sum, const int16x8_t dct[2][64], Floats threshold, const float *mask, const float *csf)
+{
+    uint32_t bits;
+    memcpy(&bits, &sum, sizeof bits);
+    const uint32x4_t power = vdupq_n_u32(bits & 0x7f800000); /* 0 for a sum of 0 */
+    const float32x4_t start = vreinterpretq_f32_u32(power);
+    const float32x4_t next = vreinterpretq_f32_u32(vaddq_u32(power, vdupq_n_u32(1)));
+    Floats lane = { { start, start } }, second = { { next, next } };
+    float terms[64][BLOCKS];
+    for (int k = 0; k < 64; ++k) {
+        const uint16x8_t err = vreinterpretq_u16_s16(vabdq_s16(dct[0][k], dct[1][k]));
+        Floats a = { { vcvtq_f32_u32(vmovl_u16(vget_low_u16(err))), vcvtq_f32_u32(vmovl_high_u16(err)) } };
+        for (int h = 0; h < 2; ++h) {
+            if (k > 0) {
+                const float32x4_t masked = vdivq_f32(threshold.v[h], vdupq_n_f32(mask[k]));
+                a.v[h] = vmaxq_f32(vsubq_f32(a.v[h], masked), vdupq_n_f32(0.f));
+            }
+            a.v[h] = vmulq_n_f32(a.v[h], csf[k]);
+            vst1q_f32(terms[k] + 4 * h, a.v[h]);
+            lane.v[h] = vfmaq_f32(lane.v[h], a.v[h], a.v[h]);
+            second.v[h] = vfmaq_f32(second.v[h], a.v[h], a.v[h]);
+        }
+    }
+
+    const float32x4_t unit = vsubq_f32(next, start);
+    const uint32x4_t apart = vandq_u32(vceqq_f32(vsubq_f32(second.v[0], lane.v[0]), unit),
+                                       vceqq_f32(vsubq_f32(second.v[1], lane.v[1]), unit));
+    const float gained = vaddvq_f32(vaddq_f32(vsubq_f32(lane.v[0], start), vsubq_f32(lane.v[1], start)));
+    if (vminvq_u32(apart) && sum + gained < 2 * vgetq_lane_f32(start, 0))
+        return sum + gained;
+
+    float lanes[BLOCKS];
+    vst1q_f32(lanes, lane.v[0]);
+    vst1q_f32(lanes + 4, lane.v[1]);
+    for (int b = 0; b < BLOCKS; ++b) {
+        if (sum == 0) { /* the lane started at 0, too (pictures without a difference so far) */
+            sum = lanes[b];
+            continue;
+        }
+        for (int k = 0; k < 64; ++k)
+            sum = fmaf(terms[k][b], terms[k][b], sum);
+    }
+    return sum;
 }
 
 int psnr_hvs_blocks_neon(const unsigned char *src, int src_stride, const unsigned char *dst,
                          int dst_stride, int depth, int y, int w, int step, const float *mask,
                          const float *csf, float *ret, int *pixels)
 {
-    float sum = *ret;
+    const ptrdiff_t bytes = depth > 8 ? 2 : 1;
+    src += (ptrdiff_t)y * src_stride;
+    dst += (ptrdiff_t)y * dst_stride;
     int x = 0;
-    for (; x + (BLOCKS - 1) * step < w - 7; x += BLOCKS * step) {
-        int32x4_t cs[64], cd[64];
-        const float32x4_t s_mask = picture_blocks(src, src_stride, depth, x, y, step, mask, cs);
-        const float32x4_t d_mask = picture_blocks(dst, dst_stride, depth, x, y, step, mask, cd);
-        /* d_mask where d_mask > s_mask, as the C code's if (also for NaN) */
-        const float32x4_t threshold = vbslq_f32(vcgtq_f32(d_mask, s_mask), d_mask, s_mask);
-
-        /* each coefficient's weighted error a (the C code adds a * a), and
-         * per block bit k % 32 of nonzero[k / 32] for each a that is not 0.
-         * The DC coefficient (k = 0) is not masked. */
-        float terms[64][BLOCKS];
-        const float32x4_t dc = vmulq_n_f32(vcvtq_f32_s32(vabdq_s32(cs[0], cd[0])), csf[0]);
-        vst1q_f32(terms[0], dc);
-        uint32x4_t nonzero[2] = { vbicq_u32(vdupq_n_u32(1u), vceqzq_f32(dc)), vdupq_n_u32(0) };
-        for (int k = 1; k < 64; ++k) {
-            const uint32x4_t bit = masked_term(cs[k], cd[k], threshold, mask[k], csf[k], terms[k], 1u << (k & 31));
-            nonzero[k >> 5] = vorrq_u32(nonzero[k >> 5], bit);
-        }
-        uint32_t bits0[BLOCKS], bits1[BLOCKS];
-        vst1q_u32(bits0, nonzero[0]);
-        vst1q_u32(bits1, nonzero[1]);
-        /* the plane's sum, block by block, coefficient by coefficient */
-        for (int b = 0; b < BLOCKS; ++b) {
-            for (uint64_t m = bits0[b] | (uint64_t)bits1[b] << 32; m; m &= m - 1) {
-                const float a = terms[__builtin_ctzll(m)][b];
-                sum = fmaf(a, a, sum);
-            }
-        }
-        *pixels += 64 * BLOCKS;
+    while (x < w - 7) {
+        /* Where the row ends within a group, the lanes left over are black in both
+         * pictures, which adds 0. */
+        const int left = (w - 8 - x) / step + 1;
+        const int blocks = left < BLOCKS ? left : BLOCKS;
+        int16x8_t c[2][64];
+        const uint16x8_t ored = vorrq_u16(load_blocks(c[0], src + x * bytes, src_stride, depth, step, blocks),
+                                          load_blocks(c[1], dst + x * bytes, dst_stride, depth, step, blocks));
+        if (vmaxvq_u16(ored) > 4095) /* more than 12 bits: too much for fdct8 */
+            break;
+        int16x8_t dct[2][64];
+        fdct8x8(dct[0], c[0]);
+        fdct8x8(dct[1], c[1]);
+        *ret = add_terms(*ret, dct, thresholds(c, dct, mask), mask, csf);
+        *pixels += 64 * blocks;
+        x += blocks * step;
     }
-    *ret = sum;
     return x;
 }

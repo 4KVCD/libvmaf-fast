@@ -252,9 +252,8 @@ static double calc_psnrhvs(const unsigned char *_src, int _systride,
     for (y = 0; y < _h - 7; y += _step) {
         x = 0;
 #if ARCH_X86
-        /* libvmaf-fast: the row's blocks 8 at a time (x86/psnr_hvs_avx2.c)
-         * or 4 at a time (arm64/psnr_hvs_neon.c), the same values; the last
-         * few here */
+        /* libvmaf-fast: the row's blocks 8 at a time (x86/psnr_hvs_avx2.c,
+         * arm64/psnr_hvs_neon.c), the same values; those left over here */
         if (simd)
             x = psnr_hvs_blocks_avx2(_src, _systride, _dst, _dystride, depth, y, _w, _step,
                                      &mask[0][0], &_csf[0][0], &ret, &pixels);

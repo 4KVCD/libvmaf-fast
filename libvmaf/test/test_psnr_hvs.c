@@ -17,7 +17,7 @@
  */
 
 /*
- * libvmaf-fast: psnr_hvs scores 8 blocks at a time with AVX2, 4 with NEON.
+ * libvmaf-fast: psnr_hvs scores 8 blocks at a time with AVX2 and NEON.
  * Its scores must be the scalar code's to the last bit.
  */
 
