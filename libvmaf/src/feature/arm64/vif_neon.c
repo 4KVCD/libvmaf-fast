@@ -26,380 +26,117 @@ pad_top_and_bottom(VifBuffer buf, unsigned h, int fwidth)
     }
 }
 
-static FORCE_INLINE void
-decimate_and_pad(VifBuffer buf, unsigned w, unsigned h, int scale)
-{
-    uint16_t *ref = buf.ref;
-    uint16_t *dis = buf.dis;
-    const ptrdiff_t stride = buf.stride / sizeof(uint16_t);
-    const ptrdiff_t mu_stride = buf.stride_16 / sizeof(uint16_t);
+/* ------------------------ The next scale's pictures ------------------------ */
 
-    for (unsigned i = 0; i < h / 2; ++i) {
-        for (unsigned j = 0; j < w / 2; ++j) {
-            ref[i * stride + j] = buf.mu1[(i * 2) * mu_stride + (j * 2)];
-            dis[i * stride + j] = buf.mu2[(i * 2) * mu_stride + (j * 2)];
+static FORCE_INLINE void add_tap_u16(uint32x4x4_t *sum, uint16x8_t lo, uint16x8_t hi, uint16_t tap)
+{
+    sum->val[0] = vmlal_n_u16(sum->val[0], vget_low_u16(lo), tap);
+    sum->val[1] = vmlal_high_n_u16(sum->val[1], lo, tap);
+    sum->val[2] = vmlal_n_u16(sum->val[2], vget_low_u16(hi), tap);
+    sum->val[3] = vmlal_high_n_u16(sum->val[3], hi, tap);
+}
+
+/*
+ * One picture filtered and halved, equal to subsample_rd_8 and _16
+ * (integer_vif.c) for samples within the picture's bit depth. Only every second
+ * row and column of the filtered picture is kept, so only those are calculated:
+ * out[y][x] is its row 2 * y and column 2 * x.
+ *
+ * A row filtered down goes to `even` and `odd`, its columns 2 * k and 2 * k + 1.
+ * What is read and written past a row's end stays in the stride of the picture
+ * and in the spare numbers after each row of the buffers.
+ */
+static FORCE_INLINE void halve(const uint8_t *src, ptrdiff_t stride, uint16_t *out, ptrdiff_t out_stride,
+                               uint16_t *even, uint16_t *odd, unsigned w, unsigned h, int bits, const uint16_t *taps,
+                               int half)
+{
+    const uint32x4_t round = vdupq_n_u32(1u << (bits - 1)), round_16 = vdupq_n_u32(1u << 15);
+    const int32x4_t down = vdupq_n_s32(-bits);
+
+    for (unsigned y = 0; y < h / 2; y++, out += out_stride) {
+        const uint8_t *row = src + 2 * y * stride;
+        for (unsigned x = 0; x < w; x += 16) {
+            uint32x4x4_t sum = { { round, round, round, round } };
+            for (int t = 0; t <= half; t++) {
+                const uint8_t *above = row + (t - half) * stride, *below = row + (half - t) * stride;
+                if (bits == 8) {
+                    const uint8x16_t a = vld1q_u8(above + x), b = t < half ? vld1q_u8(below + x) : vdupq_n_u8(0);
+                    add_tap_u16(&sum, vaddl_u8(vget_low_u8(a), vget_low_u8(b)), vaddl_high_u8(a, b), taps[t]);
+                    continue;
+                }
+                const uint16x8x2_t a = vld1q_u16_x2((const uint16_t *) above + x);
+                const uint16x8x2_t b = vld1q_u16_x2((const uint16_t *) below + x);
+                if (t == half) {
+                    add_tap_u16(&sum, a.val[0], a.val[1], taps[t]);
+                } else if (bits < 16) { /* the two rows' sum fits 16 bits */
+                    add_tap_u16(&sum, vaddq_u16(a.val[0], b.val[0]), vaddq_u16(a.val[1], b.val[1]), taps[t]);
+                } else {
+                    add_tap_u16(&sum, a.val[0], a.val[1], taps[t]);
+                    add_tap_u16(&sum, b.val[0], b.val[1], taps[t]);
+                }
+            }
+            for (int k = 0; k < 4; k++)
+                sum.val[k] = vshlq_u32(sum.val[k], down);
+            const uint16x8_t lo = vuzp1q_u16(vreinterpretq_u16_u32(sum.val[0]), vreinterpretq_u16_u32(sum.val[1]));
+            const uint16x8_t hi = vuzp1q_u16(vreinterpretq_u16_u32(sum.val[2]), vreinterpretq_u16_u32(sum.val[3]));
+            vst1q_u16(even + x / 2, vuzp1q_u16(lo, hi));
+            vst1q_u16(odd + x / 2, vuzp2q_u16(lo, hi));
         }
+
+        /* mirrored at both ends, as PADDING_SQ_DATA_2 does */
+        uint16_t *const columns[2] = { even, odd };
+        for (int k = 1; k <= half; k++) {
+            const int left = -k, right = (int) w - 1 + k, from = (int) w - 1 - k;
+            columns[left & 1][left >> 1] = columns[k & 1][k >> 1];
+            columns[right & 1][right >> 1] = columns[from & 1][from >> 1];
+        }
+
+        for (unsigned x = 0; x < w / 2; x += 8) {
+            uint32x4_t lo = round_16, hi = round_16;
+            for (int t = -half; t <= half; t++) {
+                const uint16x8_t a = vld1q_u16(columns[t & 1] + (int) x + (t >> 1));
+                lo = vmlal_n_u16(lo, vget_low_u16(a), taps[t + half]);
+                hi = vmlal_high_n_u16(hi, a, taps[t + half]);
+            }
+            vst1q_u16(out + x, vuzp2q_u16(vreinterpretq_u16_u32(lo), vreinterpretq_u16_u32(hi)));
+        }
+    }
+}
+
+/* Both pictures. The halved ones are gathered in mu1 and mu2: the rows they
+ * replace are still read. */
+static FORCE_INLINE void subsample(VifBuffer buf, unsigned w, unsigned h, int bits, int scale)
+{
+    const uint16_t *taps = vif_filter1d_table[scale + 1];
+    const int half = vif_filter1d_width[scale + 1] / 2;
+    const ptrdiff_t stride = buf.stride_16 / sizeof(uint16_t);
+    uint16_t *even = (uint16_t *) buf.tmp.ref_convol, *odd = (uint16_t *) buf.tmp.dis_convol;
+
+    halve(buf.ref, buf.stride, buf.mu1, stride, even, odd, w, h, bits, taps, half);
+    halve(buf.dis, buf.stride, buf.mu2, stride, even, odd, w, h, bits, taps, half);
+    for (unsigned y = 0; y < h / 2; y++) {
+        memcpy((char *) buf.ref + y * buf.stride, buf.mu1 + y * stride, w / 2 * sizeof(uint16_t));
+        memcpy((char *) buf.dis + y * buf.stride, buf.mu2 + y * stride, w / 2 * sizeof(uint16_t));
     }
     pad_top_and_bottom(buf, h / 2, vif_filter1d_width[scale]);
 }
 
-
-// 32 BITS macros //
-
-// The macro instances and loads 4 adjacent uint32x4_t vectors
-#define NEON_FILTER_INSTANCE_AND_LOAD_U32X4_LU4(vec_name, pointer) \
-    uint32x4_t vec_name##_0 = vld1q_u32(pointer);                  \
-    uint32x4_t vec_name##_1 = vld1q_u32((pointer + 4));            \
-    uint32x4_t vec_name##_2 = vld1q_u32((pointer + 8));            \
-    uint32x4_t vec_name##_3 = vld1q_u32((pointer + 12));
-
-// The macro instances 4 accumulators as multplication of 4 adjacent vectors by scalar
-#define NEON_FILTER_INSTANCE_U32X4_MULL_U32X4_WITH_CONST_LU4(vec_accum_name, vec_init, vec_name, const_val) \
-    uint32x4_t vec_accum_name##_0 = vmlaq_n_u32(vec_init, vec_name##_0, const_val);                         \
-    uint32x4_t vec_accum_name##_1 = vmlaq_n_u32(vec_init, vec_name##_1, const_val);                         \
-    uint32x4_t vec_accum_name##_2 = vmlaq_n_u32(vec_init, vec_name##_2, const_val);                         \
-    uint32x4_t vec_accum_name##_3 = vmlaq_n_u32(vec_init, vec_name##_3, const_val);
-
-// The macro loads 4 adjacent uint32x4_t vectors
-#define NEON_FILTER_LOAD_U32X4_LU4(vec_name, pointer) \
-    vec_name##_0 = vld1q_u32(pointer);                \
-    vec_name##_1 = vld1q_u32((pointer + 4));          \
-    vec_name##_2 = vld1q_u32((pointer + 8));          \
-    vec_name##_3 = vld1q_u32((pointer + 12));
-
-// The macro updates 4 accumulators with multplications of 4 adjacent vectors by scalar
-#define NEON_FILTER_UPDATE_U32X4_ACCUM_MULL_U32X4_WITH_CONST_LU4(vec_accum_name, vec_name, const_val) \
-    vec_accum_name##_0 = vmlaq_n_u32(vec_accum_name##_0, vec_name##_0, const_val);                    \
-    vec_accum_name##_1 = vmlaq_n_u32(vec_accum_name##_1, vec_name##_1, const_val);                    \
-    vec_accum_name##_2 = vmlaq_n_u32(vec_accum_name##_2, vec_name##_2, const_val);                    \
-    vec_accum_name##_3 = vmlaq_n_u32(vec_accum_name##_3, vec_name##_3, const_val);
-
-// The macro takes an accumulator of uint32x4_t, shift it right and stores the result.
-#define NEON_FILTER_SHIFT_STORE_U32X4(accum_name, shift_vec, store_pointer) \
-    accum_name = vshlq_u32(accum_name, shift_vec);                          \
-    vst1q_u32(store_pointer, accum_name);
-
-// The macro uses the above macro and calls it 4 times - for loop unrool (LU2) and low and high (HI_LO)
-#define NEON_FILTER_SHIFT_STORE_U32X4_HI_LO_LU2(accum_name, shift_vec, store_pointer) \
-    NEON_FILTER_SHIFT_STORE_U32X4(accum_name##_0_l, shift_vec, store_pointer)         \
-    NEON_FILTER_SHIFT_STORE_U32X4(accum_name##_0_h, shift_vec, (store_pointer + 4))   \
-    NEON_FILTER_SHIFT_STORE_U32X4(accum_name##_1_l, shift_vec, (store_pointer + 8))   \
-    NEON_FILTER_SHIFT_STORE_U32X4(accum_name##_1_h, shift_vec, (store_pointer + 12))
-
-// The macro uses the above macro and calls it 4 times - for low high (LH) and low and high (HI_LO)
-#define NEON_FILTER_SHIFT_STORE_U32X4_HI_LO_LH(accum_name, shift_vec, store_pointer) \
-    NEON_FILTER_SHIFT_STORE_U32X4(accum_name##_l_l, shift_vec, store_pointer)        \
-    NEON_FILTER_SHIFT_STORE_U32X4(accum_name##_l_h, shift_vec, (store_pointer + 4))  \
-    NEON_FILTER_SHIFT_STORE_U32X4(accum_name##_h_l, shift_vec, (store_pointer + 8))  \
-    NEON_FILTER_SHIFT_STORE_U32X4(accum_name##_h_h, shift_vec, (store_pointer + 12))
-
-// The macro instance and initialize 2 accumulators (low and high) with the multiplication of a uint16x8_t vector by a scalar (filter element)
-#define NEON_FILTER_INSTANCE_U32X4_INIT_MULL_U16X4_WITH_CONST_LO_HI(accum_name, vec_init, vec_name, const_val) \
-    uint32x4_t accum_name##_l = vmlal_n_u16(vec_init, vget_low_u16(vec_name), const_val);                      \
-    uint32x4_t accum_name##_h = vmlal_high_n_u16(vec_init, vec_name, const_val);
-
-// Using the macro above with loop unrool (LU2)
-#define NEON_FILTER_INSTANCE_U32X4_INIT_MULL_U16X4_WITH_CONST_LO_HI_LU2(accum_name, vec_init, vec_name, const_val) \
-    NEON_FILTER_INSTANCE_U32X4_INIT_MULL_U16X4_WITH_CONST_LO_HI(accum_name##_0, vec_init, vec_name##_0, const_val) \
-    NEON_FILTER_INSTANCE_U32X4_INIT_MULL_U16X4_WITH_CONST_LO_HI(accum_name##_1, vec_init, vec_name##_1, const_val)
-
-// Using the macro above with low and high vectors (LH)
-#define NEON_FILTER_INSTANCE_U32X4_INIT_MULL_U16X4_WITH_CONST_LO_HI_LH(accum_name, vec_init, vec_name, const_val)  \
-    NEON_FILTER_INSTANCE_U32X4_INIT_MULL_U16X4_WITH_CONST_LO_HI(accum_name##_l, vec_init, vec_name##_l, const_val) \
-    NEON_FILTER_INSTANCE_U32X4_INIT_MULL_U16X4_WITH_CONST_LO_HI(accum_name##_h, vec_init, vec_name##_h, const_val)
-
-// The macro updates 2 accumulators (low and high) with the original accumlator values and adds the multiplication of a uint16x8_t vector by a scalar (filter element)
-#define NEON_FILTER_UPDATE_ACCUM_U32X4_WITH_CONST_LO_HI(accum_name, vec_name, const_val) \
-    accum_name##_l = vmlal_n_u16(accum_name##_l, vget_low_u16(vec_name), const_val);     \
-    accum_name##_h = vmlal_high_n_u16(accum_name##_h, vec_name, const_val);
-
-// Using the macro above with loop unrool (LU2)
-#define NEON_FILTER_UPDATE_ACCUM_U32X4_WITH_CONST_LO_HI_LU2(accum_name, vec_name, const_val) \
-    NEON_FILTER_UPDATE_ACCUM_U32X4_WITH_CONST_LO_HI(accum_name##_0, vec_name##_0, const_val) \
-    NEON_FILTER_UPDATE_ACCUM_U32X4_WITH_CONST_LO_HI(accum_name##_1, vec_name##_1, const_val)
-
-// Using the macro above with low and high vectors (LH)
-#define NEON_FILTER_UPDATE_ACCUM_U32X4_WITH_CONST_LO_HI_LH(accum_name, vec_name, const_val)  \
-    NEON_FILTER_UPDATE_ACCUM_U32X4_WITH_CONST_LO_HI(accum_name##_l, vec_name##_l, const_val) \
-    NEON_FILTER_UPDATE_ACCUM_U32X4_WITH_CONST_LO_HI(accum_name##_h, vec_name##_h, const_val)
-
-// The macro takes 4 adjacent accumulators, adds offset, shift them, unzip them (pair-wise) into 2 uint16x8_t vectors, and stores them
-#define NEON_FILTER_SHIFT_UNZIP_STORE_U32X4_TO_U16X8_LU2(vec_name, shift_vec, store_address)                 \
-    {                                                                                                        \
-        uint16x8_t vec_name##_tmp_0 = vuzp1q_u16(vreinterpretq_u16_u32(vshlq_u32(vec_name##_0, shift_vec)),  \
-                                                 vreinterpretq_u16_u32(vshlq_u32(vec_name##_1, shift_vec))); \
-        uint16x8_t vec_name##_tmp_1 = vuzp1q_u16(vreinterpretq_u16_u32(vshlq_u32(vec_name##_2, shift_vec)),  \
-                                                 vreinterpretq_u16_u32(vshlq_u32(vec_name##_3, shift_vec))); \
-        vst1q_u16((store_address), vec_name##_tmp_0);                                                        \
-        vst1q_u16((store_address + 8), vec_name##_tmp_1);                                                    \
-    }
-
-// End of macros
-
-void vif_subsample_rd_8_neon(VifBuffer buf, unsigned int w, unsigned int h)
+void vif_subsample_rd_8_neon(VifBuffer buf, unsigned w, unsigned h)
 {
-    const unsigned int uiw15 = (w > 15 ? w - 15 : 0);
-    const unsigned int fwidth = vif_filter1d_width[1];
-    const uint16_t *vif_filt_s1 = vif_filter1d_table[1];
-    const uint8_t *ref = (uint8_t *)buf.ref;
-    const uint8_t *dis = (uint8_t *)buf.dis;
-    const ptrdiff_t dst_stride = buf.stride_16 / sizeof(uint16_t);
-    ptrdiff_t i_dst_stride = 0;
-
-    const uint32x4_t offset_vec_v = vdupq_n_u32(128);
-    const int32x4_t shift_vec_v = vdupq_n_s32(-8);
-    const uint32x4_t offset_vec_h = vdupq_n_u32(32768);
-    const int32x4_t shift_vec_h = vdupq_n_s32(-16);
-
-    for (unsigned int i = 0; i < h; ++i, i_dst_stride += dst_stride)
-    {
-
-        int ii = i - fwidth / 2;
-        const uint8_t *p_ref = ref + ii * buf.stride;
-        const uint8_t *p_dis = dis + ii * buf.stride;
-
-        // VERTICAL Neon
-        unsigned int j = 0;
-        for (; j < uiw15; j += 16, p_ref += 16, p_dis += 16)
-        {
-            uint8x8_t ref_vec_8u_0 = vld1_u8(p_ref);
-            uint16x8_t ref_vec_16u_0 = vmovl_u8(ref_vec_8u_0);
-            uint8x8_t dis_vec_8u_0 = vld1_u8(p_dis);
-            uint16x8_t dis_vec_16u_0 = vmovl_u8(dis_vec_8u_0);
-            uint8x8_t ref_vec_8u_1 = vld1_u8(p_ref + 8);
-            uint16x8_t ref_vec_16u_1 = vmovl_u8(ref_vec_8u_1);
-            uint8x8_t dis_vec_8u_1 = vld1_u8(p_dis + 8);
-            uint16x8_t dis_vec_16u_1 = vmovl_u8(dis_vec_8u_1);
-
-            NEON_FILTER_INSTANCE_U32X4_INIT_MULL_U16X4_WITH_CONST_LO_HI_LU2(accum_f_ref, offset_vec_v, ref_vec_16u, vif_filt_s1[0]);
-            NEON_FILTER_INSTANCE_U32X4_INIT_MULL_U16X4_WITH_CONST_LO_HI_LU2(accum_f_dis, offset_vec_v, dis_vec_16u, vif_filt_s1[0]);
-
-            const uint8_t *pp_ref = p_ref + buf.stride;
-            const uint8_t *pp_dis = p_dis + buf.stride;
-            for (unsigned fi = 1; fi < fwidth; ++fi, pp_ref += buf.stride, pp_dis += buf.stride)
-            {
-                uint8x8_t ref_vec_8u_0 = vld1_u8(pp_ref);
-                uint16x8_t ref_vec_16u_0 = vmovl_u8(ref_vec_8u_0);
-                uint8x8_t ref_vec_8u_1 = vld1_u8(pp_ref + 8);
-                uint16x8_t ref_vec_16u_1 = vmovl_u8(ref_vec_8u_1);
-
-                uint8x8_t dis_vec_8u_0 = vld1_u8(pp_dis);
-                uint16x8_t dis_vec_16u_0 = vmovl_u8(dis_vec_8u_0);
-                uint8x8_t dis_vec_8u_1 = vld1_u8(pp_dis + 8);
-                uint16x8_t dis_vec_16u_1 = vmovl_u8(dis_vec_8u_1);
-
-                NEON_FILTER_UPDATE_ACCUM_U32X4_WITH_CONST_LO_HI_LU2(accum_f_ref, ref_vec_16u, vif_filt_s1[fi]);
-                NEON_FILTER_UPDATE_ACCUM_U32X4_WITH_CONST_LO_HI_LU2(accum_f_dis, dis_vec_16u, vif_filt_s1[fi]);
-            }
-
-            NEON_FILTER_SHIFT_STORE_U32X4_HI_LO_LU2(accum_f_ref, shift_vec_v, buf.tmp.ref_convol + j);
-            NEON_FILTER_SHIFT_STORE_U32X4_HI_LO_LU2(accum_f_dis, shift_vec_v, buf.tmp.dis_convol + j);
-        }
-
-        // Scalar code for Vertical leftover.
-        for (; j < w; ++j)
-        {
-            uint32_t accum_ref = 128;
-            uint32_t accum_dis = 128;
-            for (unsigned fi = 0; fi < fwidth; ++fi)
-            {
-                int ii = i - fwidth / 2;
-                int ii_check = ii + fi;
-                const uint16_t fcoeff = vif_filt_s1[fi];
-                const uint8_t *ref = (uint8_t *)buf.ref;
-                const uint8_t *dis = (uint8_t *)buf.dis;
-                accum_ref += fcoeff * (uint32_t)ref[ii_check * buf.stride + j];
-                accum_dis += fcoeff * (uint32_t)dis[ii_check * buf.stride + j];
-            }
-            buf.tmp.ref_convol[j] = accum_ref >> 8;
-            buf.tmp.dis_convol[j] = accum_dis >> 8;
-        }
-
-        PADDING_SQ_DATA_2(buf, w, fwidth / 2);
-
-        // HORIZONTAL
-        uint32_t *pRefConv = (uint32_t *)buf.tmp.ref_convol - (fwidth / 2);
-        uint32_t *pDisConv = (uint32_t *)buf.tmp.dis_convol - (fwidth / 2);
-
-        j = 0;
-        for (; j < uiw15; j += 16, pRefConv += 16, pDisConv += 16)
-        {
-            NEON_FILTER_INSTANCE_AND_LOAD_U32X4_LU4(ref_conv_vec_u32, pRefConv);
-            NEON_FILTER_INSTANCE_AND_LOAD_U32X4_LU4(dis_conv_vec_u32, pDisConv);
-
-            NEON_FILTER_INSTANCE_U32X4_MULL_U32X4_WITH_CONST_LU4(accum_ref_conv, offset_vec_h, ref_conv_vec_u32, vif_filt_s1[0]);
-            NEON_FILTER_INSTANCE_U32X4_MULL_U32X4_WITH_CONST_LU4(accum_dis_conv, offset_vec_h, dis_conv_vec_u32, vif_filt_s1[0]);
-
-            for (unsigned fj = 1; fj < fwidth; ++fj)
-            {
-                NEON_FILTER_LOAD_U32X4_LU4(ref_conv_vec_u32, pRefConv + fj);
-                NEON_FILTER_LOAD_U32X4_LU4(dis_conv_vec_u32, pDisConv + fj);
-
-                NEON_FILTER_UPDATE_U32X4_ACCUM_MULL_U32X4_WITH_CONST_LU4(accum_ref_conv, ref_conv_vec_u32, vif_filt_s1[fj]);
-                NEON_FILTER_UPDATE_U32X4_ACCUM_MULL_U32X4_WITH_CONST_LU4(accum_dis_conv, dis_conv_vec_u32, vif_filt_s1[fj]);
-            }
-
-            NEON_FILTER_SHIFT_UNZIP_STORE_U32X4_TO_U16X8_LU2(accum_ref_conv, shift_vec_h, buf.mu1 + i_dst_stride + j);
-            NEON_FILTER_SHIFT_UNZIP_STORE_U32X4_TO_U16X8_LU2(accum_dis_conv, shift_vec_h, buf.mu2 + i_dst_stride + j)
-        }
-
-        // Scalar code for Horizontal leftover.
-        for (; j < w; ++j)
-        {
-            uint32_t accum_ref = 32768;
-            uint32_t accum_dis = 32768;
-            for (unsigned fj = 0; fj < fwidth; ++fj)
-            {
-                int jj = j - fwidth / 2;
-                int jj_check = jj + fj;
-                const uint16_t fcoeff = vif_filt_s1[fj];
-                accum_ref += fcoeff * buf.tmp.ref_convol[jj_check];
-                accum_dis += fcoeff * buf.tmp.dis_convol[jj_check];
-            }
-            buf.mu1[i_dst_stride + j] = (uint16_t)(accum_ref >> 16);
-            buf.mu2[i_dst_stride + j] = (uint16_t)(accum_dis >> 16);
-        }
-    }
-
-    decimate_and_pad(buf, w, h, 0);
+    subsample(buf, w, h, 8, 0);
 }
 
-
-
-void vif_subsample_rd_16_neon(VifBuffer buf, unsigned int w, unsigned int h, int scale, int bpc)
+void vif_subsample_rd_16_neon(VifBuffer buf, unsigned w, unsigned h, int scale, int bpc)
 {
-    const unsigned int uiw15 = (w > 15 ? w - 15 : 0);
-    const unsigned int fwidth = vif_filter1d_width[scale + 1];
-    const uint16_t *vif_filt_s = vif_filter1d_table[scale + 1];
-    int32_t add_shift_round_VP, shift_VP;
-
-    if (scale == 0)
-    {
-        add_shift_round_VP = 1 << (bpc - 1);
-        shift_VP = bpc;
+    switch (scale) {
+    case 0:
+        if (bpc == 10) subsample(buf, w, h, 10, 0);
+        else subsample(buf, w, h, bpc, 0);
+        break;
+    case 1: subsample(buf, w, h, 16, 1); break;
+    default: subsample(buf, w, h, 16, 2); break;
     }
-    else
-    {
-        add_shift_round_VP = 32768;
-        shift_VP = 16;
-    }
-
-    const uint32x4_t add_shift_round_VP_vec = vdupq_n_u32(add_shift_round_VP);
-    const int32x4_t shift_VP_vec = vdupq_n_s32(-shift_VP);
-    const uint32x4_t offset_vec_h = vdupq_n_u32(32768);
-    int32x4_t shift_vec_h = vdupq_n_s32(-16);
-
-    const uint16_t *ref = (uint16_t *)buf.ref;
-    const uint16_t *dis = (uint16_t *)buf.dis;
-
-    const ptrdiff_t stride_v = buf.stride / sizeof(uint16_t);
-    const ptrdiff_t stride_h = buf.stride_16 / sizeof(uint16_t);
-    ptrdiff_t i_dst_stride = 0;
-
-    for (unsigned i = 0; i < h; ++i, i_dst_stride += stride_h)
-    {
-
-        int ii = i - fwidth / 2;
-        const uint16_t *p_ref = ref + ii * stride_v;
-        const uint16_t *p_dis = dis + ii * stride_v;
-
-        // VERTICAL Neon
-        unsigned int j = 0;
-        for (; j < uiw15; j += 16, p_ref += 16, p_dis += 16)
-        {
-            uint16x8_t ref_vec_16u_l = vld1q_u16(p_ref);
-            uint16x8_t ref_vec_16u_h = vld1q_u16(p_ref + 8);
-            uint16x8_t dis_vec_16u_l = vld1q_u16(p_dis);
-            uint16x8_t dis_vec_16u_h = vld1q_u16(p_dis + 8);
-
-            NEON_FILTER_INSTANCE_U32X4_INIT_MULL_U16X4_WITH_CONST_LO_HI_LH(accum_f_ref, add_shift_round_VP_vec, ref_vec_16u, vif_filt_s[0]);
-            NEON_FILTER_INSTANCE_U32X4_INIT_MULL_U16X4_WITH_CONST_LO_HI_LH(accum_f_dis, add_shift_round_VP_vec, dis_vec_16u, vif_filt_s[0]);
-
-            const uint16_t *pp_ref = p_ref + stride_v;
-            const uint16_t *pp_dis = p_dis + stride_v;
-            for (unsigned fi = 1; fi < fwidth; ++fi, pp_ref += stride_v, pp_dis += stride_v)
-            {
-                ref_vec_16u_l = vld1q_u16(pp_ref);
-                ref_vec_16u_h = vld1q_u16(pp_ref + 8);
-                dis_vec_16u_l = vld1q_u16(pp_dis);
-                dis_vec_16u_h = vld1q_u16(pp_dis + 8);
-
-                NEON_FILTER_UPDATE_ACCUM_U32X4_WITH_CONST_LO_HI_LH(accum_f_ref, ref_vec_16u, vif_filt_s[fi]);
-                NEON_FILTER_UPDATE_ACCUM_U32X4_WITH_CONST_LO_HI_LH(accum_f_dis, dis_vec_16u, vif_filt_s[fi]);
-            }
-
-            NEON_FILTER_SHIFT_STORE_U32X4_HI_LO_LH(accum_f_ref, shift_VP_vec, buf.tmp.ref_convol + j);
-            NEON_FILTER_SHIFT_STORE_U32X4_HI_LO_LH(accum_f_dis, shift_VP_vec, buf.tmp.dis_convol + j);
-        }
-
-        // Scalar code for Vertical leftover.
-        for (; j < w; ++j)
-        {
-            uint32_t accum_ref = 0;
-            uint32_t accum_dis = 0;
-            for (unsigned fi = 0; fi < fwidth; ++fi)
-            {
-                int ii = i - fwidth / 2;
-                int ii_check = ii + fi;
-                const uint16_t fcoeff = vif_filt_s[fi];
-                uint16_t *ref = (uint16_t *)buf.ref;
-                uint16_t *dis = (uint16_t *)buf.dis;
-                accum_ref += fcoeff * ((uint32_t)ref[ii_check * stride_v + j]);
-                accum_dis += fcoeff * ((uint32_t)dis[ii_check * stride_v + j]);
-            }
-            buf.tmp.ref_convol[j] = (uint16_t)((accum_ref + add_shift_round_VP) >> shift_VP);
-            buf.tmp.dis_convol[j] = (uint16_t)((accum_dis + add_shift_round_VP) >> shift_VP);
-        }
-
-        PADDING_SQ_DATA_2(buf, w, fwidth / 2);
-
-        // HORIZONTAL
-        uint32_t *pRefConv = (uint32_t *)buf.tmp.ref_convol - (fwidth / 2);
-        uint32_t *pDisConv = (uint32_t *)buf.tmp.dis_convol - (fwidth / 2);
-
-        j = 0;
-        for (; j < uiw15; j += 16, pRefConv += 16, pDisConv += 16)
-        {
-            NEON_FILTER_INSTANCE_AND_LOAD_U32X4_LU4(ref_conv_vec_u32, pRefConv);
-            NEON_FILTER_INSTANCE_AND_LOAD_U32X4_LU4(dis_conv_vec_u32, pDisConv);
-
-            NEON_FILTER_INSTANCE_U32X4_MULL_U32X4_WITH_CONST_LU4(accum_ref_conv, offset_vec_h, ref_conv_vec_u32, vif_filt_s[0]);
-            NEON_FILTER_INSTANCE_U32X4_MULL_U32X4_WITH_CONST_LU4(accum_dis_conv, offset_vec_h, dis_conv_vec_u32, vif_filt_s[0]);
-
-            for (unsigned fj = 1; fj < fwidth; ++fj)
-            {
-                NEON_FILTER_LOAD_U32X4_LU4(ref_conv_vec_u32, pRefConv + fj);
-                NEON_FILTER_LOAD_U32X4_LU4(dis_conv_vec_u32, pDisConv + fj);
-
-                NEON_FILTER_UPDATE_U32X4_ACCUM_MULL_U32X4_WITH_CONST_LU4(accum_ref_conv, ref_conv_vec_u32, vif_filt_s[fj]);
-                NEON_FILTER_UPDATE_U32X4_ACCUM_MULL_U32X4_WITH_CONST_LU4(accum_dis_conv, dis_conv_vec_u32, vif_filt_s[fj]);
-            }
-
-            NEON_FILTER_SHIFT_UNZIP_STORE_U32X4_TO_U16X8_LU2(accum_ref_conv, shift_vec_h, buf.mu1 + i_dst_stride + j);
-            NEON_FILTER_SHIFT_UNZIP_STORE_U32X4_TO_U16X8_LU2(accum_dis_conv, shift_vec_h, buf.mu2 + i_dst_stride + j);
-        }
-
-        // Scalar code for Horizontal leftover.
-        for (; j < w; ++j)
-        {
-            uint32_t accum_ref = 32768;
-            uint32_t accum_dis = 32768;
-            for (unsigned fj = 0; fj < fwidth; ++fj)
-            {
-                int jj = j - fwidth / 2;
-                int jj_check = jj + fj;
-                const uint16_t fcoeff = vif_filt_s[fj];
-                accum_ref += fcoeff * buf.tmp.ref_convol[jj_check];
-                accum_dis += fcoeff * buf.tmp.dis_convol[jj_check];
-            }
-            buf.mu1[i_dst_stride + j] = (uint16_t)(accum_ref >> 16);
-            buf.mu2[i_dst_stride + j] = (uint16_t)(accum_dis >> 16);
-        }
-    }
-
-    decimate_and_pad(buf, w, h, scale);
 }
-
 
 /*
  * VIF's statistic of one scale, equal to vif_statistic_8 and vif_statistic_16
@@ -447,12 +184,7 @@ static FORCE_INLINE void add_tap(int32x4x4_t *sum, int16x8x2_t x, int16_t tap)
 
 static FORCE_INLINE void add_tap_unsigned(uint32x4x4_t *sum, int16x8x2_t x, uint16_t tap)
 {
-    const uint16x8_t lo = vreinterpretq_u16_s16(x.val[0]);
-    const uint16x8_t hi = vreinterpretq_u16_s16(x.val[1]);
-    sum->val[0] = vmlal_n_u16(sum->val[0], vget_low_u16(lo), tap);
-    sum->val[1] = vmlal_high_n_u16(sum->val[1], lo, tap);
-    sum->val[2] = vmlal_n_u16(sum->val[2], vget_low_u16(hi), tap);
-    sum->val[3] = vmlal_high_n_u16(sum->val[3], hi, tap);
+    add_tap_u16(sum, vreinterpretq_u16_s16(x.val[0]), vreinterpretq_u16_s16(x.val[1]), tap);
 }
 
 /* sum -= tap * x, for 8 columns */

@@ -26,21 +26,23 @@
 // picture 8 to 15 wide is a single column, where the C code reads what another
 // scale left in its buffer.
 
-static int fill(VmafPicture *pic, unsigned size, unsigned seed)
+static int fill(VmafPicture *pic, unsigned size, unsigned bpc, unsigned seed)
 {
-    if (vmaf_picture_alloc(pic, VMAF_PIX_FMT_YUV400P, 8, size, size)) return -1;
+    if (vmaf_picture_alloc(pic, VMAF_PIX_FMT_YUV400P, bpc, size, size)) return -1;
     uint8_t *row = pic->data[0];
     uint32_t state = seed;
     for (unsigned i = 0; i < size; i++, row += pic->stride[0]) {
         for (unsigned j = 0; j < size; j++) {
             state = state * 1664525u + 1013904223u;
-            row[j] = (uint8_t)(64 + ((i * 5 + j * 3) & 63) + (state >> 26));
+            const unsigned sample = 64 + ((i * 5 + j * 3) & 63) + (state >> 26);
+            if (bpc == 8) row[j] = (uint8_t)sample;
+            else ((uint16_t *)row)[j] = (uint16_t)(sample << (bpc - 8) | state >> (40 - bpc));
         }
     }
     return 0;
 }
 
-static int vif(unsigned size, uint64_t cpumask, double score[4])
+static int vif(unsigned size, unsigned bpc, uint64_t cpumask, double score[4])
 {
     VmafConfiguration cfg = { .log_level = VMAF_LOG_LEVEL_NONE, .cpumask = cpumask };
     VmafContext *vmaf;
@@ -48,8 +50,8 @@ static int vif(unsigned size, uint64_t cpumask, double score[4])
     int err = vmaf_init(&vmaf, cfg);
     if (err) return err;
     err = vmaf_use_feature(vmaf, "vif", NULL);
-    err |= fill(&ref, size, 1);
-    err |= fill(&dist, size, 2);
+    err |= fill(&ref, size, bpc, 1);
+    err |= fill(&dist, size, bpc, 2);
     err |= vmaf_read_pictures(vmaf, &ref, &dist, 0);
     err |= vmaf_read_pictures(vmaf, NULL, NULL, 0);
     for (unsigned scale = 0; scale < 4; scale++) {
@@ -63,12 +65,15 @@ static int vif(unsigned size, uint64_t cpumask, double score[4])
 
 static char *test_vif_narrow_widths()
 {
+    static const unsigned bpcs[] = { 8, 10, 12, 16 };
     for (unsigned size = 8; size <= 40; size++) {
-        double simd[4], plain[4];
-        mu_assert("VIF failed", !vif(size, 0, simd));
-        mu_assert("VIF without SIMD failed", !vif(size, (uint64_t)-1, plain));
-        for (unsigned scale = 0; scale < 4; scale++)
-            mu_assert("VIF with NEON differs from plain C", simd[scale] == plain[scale]);
+        for (unsigned b = 0; b < 4; b++) {
+            double simd[4], plain[4];
+            mu_assert("VIF failed", !vif(size, bpcs[b], 0, simd));
+            mu_assert("VIF without SIMD failed", !vif(size, bpcs[b], (uint64_t)-1, plain));
+            for (unsigned scale = 0; scale < 4; scale++)
+                mu_assert("VIF with NEON differs from plain C", simd[scale] == plain[scale]);
+        }
     }
     return NULL;
 }
