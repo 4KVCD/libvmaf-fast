@@ -402,13 +402,15 @@ if is_asm_enabled
         x86_avx512_sources = [
             feature_src_dir + 'x86/motion_avx512.c',
             feature_src_dir + 'x86/adm_avx512.c',
+            feature_src_dir + 'x86/ciede_avx512.c',
             feature_src_dir + 'x86/speed_avx512.c',
         ]
 
         if cc.get_id() == 'msvc'
             avx512_cflags = ['/arch:AVX512']
         else
-            avx512_cflags = ['-mavx512f', '-mavx512dq', '-mavx512bw', '-mavx512cd', '-mavx512vl']
+            # -ffp-contract=off: as for AVX2 above
+            avx512_cflags = ['-mavx512f', '-mavx512dq', '-mavx512bw', '-mavx512cd', '-mavx512vl', '-ffp-contract=off']
         endif
         x86_avx512_static_lib = static_library(
             'x86_avx512',
@@ -429,8 +431,7 @@ if is_asm_enabled
         if cc.get_id() == 'msvc'
             avx512icl_cflags = avx512_cflags
         else
-            # -ffp-contract=off: as for AVX2 above
-            avx512icl_cflags = avx512_cflags + ['-mavx512vnni', '-ffp-contract=off']
+            avx512icl_cflags = avx512_cflags + ['-mavx512vnni']
         endif
         x86_avx512icl_static_lib = static_library(
             'x86_avx512icl',

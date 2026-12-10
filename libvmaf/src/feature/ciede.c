@@ -56,6 +56,9 @@ SOFTWARE.
 #include "opt.h"
 #if ARCH_X86
 #include "x86/ciede_avx2.h"
+#if HAVE_AVX512
+#include "x86/ciede_avx512.h"
+#endif
 #elif ARCH_AARCH64
 #include "arm64/ciede_neon.h"
 #endif
@@ -103,9 +106,9 @@ typedef struct CiedeState {
     // half as wide if `halved`; NULL where the CPU has no SIMD for it
     unsigned (*pack_differing_simd)(uint16_t *const packed[6], const uint8_t *const row[6], unsigned w,
                                     unsigned bpc, int halved);
-    // dE00 of a row's whole fours of pixels where the CPU has SIMD
-    // (x86/ciede_avx2.c, arm64/ciede_neon.c), else NULL; the scalar
-    // ciede2000 does the rest. Both have room for whole batches.
+    // dE00 of a row's n pixels, filled up to a whole eight, where the CPU has SIMD
+    // (x86/ciede_avx2.c, x86/ciede_avx512.c, arm64/ciede_neon.c), else NULL:
+    // the scalar ciede2000. Both have room for whole batches.
     void (*ciede2000_simd)(const float *const lab[6], unsigned n, float k25_7, float *de00);
 } CiedeState;
 
@@ -182,6 +185,12 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         s->ciede2000_simd = ciede2000_avx2;
         s->pack_differing_simd = ciede_pack_differing_avx2;
     }
+#if HAVE_AVX512
+    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX512) {
+        s->lab_colors = lab_colors_avx512;
+        s->ciede2000_simd = ciede2000_avx512;
+    }
+#endif
 #elif ARCH_AARCH64
     if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) {
         s->lab_colors = lab_colors_neon;
@@ -568,10 +577,10 @@ static double add_de00(double sum, const CiedeState *s, const VmafPicture *ref, 
     if (!n)
         return sum;
 
-    // SIMD's last four filled up with its last pixel, whose copies' dE00 are not
+    // SIMD's last eight filled up with its last pixel, whose copies' dE00 are not
     // added
     unsigned filled = n;
-    for (; filled & 3; filled++)
+    for (; filled & 7; filled++)
         for (unsigned k = 0; k < 6; k++)
             s->row_yuv[k][filled] = s->row_yuv[k][n - 1];
     lab_colors_of_row(s, s->row_yuv, filled, ref->bpc, s->row_lab);

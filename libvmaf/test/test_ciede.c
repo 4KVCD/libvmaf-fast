@@ -81,13 +81,13 @@ static unsigned next_random(unsigned *seed)
     return *seed >> 8;
 }
 
-/* libvmaf-fast: the SIMD dE00 (x86/ciede_avx2.c or arm64/ciede_neon.c, where
- * the CPU has AVX2 or NEON) is the scalar one but for rare last-bit
- * differences of its own atan2, sin, cos, exp and powers: colours near each
- * other (a lossy video's error), far apart, next to grey, greys and identical
- * pairs, 10-bit. An identical pair's is exactly 0 in both: extract() leaves those
- * pixels out. */
-static char *test_simd_matches_scalar()
+/* libvmaf-fast: the SIMD dE00 (x86/ciede_avx2.c, x86/ciede_avx512.c or
+ * arm64/ciede_neon.c, where the CPU has AVX2, AVX-512 or NEON) is the scalar one
+ * but for rare last-bit differences of its own atan2, sin, cos, exp and powers:
+ * colours near each other (a lossy video's error), far apart, next to grey, greys
+ * and identical pairs, 10-bit. An identical pair's is exactly 0 in both: extract()
+ * leaves those pixels out. AVX2 and AVX-512 give the same floats. */
+static char *check_simd_matches_scalar()
 {
     CiedeState s = { 0 };
     VmafFeatureExtractor fex = { .priv = &s };
@@ -132,6 +132,13 @@ static char *test_simd_matches_scalar()
                   fabsf(de00 - s.row_de00[i]) <= fabsf(nextafterf(de00, 2 * de00) - de00));
     }
     mu_assert("more than a few SIMD dE00 values differ from the scalar ones", differ <= 4);
+#if ARCH_X86
+    float *avx2 = malloc(N * sizeof(*avx2));
+    mu_assert("no memory", avx2);
+    ciede2000_avx2((const float *const *)s.row_lab, N, powf(25., 7), avx2);
+    mu_assert("the dE00 is not ciede2000_avx2's", !memcmp(avx2, s.row_de00, N * sizeof(*avx2)));
+    free(avx2);
+#endif
     close(&fex);
     return NULL;
 }
@@ -140,7 +147,7 @@ static char *test_simd_matches_scalar()
  * doubt with a NaN, which is rare (check_ciede_colors.c compares all colours of
  * a bit depth). Every number of colours at a time; the first five bring the
  * ends of each channel's range. */
-static char *test_lab_colors()
+static char *check_lab_colors()
 {
     static const unsigned depths[] = { 8, 10, 12, 16 };
     CiedeState s = { 0 };
@@ -209,15 +216,6 @@ static char *check_lab_colors_of_row()
     return NULL;
 }
 
-static char *test_lab_colors_of_row()
-{
-    char *error = check_lab_colors_of_row();
-    vmaf_set_cpu_flags_mask(0);
-    if (!error) error = check_lab_colors_of_row();
-    vmaf_set_cpu_flags_mask(~0u);
-    return error;
-}
-
 /* libvmaf-fast: a picture of odd size (29x5: SIMD eights and fours, their scalar
  * remainder) scores the mean of the scalar dE00 of every pixel; with 4:2:0
  * (chroma 14x2) the last row and column read the last chroma row and column.
@@ -274,7 +272,7 @@ static char *check_odd_size(enum VmafPixelFormat pix_fmt, unsigned bpc)
     return NULL;
 }
 
-static char *test_extract_odd_size()
+static char *check_odd_sizes()
 {
     for (unsigned bpc = 8; bpc <= 10; bpc += 2) {
         char *error = check_odd_size(VMAF_PIX_FMT_YUV420P, bpc);
@@ -283,6 +281,28 @@ static char *test_extract_odd_size()
     }
     return NULL;
 }
+
+/* With the CPU's best SIMD, on x86 without AVX-512 too, and in plain C */
+static char *with_each_simd(char *(*check)())
+{
+#if ARCH_X86
+    const unsigned masks[] = { ~0u, ~(VMAF_X86_CPU_FLAG_AVX512 | VMAF_X86_CPU_FLAG_AVX512ICL), 0 };
+#else
+    const unsigned masks[] = { ~0u, 0 };
+#endif
+    char *error = NULL;
+    for (unsigned m = 0; !error && m < sizeof(masks) / sizeof(masks[0]); m++) {
+        vmaf_set_cpu_flags_mask(masks[m]);
+        error = check();
+    }
+    vmaf_set_cpu_flags_mask(~0u);
+    return error;
+}
+
+static char *test_simd_matches_scalar() { return with_each_simd(check_simd_matches_scalar); }
+static char *test_lab_colors() { return with_each_simd(check_lab_colors); }
+static char *test_lab_colors_of_row() { return with_each_simd(check_lab_colors_of_row); }
+static char *test_extract_odd_size() { return with_each_simd(check_odd_sizes); }
 
 char *run_tests()
 {
