@@ -889,6 +889,122 @@ static char *test_speed_chroma_init_rejects_144p() {
     return NULL;
 }
 
+// The solver takes several columns at once, and the rest one by one: every
+// column must come out as it does alone.
+static char *test_solver_columns_are_independent()
+{
+    enum { SIZE = 25, MAX_COLS = 17 };
+    static float a[SIZE * SIZE], b[SIZE * MAX_COLS], x[SIZE * MAX_COLS];
+    static float b_one[SIZE], x_one[SIZE];
+    static float tmp[5 * SIZE * SIZE + SIZE * MAX_COLS];
+    uint32_t state = 123456789;
+    for (int i = 0; i < SIZE; i++) {
+        for (int j = 0; j <= i; j++) {
+            state = state * 1664525u + 1013904223u;
+            a[i * SIZE + j] = a[j * SIZE + i] = (state >> 16) / 65536.f + (i == j) * 9;
+        }
+    }
+    for (int cols = 1; cols <= MAX_COLS; cols++) {
+        for (int i = 0; i < SIZE * cols; i++) {
+            state = state * 1664525u + 1013904223u;
+            b[i] = ((int) (state >> 16) - 32768) / 257.f;
+        }
+        mu_assert("solver failed", !solve_linear_system(a, SIZE, b, cols, x, tmp));
+        for (int j = 0; j < cols; j++) {
+            for (int i = 0; i < SIZE; i++)
+                b_one[i] = b[i * cols + j];
+            mu_assert("solver failed on one column",
+                      !solve_linear_system(a, SIZE, b_one, 1, x_one, tmp));
+            for (int i = 0; i < SIZE; i++) {
+                mu_assert("a column depends on those beside it",
+                          x[i * cols + j] == x_one[i]);
+            }
+        }
+    }
+    return NULL;
+}
+
+#if defined(__aarch64__) && defined(__clang__)
+static uint64_t hash_values(uint64_t hash, const void *x, size_t size)
+{
+    const unsigned char *byte = x;
+    for (size_t i = 0; i < size; i++)
+        hash = (hash ^ byte[i]) * 1099511628211u;
+    return hash;
+}
+
+static uint64_t hash_covariances(uint64_t hash, compute_cov_kernel_fn kernel,
+                                 const float *data, size_t stride_px)
+{
+    for (size_t width = 1; width < 40; width++) {
+        const double sum = kernel(data, data + 2 * stride_px + 3, stride_px, 20,
+                                  width, 1.3, -2.7);
+        hash = hash_values(hash, &sum, sizeof(sum));
+    }
+    return hash;
+}
+
+// Another compiler, or other flags, must not change a bit (see mul_add.h).
+// The entropies and the score are left out: their log2() is the system's.
+static char *test_speed_values_are_fixed()
+{
+    enum { W = 90, H = 55, SRC_W = 130, SRC_H = 71, FILTER = 9 };
+    static const float filter[FILTER] = {
+        0.02f, 0.06f, 0.11f, 0.19f, 0.24f, 0.19f, 0.11f, 0.06f, 0.02f,
+    };
+    static float src[SRC_H * SRC_W], scaled[H * W], small[(SRC_H / 16) * (SRC_W / 16)];
+    static float tmp[SRC_W], dxa[W];
+    static int x1a[W], x2a[W];
+    uint32_t state = 123456789;
+    for (size_t i = 0; i < SRC_H * SRC_W; i++) {
+        state = state * 1664525u + 1013904223u;
+        src[i] = ((int) (state >> 16) - 32768) / 257.f;
+    }
+    uint64_t hash = 14695981039346656037u;
+    vmaf_init_cpu(); // as users run it, with NEON
+
+    vif_scale_frame_bilinear_precompute_columns_s(SRC_W, W, x1a, x2a, dxa);
+    vif_scale_frame_bilinear_precomputed_s(src, scaled, SRC_W, SRC_H, SRC_W, W, H, W,
+                                           x1a, x2a, dxa);
+    hash = hash_values(hash, scaled, sizeof(scaled));
+    mu_assert("the bilinear prescale's values changed", hash == 0xb2adfc1e93a0ce83u);
+
+    vif_filter1d_dec16_s(filter, src, small, tmp, SRC_W, SRC_H, SRC_W * sizeof(float),
+                         SRC_W / 16 * sizeof(float), FILTER);
+    hash = hash_values(hash, small, sizeof(small));
+    mu_assert("the decimating filter's values changed", hash == 0x106e25e36b1d4c3bu);
+
+    hash = hash_covariances(hash, compute_cov_kernel_scalar, src, SRC_W);
+    mu_assert("the C covariances changed", hash == 0xcacecafdd4137908u);
+#if ARCH_AARCH64
+    mu_assert("the NEON covariances changed",
+              hash_covariances(0, compute_cov_kernel_neon, src, SRC_W) == 0xf0675bf21524adacu);
+#endif
+
+    SpeedOptions opt = {
+        .speed_kernelscale = 1.0,
+        .speed_prescale = 1.0,
+        .speed_prescale_method = "nearest",
+        .speed_sigma_nn = 0.29,
+        .speed_nn_floor = 0.0,
+    };
+    SpeedState s = { 0 };
+    mu_assert("speed_init() failed", speed_init(&s, &opt, W * 16, H * 16) == 0);
+    s.float_stride = W * sizeof(float);
+    mu_assert("est_params() failed",
+              est_params(&s, scaled, 0.29, &s.ref_results) == 0);
+    hash = hash_values(hash, s.buffers.eigenvalues,
+                       s.dimensions.elements_in_block * sizeof(float));
+    mu_assert("the eigenvalues changed", hash == 0xcd500ce2187781d4u);
+    hash = hash_values(hash, s.ref_results.variances,
+                       s.dimensions.num_blocks * sizeof(float));
+    mu_assert("the variances changed", hash == 0xd043ede2fd0c4d32u);
+    speed_close(&s);
+
+    return NULL;
+}
+#endif
+
 char *run_tests()
 {
     mu_run_test(test_est_params_13x9);
@@ -900,6 +1016,10 @@ char *run_tests()
     mu_run_test(test_get_speed_score);
     mu_run_test(test_speed_init_rejects_frame_below_one_block);
     mu_run_test(test_speed_chroma_init_rejects_144p);
+    mu_run_test(test_solver_columns_are_independent);
+#if defined(__aarch64__) && defined(__clang__)
+    mu_run_test(test_speed_values_are_fixed);
+#endif
 
     return NULL;
 }
