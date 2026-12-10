@@ -21,14 +21,10 @@
 
 #include "feature/integer_vif.h"
 
-void vif_filter1d_8_avx2(VifBuffer buf, unsigned w, unsigned h);
-
 void vif_subsample_rd_8_avx2(VifBuffer buf, unsigned w, unsigned h);
 
 void vif_subsample_rd_16_avx2(VifBuffer buf, unsigned w, unsigned h, int scale,
                              int bpc);
-
-void vif_filter1d_16_avx2(VifBuffer buf, unsigned w, unsigned h, int scale, int bpc);
 
 void vif_statistic_8_avx2(struct VifPublicState *s, float *num, float *den, unsigned w, unsigned h);
 
@@ -38,5 +34,8 @@ void vif_statistic_16_avx2(struct VifPublicState *s, float *num, float *den, uns
 void vif_statistic_8_two_limits_avx2(struct VifPublicState *s, const double gain_limits[2], float num[2], float *den, unsigned w, unsigned h);
 
 void vif_statistic_16_two_limits_avx2(struct VifPublicState *s, const double gain_limits[2], float num[2], float *den, unsigned w, unsigned h, int bpc, int scale);
+
+/* The statistic's log2_32 of numbers from 2^17 to 2^31 - 1, n a multiple of 8; for checkasm */
+void vif_log2_avx2(uint32_t *dst, const uint32_t *x, unsigned n);
 
 #endif /* X86_AVX2_VIF_H_ */

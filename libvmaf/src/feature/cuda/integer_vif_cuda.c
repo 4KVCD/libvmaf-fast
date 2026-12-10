@@ -35,9 +35,6 @@
 
 #if ARCH_X86
 #include "x86/vif_avx2.h"
-#if HAVE_AVX512
-#include "x86/vif_avx512.h"
-#endif
 #endif
 
 typedef struct VifStateCuda {

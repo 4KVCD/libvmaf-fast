@@ -36,7 +36,7 @@ checkasm = executable('checkasm',
     checkasm_sources,
     include_directories : [libvmaf_inc, include_directories('../../src/')],
     dependencies : [checkasm_dependency, math_lib, stdatomic_dependency,
-                    thread_lib, cuda_dependency],
+                    thread_lib, cuda_dependency, builtin_clz_dependency],
     objects : [
       common_cuda_objects,
       platform_specific_cpu_objects,

@@ -16,523 +16,146 @@
  *
  */
 
-#include "stdio.h"
+/*
+ * VIF's downsampling, equal to subsample_rd_8 and subsample_rd_16 (integer_vif.c)
+ * to the last bit. Both pictures are filtered with 9, 5 or 3 taps, down and then
+ * across, and every second row and column is kept: the others are not worked out.
+ *
+ * Every multiplication is a vpmaddwd: two taps of 16 bits at once, added up in 32.
+ * Samples are made signed for it by taking 32768 off them. The taps add up to
+ * 65536, so a sum is then 32768 * 65536 = 2^31 too low, which is put right in it.
+ */
+
 #include <immintrin.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include "feature/integer_vif.h"
+
 #include "feature/common/macros.h"
+#include "feature/integer_vif.h"
+#include "vif_avx2.h"
 
-static FORCE_INLINE void
-pad_top_and_bottom(VifBuffer buf, unsigned h, int fwidth)
+#define MAX_TAPS 9
+#define MAX_PAIRS ((MAX_TAPS + 1) / 2)
+
+void pad_top_and_bottom(VifBuffer buf, unsigned h, int fwidth);  /* integer_vif.c */
+
+/* 16 samples of 1 or 2 bytes, less 32768 */
+static FORCE_INLINE __m256i load_centred(const uint8_t *src, int bytes)
 {
-    const unsigned fwidth_half = fwidth / 2;
-    unsigned char *ref = buf.ref;
-    unsigned char *dis = buf.dis;
-    for (unsigned i = 1; i <= fwidth_half; ++i) {
-        size_t offset = buf.stride * i;
-        memcpy(ref - offset, ref + offset, buf.stride);
-        memcpy(dis - offset, dis + offset, buf.stride);
-        memcpy(ref + buf.stride * (h - 1) + buf.stride * i,
-            ref + buf.stride * (h - 1) - buf.stride * i,
-            buf.stride);
-        memcpy(dis + buf.stride * (h - 1) + buf.stride * i,
-            dis + buf.stride * (h - 1) - buf.stride * i,
-            buf.stride);
-    }
+    const __m256i x = bytes == 1 ? _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) src))
+                                 : _mm256_loadu_si256((const __m256i *) src);
+    return _mm256_xor_si256(x, _mm256_set1_epi16(INT16_MIN));
 }
 
-static FORCE_INLINE void
-copy_and_pad(VifBuffer buf, unsigned w, unsigned h, int scale)
+/*
+ * The row at `src` filtered down: (sum(taps * x) + round) >> shift, less 32768.
+ * The rows as far above and below have the same tap. The middle one counts as two
+ * rows with half its tap: the whole is too much for 16 signed bits in a filter
+ * with 3 taps. All middle taps are even.
+ */
+static FORCE_INLINE void filter_down(int16_t *dst, const uint8_t *src, ptrdiff_t stride, int bytes, unsigned w,
+                                     const uint16_t *taps, int n_taps, int shift)
 {
-    uint16_t *ref = buf.ref;
-    uint16_t *dis = buf.dis;
-    const ptrdiff_t stride = buf.stride / sizeof(uint16_t);
-    const ptrdiff_t mu_stride = buf.stride_16 / sizeof(uint16_t);
+    const int half = n_taps / 2;
+    const __m256i sign = _mm256_set1_epi16(INT16_MIN);
+    const __m256i undo_and_round = _mm256_set1_epi32(INT32_MIN + (1 << (shift - 1)));
+    const __m128i count = _mm_cvtsi32_si128(shift);
+    const __m256i low_half = _mm256_set1_epi32(0xffff);
+    __m256i f[MAX_PAIRS];
+    for (int t = 0; t <= half; t++) f[t] = _mm256_set1_epi16(t < half ? taps[t] : taps[t] / 2);
 
-    for (unsigned i = 0; i < h / 2; ++i) {
-        for (unsigned j = 0; j < w / 2; ++j) {
-            ref[i * stride + j] = buf.mu1[i * mu_stride + j];
-            dis[i * stride + j] = buf.mu2[i * mu_stride + j];
+    for (unsigned j = 0; j < w; j += 16) {
+        __m256i lo = undo_and_round, hi = undo_and_round;
+        for (int t = 0; t <= half; t++) {
+            const uint8_t *at = src + (ptrdiff_t) j * bytes;
+            const __m256i above = load_centred(at - (half - t) * stride, bytes);
+            const __m256i below = load_centred(at + (half - t) * stride, bytes);
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(above, below), f[t]));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(above, below), f[t]));
         }
+        /* More than 16 bits come only from samples above the picture's bit depth: cut, as in C */
+        lo = _mm256_and_si256(_mm256_srl_epi32(lo, count), low_half);
+        hi = _mm256_and_si256(_mm256_srl_epi32(hi, count), low_half);
+        const __m256i x = _mm256_packus_epi32(lo, hi);
+        _mm256_storeu_si256((__m256i *) (dst + j), _mm256_xor_si256(x, sign));
     }
-    pad_top_and_bottom(buf, h / 2, vif_filter1d_width[scale]);
 }
 
-// multiply r0 * f and store in 32-bit accumulators (shuffled 0 1 2 3 8 9 10 11 / 4 5 6 7 12 13 14 15)
-#define multiply2(acc_left, acc_right, r0, f) \
-{ \
-__m256i zero = _mm256_setzero_si256(); \
-acc_left = _mm256_madd_epi16(_mm256_unpacklo_epi16(r0, zero), f); \
-acc_right = _mm256_madd_epi16(_mm256_unpackhi_epi16(r0, zero), f); \
+/* Two neighbouring taps in each element */
+static FORCE_INLINE void pair_up_taps(__m256i f[MAX_PAIRS], const uint16_t *taps, int n_taps)
+{
+    if (n_taps == 3) {  /* the middle one in halves: in both pairs */
+        f[0] = _mm256_set1_epi32(taps[0] | (taps[1] / 2) << 16);
+        f[1] = _mm256_set1_epi32((taps[1] / 2) | taps[2] << 16);
+        return;
+    }
+    for (int k = 0; k < (n_taps + 1) / 2; k++)  /* the table has a 0 after the last tap */
+        f[k] = _mm256_set1_epi32(taps[2 * k] | taps[2 * k + 1] << 16);
 }
 
-// multiply r0 * f and r1 * f and store in 32-bit accumulators (shuffled 0 1 2 3 8 9 10 11 / 4 5 6 7 12 13 14 15)
-#define multiply2_and_accumulate(acc_left, acc_right, r0, r1, f) \
-  acc_left = _mm256_add_epi32(acc_left, _mm256_madd_epi16(_mm256_unpacklo_epi16(r0, r1), f)); \
-  acc_right = _mm256_add_epi32(acc_right, _mm256_madd_epi16(_mm256_unpackhi_epi16(r0, r1), f));
-
-
-void vif_subsample_rd_8_avx2(VifBuffer buf, unsigned w, unsigned h) {
-    const unsigned fwidth = vif_filter1d_width[1];
-    const uint16_t *vif_filt_s1 = vif_filter1d_table[1];
-    const uint8_t *ref = (uint8_t *)buf.ref;
-    const uint8_t *dis = (uint8_t *)buf.dis;
-    const ptrdiff_t stride = buf.stride_16 / sizeof(uint16_t);
-    __m256i addnum = _mm256_set1_epi32(32768);
-    __m256i mask1 = _mm256_set_epi32(6, 4, 2, 0, 6, 4, 2, 0);
-    __m256i x = _mm256_set1_epi32(128);
-    int fwidth_half = fwidth >> 1;
-
-    __m256i fcoeff0 = _mm256_set1_epi16(vif_filt_s1[0]);
-    __m256i fcoeff1 = _mm256_set1_epi16(vif_filt_s1[1]);
-    __m256i fcoeff2 = _mm256_set1_epi16(vif_filt_s1[2]);
-    __m256i fcoeff3 = _mm256_set1_epi16(vif_filt_s1[3]);
-    __m256i fcoeff4 = _mm256_set1_epi16(vif_filt_s1[4]);
-
-    for (unsigned i = 0; i < h / 2; i ++) {
-        // VERTICAL
-        unsigned n = w >> 4;
-        for (unsigned j = 0; j < n << 4; j = j + 16) {
-            int ii = i * 2 - fwidth_half;
-            int ii_check = ii;
-            __m256i accum_mu1_lo, accum_mu1_hi;
-            __m256i accum_mu2_lo, accum_mu2_hi;
-            __m256i g0, g1, g2, g3, g4, g5, g6, g7, g8;
-            __m256i s0, s1, s2, s3, s4, s5, s6, s7, s8;
-
-            g0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(ref + (buf.stride * ii_check) + j)));
-            g1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(ref + buf.stride * (ii_check + 1) + j)));
-            g2 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(ref + buf.stride * (ii_check + 2) + j)));
-            g3 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(ref + buf.stride * (ii_check + 3) + j)));
-            g4 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(ref + buf.stride * (ii_check + 4) + j)));
-            g5 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(ref + buf.stride * (ii_check + 5) + j)));
-            g6 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(ref + buf.stride * (ii_check + 6) + j)));
-            g7 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(ref + buf.stride * (ii_check + 7) + j)));
-            g8 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(ref + buf.stride * (ii_check + 8) + j)));
-
-            s0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(dis + (buf.stride * ii_check) + j)));
-            s1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(dis + buf.stride * (ii_check + 1) + j)));
-            s2 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(dis + buf.stride * (ii_check + 2) + j)));
-            s3 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(dis + buf.stride * (ii_check + 3) + j)));
-            s4 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(dis + buf.stride * (ii_check + 4) + j)));
-            s5 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(dis + buf.stride * (ii_check + 5) + j)));
-            s6 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(dis + buf.stride * (ii_check + 6) + j)));
-            s7 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(dis + buf.stride * (ii_check + 7) + j)));
-            s8 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                (__m128i *)(dis + buf.stride * (ii_check + 8) + j)));
-
-            multiply2(accum_mu2_lo, accum_mu2_hi, s4, fcoeff4);
-            multiply2_and_accumulate(accum_mu2_lo, accum_mu2_hi, s0, s8, fcoeff0);
-            multiply2_and_accumulate(accum_mu2_lo, accum_mu2_hi, s1, s7, fcoeff1);
-            multiply2_and_accumulate(accum_mu2_lo, accum_mu2_hi, s2, s6, fcoeff2);
-            multiply2_and_accumulate(accum_mu2_lo, accum_mu2_hi, s3, s5, fcoeff3);
-
-            multiply2(accum_mu1_lo, accum_mu1_hi, g4, fcoeff4);
-            multiply2_and_accumulate(accum_mu1_lo, accum_mu1_hi, g0, g8, fcoeff0);
-            multiply2_and_accumulate(accum_mu1_lo, accum_mu1_hi, g1, g7, fcoeff1);
-            multiply2_and_accumulate(accum_mu1_lo, accum_mu1_hi, g2, g6, fcoeff2);
-            multiply2_and_accumulate(accum_mu1_lo, accum_mu1_hi, g3, g5, fcoeff3);
-
-            __m256i accumu1_lo = _mm256_add_epi32(
-                x, _mm256_permute2x128_si256(accum_mu1_lo, accum_mu1_hi, 0x20));
-            __m256i accumu1_hi = _mm256_add_epi32(
-                x, _mm256_permute2x128_si256(accum_mu1_lo, accum_mu1_hi, 0x31));
-            __m256i accumu2_lo = _mm256_add_epi32(
-                x, _mm256_permute2x128_si256(accum_mu2_lo, accum_mu2_hi, 0x20));
-            __m256i accumu2_hi = _mm256_add_epi32(
-                x, _mm256_permute2x128_si256(accum_mu2_lo, accum_mu2_hi, 0x31));
-            accumu1_lo = _mm256_srli_epi32(accumu1_lo, 0x08);
-            accumu1_hi = _mm256_srli_epi32(accumu1_hi, 0x08);
-            accumu2_lo = _mm256_srli_epi32(accumu2_lo, 0x08);
-            accumu2_hi = _mm256_srli_epi32(accumu2_hi, 0x08);
-            _mm256_storeu_si256((__m256i *)(buf.tmp.ref_convol + j),
-                                accumu1_lo);
-            _mm256_storeu_si256((__m256i *)(buf.tmp.ref_convol + j + 8),
-                                accumu1_hi);
-            _mm256_storeu_si256((__m256i *)(buf.tmp.dis_convol + j),
-                                accumu2_lo);
-            _mm256_storeu_si256((__m256i *)(buf.tmp.dis_convol + j + 8),
-                                accumu2_hi);
-        }
-        for (unsigned j = n << 4; j < w; ++j) {
-            uint32_t accum_ref = 0;
-            uint32_t accum_dis = 0;
-            for (unsigned fi = 0; fi < fwidth; ++fi) {
-                int ii = i * 2 - fwidth_half;
-                int ii_check = ii + fi;
-                const uint16_t fcoeff = vif_filt_s1[fi];
-                const uint8_t *ref = (uint8_t *)buf.ref;
-                const uint8_t *dis = (uint8_t *)buf.dis;
-                accum_ref += fcoeff * (uint32_t)ref[ii_check * buf.stride + j];
-                accum_dis += fcoeff * (uint32_t)dis[ii_check * buf.stride + j];
-            }
-            buf.tmp.ref_convol[j] = (accum_ref + 128) >> 8;
-            buf.tmp.dis_convol[j] = (accum_dis + 128) >> 8;
-        }
-
-        PADDING_SQ_DATA_2(buf, w, fwidth_half);
-
-        // HORIZONTAL
-        n = w >> 3;
-        for (unsigned j = 0; j < n << 3; j = j + 8) {
-            int jj = j - fwidth_half;
-            int jj_check = jj;
-            __m256i accumrlo, accumdlo, accumrhi, accumdhi;
-            accumrlo = accumdlo = accumrhi = accumdhi = _mm256_setzero_si256();
-            __m256i refconvol0 = _mm256_loadu_si256((__m256i *)(buf.tmp.ref_convol + jj_check));
-            __m256i refconvol4 = _mm256_loadu_si256((__m256i*)(buf.tmp.ref_convol + jj_check + 4));
-            __m256i refconvol8 = _mm256_loadu_si256((__m256i*)(buf.tmp.ref_convol + jj_check + 8));
-            __m256i refconvol1 = _mm256_alignr_epi8(refconvol4, refconvol0, 4);
-            __m256i refconvol2 = _mm256_alignr_epi8(refconvol4, refconvol0, 8);
-            __m256i refconvol3 = _mm256_alignr_epi8(refconvol4, refconvol0, 12);
-            __m256i refconvol5 = _mm256_alignr_epi8(refconvol8, refconvol4, 4);
-            __m256i refconvol6 = _mm256_alignr_epi8(refconvol8, refconvol4, 8);
-            __m256i refconvol7 = _mm256_alignr_epi8(refconvol8, refconvol4, 12);
-
-            __m256i result2 = _mm256_mulhi_epu16(refconvol0, fcoeff0);
-            __m256i result2lo = _mm256_mullo_epi16(refconvol0, fcoeff0);
-            accumrlo = _mm256_add_epi32(
-                accumrlo, _mm256_unpacklo_epi16(result2lo, result2));
-            accumrhi = _mm256_add_epi32(
-                accumrhi, _mm256_unpackhi_epi16(result2lo, result2));
-            __m256i result3 = _mm256_mulhi_epu16(refconvol1, fcoeff1);
-            __m256i result3lo = _mm256_mullo_epi16(refconvol1, fcoeff1);
-            accumrlo = _mm256_add_epi32(
-                accumrlo, _mm256_unpacklo_epi16(result3lo, result3));
-            accumrhi = _mm256_add_epi32(
-                accumrhi, _mm256_unpackhi_epi16(result3lo, result3));
-            __m256i result4 = _mm256_mulhi_epu16(refconvol2, fcoeff2);
-            __m256i result4lo = _mm256_mullo_epi16(refconvol2, fcoeff2);
-            accumrlo = _mm256_add_epi32(
-                accumrlo, _mm256_unpacklo_epi16(result4lo, result4));
-            accumrhi = _mm256_add_epi32(
-                accumrhi, _mm256_unpackhi_epi16(result4lo, result4));
-            __m256i result5 = _mm256_mulhi_epu16(refconvol3, fcoeff3);
-            __m256i result5lo = _mm256_mullo_epi16(refconvol3, fcoeff3);
-            accumrlo = _mm256_add_epi32(
-                accumrlo, _mm256_unpacklo_epi16(result5lo, result5));
-            accumrhi = _mm256_add_epi32(
-                accumrhi, _mm256_unpackhi_epi16(result5lo, result5));
-            __m256i result6 = _mm256_mulhi_epu16(refconvol4, fcoeff4);
-            __m256i result6lo = _mm256_mullo_epi16(refconvol4, fcoeff4);
-            accumrlo = _mm256_add_epi32(
-                accumrlo, _mm256_unpacklo_epi16(result6lo, result6));
-            accumrhi = _mm256_add_epi32(
-                accumrhi, _mm256_unpackhi_epi16(result6lo, result6));
-            __m256i result7 = _mm256_mulhi_epu16(refconvol5, fcoeff3);
-            __m256i result7lo = _mm256_mullo_epi16(refconvol5, fcoeff3);
-            accumrlo = _mm256_add_epi32(
-                accumrlo, _mm256_unpacklo_epi16(result7lo, result7));
-            accumrhi = _mm256_add_epi32(
-                accumrhi, _mm256_unpackhi_epi16(result7lo, result7));
-            __m256i result8 = _mm256_mulhi_epu16(refconvol6, fcoeff2);
-            __m256i result8lo = _mm256_mullo_epi16(refconvol6, fcoeff2);
-            accumrlo = _mm256_add_epi32(
-                accumrlo, _mm256_unpacklo_epi16(result8lo, result8));
-            accumrhi = _mm256_add_epi32(
-                accumrhi, _mm256_unpackhi_epi16(result8lo, result8));
-            __m256i result9 = _mm256_mulhi_epu16(refconvol7, fcoeff1);
-            __m256i result9lo = _mm256_mullo_epi16(refconvol7, fcoeff1);
-            accumrlo = _mm256_add_epi32(
-                accumrlo, _mm256_unpacklo_epi16(result9lo, result9));
-            accumrhi = _mm256_add_epi32(
-                accumrhi, _mm256_unpackhi_epi16(result9lo, result9));
-            __m256i result10 = _mm256_mulhi_epu16(refconvol8, fcoeff0);
-            __m256i result10lo = _mm256_mullo_epi16(refconvol8, fcoeff0);
-            accumrlo = _mm256_add_epi32(
-                accumrlo, _mm256_unpacklo_epi16(result10lo, result10));
-            accumrhi = _mm256_add_epi32(
-                accumrhi, _mm256_unpackhi_epi16(result10lo, result10));
-
-            __m256i disconvol0 =_mm256_loadu_si256((__m256i *)(buf.tmp.dis_convol + jj_check));
-            __m256i disconvol4 = _mm256_loadu_si256((__m256i*)(buf.tmp.dis_convol + jj_check + 4));
-            __m256i disconvol8 = _mm256_loadu_si256((__m256i*)(buf.tmp.dis_convol + jj_check + 8));
-            __m256i disconvol1 = _mm256_alignr_epi8(disconvol4, disconvol0, 4);
-            __m256i disconvol2 = _mm256_alignr_epi8(disconvol4, disconvol0, 8);
-            __m256i disconvol3 = _mm256_alignr_epi8(disconvol4, disconvol0, 12);
-            __m256i disconvol5 = _mm256_alignr_epi8(disconvol8, disconvol4, 4);
-            __m256i disconvol6 = _mm256_alignr_epi8(disconvol8, disconvol4, 8);
-            __m256i disconvol7 = _mm256_alignr_epi8(disconvol8, disconvol4, 12);
-            result2 = _mm256_mulhi_epu16(disconvol0, fcoeff0);
-            result2lo = _mm256_mullo_epi16(disconvol0, fcoeff0);
-            accumdlo = _mm256_add_epi32(
-                accumdlo, _mm256_unpacklo_epi16(result2lo, result2));
-            accumdhi = _mm256_add_epi32(
-                accumdhi, _mm256_unpackhi_epi16(result2lo, result2));
-            result3 = _mm256_mulhi_epu16(disconvol1, fcoeff1);
-            result3lo = _mm256_mullo_epi16(disconvol1, fcoeff1);
-            accumdlo = _mm256_add_epi32(
-                accumdlo, _mm256_unpacklo_epi16(result3lo, result3));
-            accumdhi = _mm256_add_epi32(
-                accumdhi, _mm256_unpackhi_epi16(result3lo, result3));
-            result4 = _mm256_mulhi_epu16(disconvol2, fcoeff2);
-            result4lo = _mm256_mullo_epi16(disconvol2, fcoeff2);
-            accumdlo = _mm256_add_epi32(
-                accumdlo, _mm256_unpacklo_epi16(result4lo, result4));
-            accumdhi = _mm256_add_epi32(
-                accumdhi, _mm256_unpackhi_epi16(result4lo, result4));
-            result5 = _mm256_mulhi_epu16(disconvol3, fcoeff3);
-            result5lo = _mm256_mullo_epi16(disconvol3, fcoeff3);
-            accumdlo = _mm256_add_epi32(
-                accumdlo, _mm256_unpacklo_epi16(result5lo, result5));
-            accumdhi = _mm256_add_epi32(
-                accumdhi, _mm256_unpackhi_epi16(result5lo, result5));
-            result6 = _mm256_mulhi_epu16(disconvol4, fcoeff4);
-            result6lo = _mm256_mullo_epi16(disconvol4, fcoeff4);
-            accumdlo = _mm256_add_epi32(
-                accumdlo, _mm256_unpacklo_epi16(result6lo, result6));
-            accumdhi = _mm256_add_epi32(
-                accumdhi, _mm256_unpackhi_epi16(result6lo, result6));
-            result7 = _mm256_mulhi_epu16(disconvol5, fcoeff3);
-            result7lo = _mm256_mullo_epi16(disconvol5, fcoeff3);
-            accumdlo = _mm256_add_epi32(
-                accumdlo, _mm256_unpacklo_epi16(result7lo, result7));
-            accumdhi = _mm256_add_epi32(
-                accumdhi, _mm256_unpackhi_epi16(result7lo, result7));
-            result8 = _mm256_mulhi_epu16(disconvol6, fcoeff2);
-            result8lo = _mm256_mullo_epi16(disconvol6, fcoeff2);
-            accumdlo = _mm256_add_epi32(
-                accumdlo, _mm256_unpacklo_epi16(result8lo, result8));
-            accumdhi = _mm256_add_epi32(
-                accumdhi, _mm256_unpackhi_epi16(result8lo, result8));
-            result9 = _mm256_mulhi_epu16(disconvol7, fcoeff1);
-            result9lo = _mm256_mullo_epi16(disconvol7, fcoeff1);
-            accumdlo = _mm256_add_epi32(
-                accumdlo, _mm256_unpacklo_epi16(result9lo, result9));
-            accumdhi = _mm256_add_epi32(
-                accumdhi, _mm256_unpackhi_epi16(result9lo, result9));
-            result10 = _mm256_mulhi_epu16(disconvol8, fcoeff0);
-            result10lo = _mm256_mullo_epi16(disconvol8, fcoeff0);
-            accumdlo = _mm256_add_epi32(
-                accumdlo, _mm256_unpacklo_epi16(result10lo, result10));
-            accumdhi = _mm256_add_epi32(
-                accumdhi, _mm256_unpackhi_epi16(result10lo, result10));
-
-            accumdlo = _mm256_add_epi32(accumdlo, addnum);
-            accumdhi = _mm256_add_epi32(accumdhi, addnum);
-            accumrlo = _mm256_add_epi32(accumrlo, addnum);
-            accumrhi = _mm256_add_epi32(accumrhi, addnum);
-            accumdlo = _mm256_srli_epi32(accumdlo, 0x10);
-            accumdhi = _mm256_srli_epi32(accumdhi, 0x10);
-            accumrlo = _mm256_srli_epi32(accumrlo, 0x10);
-            accumrhi = _mm256_srli_epi32(accumrhi, 0x10);
-
-            __m256i result = _mm256_packus_epi32(accumdlo, accumdhi);
-            __m256i resultd = _mm256_packus_epi32(accumrlo, accumrhi);
-            resultd = _mm256_permutevar8x32_epi32(resultd, mask1);
-            result = _mm256_permutevar8x32_epi32(result, mask1);
-            resultd = _mm256_packus_epi32(resultd, resultd);
-            result = _mm256_packus_epi32(result, result);
-            _mm_storel_epi64((__m128i *)(buf.mu1 + i  * stride + (j >> 1)), _mm256_castsi256_si128(resultd));
-            _mm_storel_epi64((__m128i *)(buf.mu2 + i  * stride + (j >> 1)), _mm256_castsi256_si128(result));
-        }
-        for (unsigned j = n << 3; j < w; j += 2) {
-            uint32_t accum_ref = 0;
-            uint32_t accum_dis = 0;
-            int jj = j - fwidth_half;
-            int jj_check = jj;
-            for (unsigned fj = 0; fj < fwidth; ++fj, jj_check = jj + fj) {
-                const uint16_t fcoeff = vif_filt_s1[fj];
-                accum_ref += fcoeff * buf.tmp.ref_convol[jj_check];
-                accum_dis += fcoeff * buf.tmp.dis_convol[jj_check];
-            }
-            buf.mu1[i * stride + (j >> 1)] = (uint16_t)((accum_ref + 32768) >> 16);
-            buf.mu2[i * stride + (j >> 1)] = (uint16_t)((accum_dis + 32768) >> 16);
-        }
+/*
+ * (sum(taps * x) + 32768) >> 16 of 8 columns, every second one from `row` on. Each
+ * element covers two numbers of a row: those of two neighbouring taps.
+ */
+static FORCE_INLINE __m256i filter_across(const int16_t *row, const __m256i *f, int n_taps)
+{
+    const int16_t *src = row - n_taps / 2;
+    __m256i sum = _mm256_set1_epi32(INT32_MIN + 32768);
+    for (int k = 0; k < (n_taps + 1) / 2; k++) {
+        const int first = n_taps == 3 ? k : 2 * k;
+        const __m256i x = _mm256_loadu_si256((const __m256i *) (src + first));
+        sum = _mm256_add_epi32(sum, _mm256_madd_epi16(x, f[k]));
     }
-    copy_and_pad(buf, w, h, 0);
+    return _mm256_srli_epi32(sum, 16);
 }
 
-void vif_subsample_rd_16_avx2(VifBuffer buf, unsigned w, unsigned h, int scale,
-                             int bpc) {
-    const unsigned fwidth = vif_filter1d_width[scale + 1];
-    const uint16_t *vif_filt = vif_filter1d_table[scale + 1];
-    int32_t add_shift_round_VP, shift_VP;
-    int fwidth_half = fwidth >> 1;
-    const ptrdiff_t stride = buf.stride / sizeof(uint16_t);
-    const ptrdiff_t stride16 = buf.stride_16 / sizeof(uint16_t);
-    uint16_t *ref = buf.ref;
-    uint16_t *dis = buf.dis;
-    __m256i mask1 = _mm256_set_epi32(6, 4, 2, 0, 6, 4, 2, 0);
-
-    if (scale == 0) {
-        add_shift_round_VP = 1 << (bpc - 1);
-        shift_VP = bpc;
-    } else {
-        add_shift_round_VP = 32768;
-        shift_VP = 16;
-    }
+/* One picture, of `bytes` per sample, into the top left quarter of `out` */
+static FORCE_INLINE void subsample_picture(uint16_t *out, ptrdiff_t out_stride, int16_t *row, const uint8_t *src, ptrdiff_t stride,
+                                           int bytes, unsigned w, unsigned h, const uint16_t *taps, int n_taps, int shift)
+{
+    const int half = n_taps / 2;
+    __m256i f[MAX_PAIRS];
+    pair_up_taps(f, taps, n_taps);
 
     for (unsigned i = 0; i < h / 2; i++) {
-        // VERTICAL
-
-        unsigned n = w >> 4;
-        int ii = i * 2 - fwidth_half;
-        for (unsigned j = 0; j < n << 4; j = j + 16) {
-            int ii_check = ii;
-            __m256i accumr_lo, accumr_hi, accumd_lo, accumd_hi, rmul1, rmul2,
-                dmul1, dmul2;
-            accumr_lo = accumr_hi = accumd_lo = accumd_hi = rmul1 = rmul2 =
-                dmul1 = dmul2 = _mm256_setzero_si256();
-            for (unsigned fi = 0; fi < fwidth; ++fi, ii_check = ii + fi) {
-                __m256i f1 = _mm256_set1_epi16(vif_filt[fi]);
-                __m256i ref1 = _mm256_loadu_si256(
-                    (__m256i *)(ref + (ii_check * stride) + j));
-                __m256i dis1 = _mm256_loadu_si256(
-                    (__m256i *)(dis + (ii_check * stride) + j));
-                __m256i result2 = _mm256_mulhi_epu16(ref1, f1);
-                __m256i result2lo = _mm256_mullo_epi16(ref1, f1);
-                rmul1 = _mm256_unpacklo_epi16(result2lo, result2);
-                rmul2 = _mm256_unpackhi_epi16(result2lo, result2);
-                accumr_lo = _mm256_add_epi32(accumr_lo, rmul1);
-                accumr_hi = _mm256_add_epi32(accumr_hi, rmul2);
-
-                __m256i d0 = _mm256_mulhi_epu16(dis1, f1);
-                __m256i d0lo = _mm256_mullo_epi16(dis1, f1);
-                dmul1 = _mm256_unpacklo_epi16(d0lo, d0);
-                dmul2 = _mm256_unpackhi_epi16(d0lo, d0);
-                accumd_lo = _mm256_add_epi32(accumd_lo, dmul1);
-                accumd_hi = _mm256_add_epi32(accumd_hi, dmul2);
-            }
-            __m256i addnum = _mm256_set1_epi32(add_shift_round_VP);
-            accumr_lo = _mm256_add_epi32(accumr_lo, addnum);
-            accumr_hi = _mm256_add_epi32(accumr_hi, addnum);
-            accumr_lo = _mm256_srli_epi32(accumr_lo, shift_VP);
-            accumr_hi = _mm256_srli_epi32(accumr_hi, shift_VP);
-
-            __m256i accumu2_lo =
-                _mm256_permute2x128_si256(accumr_lo, accumr_hi, 0x20);
-            __m256i accumu2_hi =
-                _mm256_permute2x128_si256(accumr_lo, accumr_hi, 0x31);
-            _mm256_storeu_si256((__m256i *)(buf.tmp.ref_convol + j),
-                                accumu2_lo);
-            _mm256_storeu_si256((__m256i *)(buf.tmp.ref_convol + j + 8),
-                                accumu2_hi);
-
-            accumd_lo = _mm256_add_epi32(accumd_lo, addnum);
-            accumd_hi = _mm256_add_epi32(accumd_hi, addnum);
-            accumd_lo = _mm256_srli_epi32(accumd_lo, shift_VP);
-            accumd_hi = _mm256_srli_epi32(accumd_hi, shift_VP);
-            accumu2_lo = _mm256_permute2x128_si256(accumd_lo, accumd_hi, 0x20);
-            accumu2_hi = _mm256_permute2x128_si256(accumd_lo, accumd_hi, 0x31);
-            _mm256_storeu_si256((__m256i *)(buf.tmp.dis_convol + j),
-                                accumu2_lo);
-            _mm256_storeu_si256((__m256i *)(buf.tmp.dis_convol + j + 8),
-                                accumu2_hi);
+        filter_down(row, src + 2 * (ptrdiff_t) i * stride, stride, bytes, w, taps, n_taps, shift);
+        for (int k = 1; k <= half; k++) {  /* the columns before the first and after the last one: mirrored */
+            row[-k] = row[k];
+            row[(int) w - 1 + k] = row[(int) w - 1 - k];
         }
-
-        // VERTICAL
-        for (unsigned j = n << 4; j < w; ++j) {
-            uint32_t accum_ref = 0;
-            uint32_t accum_dis = 0;
-            int ii_check = ii;
-            for (unsigned fi = 0; fi < fwidth; ++fi, ii_check = ii + fi) {
-                const uint16_t fcoeff = vif_filt[fi];
-                accum_ref += fcoeff * ((uint32_t)ref[ii_check * stride + j]);
-                accum_dis += fcoeff * ((uint32_t)dis[ii_check * stride + j]);
-            }
-            buf.tmp.ref_convol[j] =
-                (uint16_t)((accum_ref + add_shift_round_VP) >> shift_VP);
-            buf.tmp.dis_convol[j] =
-                (uint16_t)((accum_dis + add_shift_round_VP) >> shift_VP);
-        }
-
-        PADDING_SQ_DATA_2(buf, w, fwidth_half);
-
-        // HORIZONTAL
-        n = w >> 3;
-        for (unsigned j = 0; j < n << 3; j = j + 8) {
-            int jj = j - fwidth_half;
-            int jj_check = jj;
-            __m256i accumrlo, accumdlo, accumrhi, accumdhi;
-            accumrlo = accumdlo = accumrhi = accumdhi = _mm256_setzero_si256();
-            for (unsigned fj = 0; fj < fwidth; ++fj, jj_check = jj + fj) {
-                __m256i refconvol = _mm256_loadu_si256(
-                    (__m256i *)(buf.tmp.ref_convol + jj_check));
-                __m256i fcoeff = _mm256_set1_epi16(vif_filt[fj]);
-                __m256i result2 = _mm256_mulhi_epu16(refconvol, fcoeff);
-                __m256i result2lo = _mm256_mullo_epi16(refconvol, fcoeff);
-                accumrlo = _mm256_add_epi32(
-                    accumrlo, _mm256_unpacklo_epi16(result2lo, result2));
-                accumrhi = _mm256_add_epi32(
-                    accumrhi, _mm256_unpackhi_epi16(result2lo, result2));
-                __m256i disconvol = _mm256_loadu_si256(
-                    (__m256i *)(buf.tmp.dis_convol + jj_check));
-                result2 = _mm256_mulhi_epu16(disconvol, fcoeff);
-                result2lo = _mm256_mullo_epi16(disconvol, fcoeff);
-                accumdlo = _mm256_add_epi32(
-                    accumdlo, _mm256_unpacklo_epi16(result2lo, result2));
-                accumdhi = _mm256_add_epi32(
-                    accumdhi, _mm256_unpackhi_epi16(result2lo, result2));
-            }
-
-            __m256i addnum = _mm256_set1_epi32(32768);
-            accumdlo = _mm256_add_epi32(accumdlo, addnum);
-            accumdhi = _mm256_add_epi32(accumdhi, addnum);
-            accumrlo = _mm256_add_epi32(accumrlo, addnum);
-            accumrhi = _mm256_add_epi32(accumrhi, addnum);
-            accumdlo = _mm256_srli_epi32(accumdlo, 0x10);
-            accumdhi = _mm256_srli_epi32(accumdhi, 0x10);
-            accumrlo = _mm256_srli_epi32(accumrlo, 0x10);
-            accumrhi = _mm256_srli_epi32(accumrhi, 0x10);
-
-            __m256i result = _mm256_packus_epi32(accumdlo, accumdhi);
-            __m256i resultd = _mm256_packus_epi32(accumrlo, accumrhi);
-            __m256i resulttmp = _mm256_srli_si256(resultd, 2);
-            resultd = _mm256_blend_epi16(resultd, resulttmp, 0xAA);
-            resultd = _mm256_permutevar8x32_epi32(resultd, mask1);
-            _mm_storeu_si128((__m128i *)(buf.mu1 + i * stride16 + j),
-                             _mm256_castsi256_si128(resultd));
-
-            resulttmp = _mm256_srli_si256(result, 2);
-            result = _mm256_blend_epi16(result, resulttmp, 0xAA);
-            result = _mm256_permutevar8x32_epi32(result, mask1);
-            _mm_storeu_si128((__m128i *)(buf.mu2 + i * stride16 + j),
-                             _mm256_castsi256_si128(result));
-        }
-
-        for (unsigned j = n << 3; j < w; ++j) {
-            uint32_t accum_ref = 0;
-            uint32_t accum_dis = 0;
-            int jj = j - fwidth_half;
-            int jj_check = jj;
-            for (unsigned fj = 0; fj < fwidth; ++fj, jj_check = jj + fj) {
-                const uint16_t fcoeff = vif_filt[fj];
-                accum_ref += fcoeff * ((uint32_t)buf.tmp.ref_convol[jj_check]);
-                accum_dis += fcoeff * ((uint32_t)buf.tmp.dis_convol[jj_check]);
-            }
-            buf.mu1[i * stride16 + j] = (uint16_t)((accum_ref + 32768) >> 16);
-            buf.mu2[i * stride16 + j] = (uint16_t)((accum_dis + 32768) >> 16);
+        for (unsigned j = 0; j < w; j += 32) {
+            const __m256i x = _mm256_packus_epi32(filter_across(row + j, f, n_taps), filter_across(row + j + 16, f, n_taps));
+            _mm256_storeu_si256((__m256i *) (out + i * out_stride + j / 2), _mm256_permute4x64_epi64(x, _MM_SHUFFLE(3, 1, 2, 0)));
         }
     }
+}
 
-    ref = buf.ref;
-    dis = buf.dis;
+/* n_taps and bytes are constants where this is called: the loops over the taps unroll */
+static FORCE_INLINE void subsample(VifBuffer buf, unsigned w, unsigned h, int scale, int bytes, int n_taps, int shift)
+{
+    const uint16_t *taps = vif_filter1d_table[scale + 1];
+    const ptrdiff_t out_stride = buf.stride_16 / (ptrdiff_t) sizeof(uint16_t);
+    subsample_picture(buf.mu1, out_stride, (int16_t *) buf.tmp.ref_convol, buf.ref, buf.stride, bytes, w, h, taps, n_taps, shift);
+    subsample_picture(buf.mu2, out_stride, (int16_t *) buf.tmp.ref_convol, buf.dis, buf.stride, bytes, w, h, taps, n_taps, shift);
 
-    for (unsigned i = 0; i < h / 2; ++i) {
-        for (unsigned j = 0; j < w / 2; ++j) {
-            ref[i * stride + j] = buf.mu1[i * stride16 + (j * 2)];
-            dis[i * stride + j] = buf.mu2[i * stride16 + (j * 2)];
-        }
+    for (unsigned i = 0; i < h / 2; i++) {
+        memcpy((char *) buf.ref + i * buf.stride, buf.mu1 + i * out_stride, w / 2 * sizeof(uint16_t));
+        memcpy((char *) buf.dis + i * buf.stride, buf.mu2 + i * out_stride, w / 2 * sizeof(uint16_t));
     }
     pad_top_and_bottom(buf, h / 2, vif_filter1d_width[scale]);
+}
+
+void vif_subsample_rd_8_avx2(VifBuffer buf, unsigned w, unsigned h)
+{
+    subsample(buf, w, h, 0, 1, 9, 8);
+}
+
+void vif_subsample_rd_16_avx2(VifBuffer buf, unsigned w, unsigned h, int scale, int bpc)
+{
+    switch (scale) {
+    case 0: subsample(buf, w, h, 0, 2, 9, bpc); break;
+    case 1: subsample(buf, w, h, 1, 2, 5, 16); break;
+    default: subsample(buf, w, h, 2, 2, 3, 16); break;
+    }
 }

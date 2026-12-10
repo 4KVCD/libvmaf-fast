@@ -71,13 +71,6 @@ typedef struct VifBuffer {
     ptrdiff_t stride_tmp;
 } VifBuffer;
 
-typedef struct VifResiduals {
-    int64_t accum_num_log;
-    int64_t accum_den_log;
-    int64_t accum_num_non_log;
-    int64_t accum_den_non_log;
-} VifResiduals;
-
 typedef struct VifPublicState {
     VifBuffer buf;
     uint16_t log2_table[65537];
@@ -128,14 +121,6 @@ void vif_buffer_free(VifBuffer *buf);
 void log_generate(uint16_t *log2_table);
 void subsample_rd_8(VifBuffer buf, unsigned w, unsigned h);
 void subsample_rd_16(VifBuffer buf, unsigned w, unsigned h, int scale, int bpc);
-
-/*
- * Compute vif residuals on a vertically filtered line 
- * This is a support method for block based vip_statistic_xxx method and is typically called
- * only when to is not a multiple of the block size, with from = (to / block_size) + block_size
- */
-VifResiduals vif_compute_line_residuals(VifPublicState *s, unsigned from,
-                                        unsigned to, int scale);
 
 static inline int32_t log2_32(const uint16_t *log2_table, uint32_t temp)
 {
