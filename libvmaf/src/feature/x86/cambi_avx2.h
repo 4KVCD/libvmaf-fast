@@ -35,6 +35,10 @@ void compute_mask_row_avx2(uint16_t *mask_row, const uint32_t *dp_bottom, const 
 
 void cambi_update_run_avx2(uint16_t *counts, int first, int last, int pad_size, int width, int sign);
 
+void cambi_update_histograms_avx2(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
+                                  int leaving, int entering, int width, ptrdiff_t stride, uint16_t pad_size,
+                                  uint16_t v_band_base, uint16_t v_band_size);
+
 void get_derivative_data_for_row_avx2(const uint16_t *image_data, uint16_t *derivative_buffer, int width, int height, int row, int stride);
 
 void calculate_c_values_row_avx2(

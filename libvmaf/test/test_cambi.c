@@ -436,6 +436,48 @@ static char *test_calculate_c_values()
     return NULL;
 }
 
+static unsigned run_random(unsigned *state)
+{
+    *state = *state * 1103515245u + 12345u;
+    return *state >> 8;
+}
+
+/* The AVX2 search for runs counts what plain C does, with every row of the
+ * windows: rows of runs of 1 to 40 columns, a third of them as in the first
+ * row, with masked columns and values on both sides of the band. */
+static char *test_update_histograms()
+{
+#if ARCH_X86
+    static const int widths[] = { 5, 16, 31, 48, 100, 127 };
+    enum { STRIDE = 128, BAND_BASE = 100, BAND_SIZE = 6, SIZE = 127 * BAND_SIZE + CAMBI_HISTOGRAM_SPARE };
+    uint16_t image[2 * STRIDE], mask[2 * STRIDE], expected[SIZE], counts[SIZE];
+    unsigned state = 1;
+    vmaf_init_cpu();
+    if (!(vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2)) return NULL;
+    for (int n = 0; n < 3000; n++) {
+        for (int row = 0; row < 2; row++) {
+            for (int j = 0; j < STRIDE;) {
+                const int end = MIN(j + 1 + (int)(run_random(&state) % 40), STRIDE);
+                const int value = BAND_BASE - 2 + run_random(&state) % (BAND_SIZE + 4);
+                const int masked = run_random(&state) % 4 == 0, as_above = row && run_random(&state) % 3 == 0;
+                for (; j < end; j++) {
+                    image[row * STRIDE + j] = as_above ? image[j] : value;
+                    mask[row * STRIDE + j] = as_above ? mask[j] : !masked;
+                }
+            }
+        }
+        const int width = widths[n % 6], pad_size = n % 4 ? 16 : 32;
+        const int leaving = n % 5 == 1 ? CAMBI_NO_ROW : 0, entering = n % 5 == 2 ? CAMBI_NO_ROW : 1;
+        for (int i = 0; i < SIZE; i++)
+            counts[i] = expected[i] = run_random(&state);
+        update_histograms(expected, image, mask, leaving, entering, width, STRIDE, pad_size, BAND_BASE, BAND_SIZE);
+        cambi_update_histograms_avx2(counts, image, mask, leaving, entering, width, STRIDE, pad_size, BAND_BASE, BAND_SIZE);
+        mu_assert("cambi_update_histograms_avx2 is not update_histograms", !memcmp(counts, expected, sizeof(counts)));
+    }
+#endif
+    return NULL;
+}
+
 static char *test_c_value_pixel()
 {
     uint16_t histogram[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
@@ -464,12 +506,6 @@ static char *test_c_value_pixel()
     c_value = c_value_pixel(histogram, value, diff_weights, diffs, num_diffs, tvi_thresholds, vlt_luma, 0, 10, 0, 1);
     mu_assert("c_value_all_diffs for value=2, weights=4,5", almost_equal(c_value, 0));
     return NULL;
-}
-
-static unsigned run_random(unsigned *state)
-{
-    *state = *state * 1103515245u + 12345u;
-    return *state >> 8;
 }
 
 /* A run's update is each of its columns counted alone in the windows that
@@ -1004,6 +1040,7 @@ char *run_tests()
     mu_run_test(test_calculate_c_values);
     mu_run_test(test_c_value_pixel);
     mu_run_test(test_update_run);
+    mu_run_test(test_update_histograms);
 
     mu_run_test(test_spatial_pooling);
     mu_run_test(test_quick_select);

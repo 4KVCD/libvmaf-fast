@@ -34,11 +34,13 @@
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
 #endif
 
-/* Adds a run of columns to (sign 1) or takes it from (sign -1) `counts`, the
- * histograms' row of the value that columns first to last hold: each column
- * counts in the windows up to pad_size columns away. A SIMD one may write back
- * up to CAMBI_HISTOGRAM_SPARE counts past the last one it changes. */
-typedef void (*VmafRunUpdater)(uint16_t *counts, int first, int last, int pad_size, int width, int sign);
+/* Moves the windows of the histograms down by a row: picture row `leaving`
+ * goes, `entering` comes (CAMBI_NO_ROW for none). A SIMD one may write back up
+ * to CAMBI_HISTOGRAM_SPARE counts past the last one it changes. */
+typedef void (*VmafHistogramUpdater)(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
+                                     int leaving, int entering, int width, ptrdiff_t stride,
+                                     uint16_t pad_size, uint16_t v_band_base, uint16_t v_band_size);
+enum { CAMBI_NO_ROW = -1 };
 #define CAMBI_HISTOGRAM_SPARE 15
 
 /* The c-values of a row (calculate_c_values_row or a SIMD version). A SIMD one
@@ -92,7 +94,32 @@ void cambi_c_values_pass(const VmafPicture *pic, const VmafPicture *mask_pic,
                          const uint16_t *tvi_for_diff, uint16_t vlt_luma,
                          const int *diff_weights, const int *all_diffs,
                          int width, int height, VmafCValuesRow row_fn,
-                         VmafRunUpdater update_run);
+                         VmafHistogramUpdater update_fn);
+
+/* Neighbouring columns with the same row in the histograms (CAMBI_NO_VALUE
+ * where they count nowhere: masked, or a value outside the band), from `first`
+ * on. */
+typedef struct CambiRun {
+    uint16_t row;
+    int first;
+} CambiRun;
+enum { CAMBI_NO_VALUE = 0xFFFF };
+
+/* Adds a run of columns to (sign 1) or takes it from (sign -1) `counts`, the
+ * histograms' row of their value: each column counts in the windows up to
+ * pad_size columns away. */
+typedef void (*VmafRunUpdater)(uint16_t *counts, int first, int last, int pad_size, int width, int sign);
+
+/* Column j, whose row is `row`: where that is not the run's, the run ended
+ * before j and is added to (sign 1) or taken from (sign -1) the histograms. */
+static FORCE_INLINE void cambi_continue_run(CambiRun *run, uint16_t row, int j, uint16_t *histograms,
+                                            int width, uint16_t pad_size, int sign, VmafRunUpdater update_run) {
+    if (row == run->row) return;
+    if (run->row != CAMBI_NO_VALUE)
+        update_run(&histograms[run->row * width], run->first, j - 1, pad_size, width, sign);
+    run->row = row;
+    run->first = j;
+}
 
 int set_contrast_arrays(const uint16_t num_diffs, uint16_t **diffs_to_consider,
                          int **diffs_weights, int **all_diffs);

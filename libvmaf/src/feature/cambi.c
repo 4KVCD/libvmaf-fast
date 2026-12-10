@@ -1208,68 +1208,48 @@ static void update_run(uint16_t *counts, int first, int last, int pad_size, int 
         counts[col] += sign * (reach_end - col);
 }
 
-/* A pixel's row in the histograms: its value's place in the band, or NO_VALUE
- * where it counts nowhere (masked, or a value outside the band). */
-enum { NO_VALUE = 0xFFFF };
+/* A pixel's row in the histograms: its value's place in the band, or
+ * CAMBI_NO_VALUE. */
 static FORCE_INLINE uint16_t histogram_row(uint16_t value, uint16_t mask, uint16_t v_band_base, uint16_t v_band_size) {
     const uint16_t band_value = value - v_band_base;
-    return mask && band_value < v_band_size ? band_value : NO_VALUE;
+    return mask && band_value < v_band_size ? band_value : CAMBI_NO_VALUE;
 }
 
-/* Neighbouring columns with the same row in the histograms, from `first` on */
-typedef struct Run {
-    uint16_t row;
-    int first;
-} Run;
-
-/* Column j, whose row is `row`: where that is not the run's, the run ended
- * before j and is added to (sign 1) or taken from (sign -1) the histograms. */
-static FORCE_INLINE void continue_run(Run *run, uint16_t row, int j, uint16_t *histograms, int width,
-                                      uint16_t pad_size, int sign, VmafRunUpdater update_run_fn) {
-    if (row == run->row) return;
-    if (run->row != NO_VALUE)
-        update_run_fn(&histograms[run->row * width], run->first, j - 1, pad_size, width, sign);
-    run->row = row;
-    run->first = j;
-}
-
-/* The windows' move down by a row: picture row `leaving` goes, `entering`
- * comes (NO_ROW for none). Columns where the same value goes and comes change
- * nothing; the others make runs of the values that go and of those that come.
- * The order of the updates does not matter. */
-enum { NO_ROW = -1 };
+/* Columns where the same value goes and comes change nothing; the others make
+ * runs of the values that go and of those that come. The order of the updates
+ * does not matter. */
 static void update_histograms(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
                               int leaving, int entering, int width, ptrdiff_t stride, uint16_t pad_size,
-                              uint16_t v_band_base, uint16_t v_band_size, VmafRunUpdater update_run_fn) {
+                              uint16_t v_band_base, uint16_t v_band_size) {
     // a picture narrower than half the window counts its rows' padding too
     const int cols = MAX(width, pad_size);
     const uint16_t *old_image = NULL, *old_mask = NULL, *new_image = NULL, *new_mask = NULL;
-    if (leaving != NO_ROW) {
+    if (leaving != CAMBI_NO_ROW) {
         old_image = &image[leaving * stride];
         old_mask = &mask[leaving * stride];
     }
-    if (entering != NO_ROW) {
+    if (entering != CAMBI_NO_ROW) {
         new_image = &image[entering * stride];
         new_mask = &mask[entering * stride];
     }
-    Run removed = { NO_VALUE, 0 }, added = { NO_VALUE, 0 };
+    CambiRun removed = { CAMBI_NO_VALUE, 0 }, added = { CAMBI_NO_VALUE, 0 };
     for (int j = 0; j < cols; j++) {
-        uint16_t old_row = old_image ? histogram_row(old_image[j], old_mask[j], v_band_base, v_band_size) : NO_VALUE;
-        uint16_t new_row = new_image ? histogram_row(new_image[j], new_mask[j], v_band_base, v_band_size) : NO_VALUE;
+        uint16_t old_row = old_image ? histogram_row(old_image[j], old_mask[j], v_band_base, v_band_size) : CAMBI_NO_VALUE;
+        uint16_t new_row = new_image ? histogram_row(new_image[j], new_mask[j], v_band_base, v_band_size) : CAMBI_NO_VALUE;
         if (old_row == new_row)
-            old_row = new_row = NO_VALUE;
-        continue_run(&removed, old_row, j, histograms, width, pad_size, -1, update_run_fn);
-        continue_run(&added, new_row, j, histograms, width, pad_size, 1, update_run_fn);
+            old_row = new_row = CAMBI_NO_VALUE;
+        cambi_continue_run(&removed, old_row, j, histograms, width, pad_size, -1, update_run);
+        cambi_continue_run(&added, new_row, j, histograms, width, pad_size, 1, update_run);
     }
-    continue_run(&removed, NO_VALUE, cols, histograms, width, pad_size, -1, update_run_fn);
-    continue_run(&added, NO_VALUE, cols, histograms, width, pad_size, 1, update_run_fn);
+    cambi_continue_run(&removed, CAMBI_NO_VALUE, cols, histograms, width, pad_size, -1, update_run);
+    cambi_continue_run(&added, CAMBI_NO_VALUE, cols, histograms, width, pad_size, 1, update_run);
 }
 
 void cambi_c_values_pass(const VmafPicture *pic, const VmafPicture *mask_pic,
                          float *c_values, uint16_t *histograms, uint16_t window_size,
                          const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
                          const int *diff_weights, const int *all_diffs, int width, int height,
-                         VmafCValuesRow row_fn, VmafRunUpdater update_run_fn) {
+                         VmafCValuesRow row_fn, VmafHistogramUpdater update_fn) {
 
     uint16_t pad_size = window_size >> 1;
 
@@ -1285,21 +1265,21 @@ void cambi_c_values_pass(const VmafPicture *pic, const VmafPicture *mask_pic,
 
     // First pass: first pad_size rows
     for (int i = 0; i < pad_size; i++)
-        update_histograms(histograms, image, mask, NO_ROW, i, width, stride, pad_size, v_band_base, v_band_size, update_run_fn);
+        update_fn(histograms, image, mask, CAMBI_NO_ROW, i, width, stride, pad_size, v_band_base, v_band_size);
 
     // Iterate over all rows, unrolled into 3 loops to avoid conditions
     for (int i = 0; i < pad_size + 1; i++) {
         if (i + pad_size < height)
-            update_histograms(histograms, image, mask, NO_ROW, i + pad_size, width, stride, pad_size, v_band_base, v_band_size, update_run_fn);
+            update_fn(histograms, image, mask, CAMBI_NO_ROW, i + pad_size, width, stride, pad_size, v_band_base, v_band_size);
         row_fn(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
     }
     for (int i = pad_size + 1; i < height - pad_size; i++) {
-        update_histograms(histograms, image, mask, i - pad_size - 1, i + pad_size, width, stride, pad_size, v_band_base, v_band_size, update_run_fn);
+        update_fn(histograms, image, mask, i - pad_size - 1, i + pad_size, width, stride, pad_size, v_band_base, v_band_size);
         row_fn(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
     }
     for (int i = height - pad_size; i < height; i++) {
         if (i - pad_size - 1 >= 0)
-            update_histograms(histograms, image, mask, i - pad_size - 1, NO_ROW, width, stride, pad_size, v_band_base, v_band_size, update_run_fn);
+            update_fn(histograms, image, mask, i - pad_size - 1, CAMBI_NO_ROW, width, stride, pad_size, v_band_base, v_band_size);
         row_fn(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
     }
 }
@@ -1312,7 +1292,7 @@ void calculate_c_values(VmafPicture *pic, const VmafPicture *mask_pic,
     // ones write every column
     memset(c_values, 0.0, sizeof(float) * width * height);
     cambi_c_values_pass(pic, mask_pic, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
-                        diff_weights, all_diffs, width, height, calculate_c_values_row, update_run);
+                        diff_weights, all_diffs, width, height, calculate_c_values_row, update_histograms);
 }
 
 #if ARCH_AARCH64
@@ -1322,7 +1302,7 @@ static void calculate_c_values_neon(VmafPicture *pic, const VmafPicture *mask_pi
                                     uint16_t vlt_luma, const int *diff_weights, const int *all_diffs,
                                     int width, int height) {
     cambi_c_values_pass(pic, mask_pic, c_values, histograms, window_size, num_diffs, tvi_for_diff, vlt_luma,
-                        diff_weights, all_diffs, width, height, calculate_c_values_row_neon, update_run);
+                        diff_weights, all_diffs, width, height, calculate_c_values_row_neon, update_histograms);
 }
 #endif
 
