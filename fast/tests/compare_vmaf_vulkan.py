@@ -8,7 +8,7 @@ by frame and bit by bit, and times both.
     python fast/tests/compare_vmaf_vulkan.py --matrix [--device 1]
 
 --matrix runs the comparison over sizes (odd ones, powers of two, the
-smallest, 8K), both bit depths and kinds of frames that take the shaders'
+smallest, 8K), 8, 10 and 12 bits, and kinds of frames that take the shaders'
 rarer paths: black, white, identical, full-range noise, extremes side by
 side, a still video, a sharpened one. Exit code 0 when every feature and
 score is identical.
@@ -196,7 +196,7 @@ def matrix(device: int | None) -> bool:
     sizes = [(64, 64), (66, 34), (33, 35), (127, 63), (255, 257), (641, 361), (1365, 768), (1024, 512),
              (2048, 1024), (1920, 1080), (4096, 2160)]
     for width, height in sizes:
-        for bits in (8, 10):
+        for bits in (8, 10, 12):
             frames = 3 if width * height > 2_000_000 else 5
             same &= compare("synthetic", width, height, bits, *synthetic(width, height, bits, frames, width), 1,
                             device)
