@@ -89,6 +89,7 @@ vv::Tuning vv::Tuning::read()
     on("VV_COMPUTE_QUEUE", t.computeOnlyQueue);
     on("VV_SAMPLES16", t.samples16);
     on("VV_SAMPLES8", t.samples8);
+    on("VV_RESIZE_2D", t.resize2d);
     if (const char *text = getenv("VV_COPY_THREADS"))
         t.copyThreads = (unsigned)std::clamp(atoi(text), 1, 16);
     if (const char *text = getenv("VV_SUBGROUP"))
@@ -286,6 +287,11 @@ void vv_context::choose_routes(const CreateFlags &f, const Tuning &tuning)
         barFrames = barFrames && direct;
     }
     gpu.uploadsInDeviceMemory = barFrames || gpu.integratedGpu;
+    // HDR VMAF's conversion: two resizes as one pass (convert.slang's STEP 5,
+    // 8 KB of shared memory a workgroup) wherever the plan allows: on the RTX
+    // 3070 4K's conversion 2.63 -> 2.16 ms a pair. The one place to choose
+    // the two passes instead, for a GPU on which it loses.
+    resize2d = tuning.resize2d;
     // vif_fused adds up its group's sums with subgroup arithmetic (Vulkan
     // 1.1's, optional): without it, VIF's two passes.
     vmaf.vifFused = tuning.vifFused && gpu.subgroupSums;
@@ -477,7 +483,7 @@ int vv_context::clear_buffers()
 BuildEnv vv_context::build_env()
 {
     return BuildEnv{ gpu, builder, slots, w, h, bpc, strideBytes, planeBytes, disOffset, skip, direct, split,
-                     pictures, shared, sharedChroma, sharedChromaSpacing, sharedChromaStride,
+                     pictures, shared, resize2d, sharedChroma, sharedChromaSpacing, sharedChromaStride,
                      picRef, picDis, acc, divTable, bandsRef, bandsDis, motion, scored,
                      [this](Buffer &target, const void *data, size_t bytes) { return upload(target, data, bytes); },
                      [this] { return compile_pipelines(); } };

@@ -6,12 +6,14 @@
 // The picture conversion of the HDR VMAF models (vmaf_picture_convert: zimg's
 // resizes, depth changes and colour operations) run from the plan
 // vmaf_picture_convert_gpu_plan() builds (libvmaf/picture_gpu_plan.h states
-// each step's arithmetic). One dispatch per step:
+// each step's arithmetic). One dispatch per step (or pair of steps):
 //   STEP 1  RESIZE_FLOAT_H / _V
 //   STEP 2  RESIZE_INT16_H / _V
 //   STEP 3  COLOUR (UPSAMPLE: with the resizes down before it, which then
 //           have no dispatch of their own)
 //   STEP 4  CONVERT
+//   STEP 5  two resizes, across then down or down then across, as one
+//           (FLOATS: float, else int16)
 // The plan's samples come out bit for bit as zimg's on the CPU only if every
 // float operation rounds as there: the shader is compiled with NO_CONTRACTION
 // (every multiply and add decorated NoContraction, so none is fused), and
@@ -31,6 +33,9 @@
 #ifndef UPSAMPLE
 #define UPSAMPLE 0
 #endif
+#ifndef FLOATS
+#define FLOATS 0  // STEP 5: float resizes (else int16)
+#endif
 
 [[vk::binding(0)]] StructuredBuffer<uint> plan;
 [[vk::binding(1)]] StructuredBuffer<uint> source;
@@ -39,9 +44,9 @@
 [[vk::binding(4)]] RWStructuredBuffer<uint> targetChroma;
 
 [[vk::push_constant]] cbuffer Constants {
-    uint step;      // the step record's offset in `plan`
+    uint step;      // the step record's offset in `plan` (STEP 5: the first step's)
     uint places;    // the offset of the buffers' places: three words each (where, base, stride)
-    uint vertical;  // UPSAMPLE: where the down steps' offsets are in `plan` (else unused)
+    uint vertical;  // UPSAMPLE: where the down steps' offsets are in `plan`; STEP 5: the second step's offset
     uint zero;      // 0.0f, from outside so that fma(c, x, +0.0) is not folded into c * x
 };
 
@@ -222,6 +227,56 @@ uint half_from_float(float f)
     return sign | q;
 }
 
+#if STEP == 1 || STEP == 2 || STEP == 5
+#if STEP == 1 || (STEP == 5 && FLOATS)
+#define RESIZE_FLOATS 1
+#else
+#define RESIZE_FLOATS 0
+#endif
+
+// Tap k (coefficient c, input v) of a float resize into accumulator k % 2
+// (zimg's AVX2 kernels); each accumulator's first tap starts it:
+// fma(c, x, +0.0) across, c * x down (they differ only in a zero's sign).
+void add_tap(uint k, float c, float v, bool down, inout float acc0, inout float acc1)
+{
+    if (k == 0)
+        acc0 = down ? c * v : fma(c, v, asfloat(zero));
+    else if (k == 1)
+        acc1 = down ? c * v : fma(c, v, asfloat(zero));
+    else if ((k & 1u) == 0u)
+        acc0 = fma(c, v, acc0);
+    else
+        acc1 = fma(c, v, acc1);
+}
+
+// What resize step `s` writes at (x, y): its shape's filter width, direction
+// (1: down), read and write kinds, and where its input is.
+uint resize_sample(uint s, uint fw, uint down, uint read, uint write, uint inWhere, uint x, uint y)
+{
+    const uint inW = plan[s + S_IN_W];
+    const uint i = down != 0 ? y : x;
+    const uint table = plan[s + S_TABLE];
+    const uint left = plan[table + i];
+    const uint coef = table + (down != 0 ? plan[s + S_OUT_H] : plan[s + S_OUT_W]) + i * fw;
+    const uint stepIn = down != 0 ? inW : 1u;
+    uint at = down != 0 ? left * inW + x : y * inW + left;
+    const Place in = place_of(plan[s + S_IN], inWhere);
+#if RESIZE_FLOATS
+    float acc0 = 0.0, acc1 = 0.0;
+    for (uint k = 0; k < fw; ++k, at += stepIn)
+        add_tap(k, asfloat(plan[coef + k]), read_value(read, s + S_READ, load(in, at)), down != 0, acc0, acc1);
+    return write_value(write, s + S_WRITE, fw == 1 ? acc0 : acc0 + acc1);
+#else
+    // Exact in 32-bit integers, any order.
+    int sum = 0;
+    for (uint k = 0; k < fw; ++k, at += stepIn)
+        sum += int(plan[coef + k]) * (int(load(in, at)) - 32768);
+    const int v = clamp((sum + 8192) >> 14, -32768, 32767);
+    return uint(min(v, int(plan[s + S_LIMIT]) - 32768) + 32768);
+#endif
+}
+#endif
+
 #if STEP == 1 || STEP == 2
 // A resize's shape: filter width, direction (1: down), read and write kinds,
 // and where its input and output are.
@@ -231,45 +286,56 @@ uint half_from_float(float f)
 #define WRITE kShape3
 #define IN_WHERE kShape4
 #define OUT_WHERE kShape5
+#endif
 
-// Output sample (x, y) of a resize.
-uint resize_sample(uint x, uint y)
+#if STEP == 5
+// Two resizes of a plane as one pass (conversion.cpp's plan_pairs): the
+// first (push constant `step`) across or down into scratch that only the
+// second (push constant `vertical`), the other way, reads. A workgroup makes
+// a TILE x TILE tile of the second's output from the first's samples that
+// the tile's filters reach, which it makes into shared memory (each as the
+// first step would have written it) instead of a scratch buffer: the samples
+// come out the same, and the first's output is neither written nor read
+// back. The shape: the first's filter width, direction (1: down), read and
+// write kinds and where its input is; the second's filter width, read and
+// write kinds and where its output is.
+#define A_FW kShape0
+#define A_DOWN kShape1
+#define A_READ kShape2
+#define A_WRITE kShape3
+#define A_IN_WHERE kShape4
+#define B_FW kShape5
+#define B_READ kShape6
+#define B_WRITE kShape7
+#define B_OUT_WHERE kShape8
+#define TILE 32
+#define SPAN 64  // the first's samples a tile's filters reach in the second's direction, at most (the host checks)
+
+groupshared uint gMiddle[TILE * SPAN];
+
+// The second step's sample (x, y) of the tile whose first sample in its
+// direction is `lo`: its taps from gMiddle (rows of TILE when it goes down,
+// of SPAN across).
+uint second_sample(uint x, uint y, uint x0, uint y0, uint lo)
 {
-    const uint inW = plan[step + S_IN_W];
-    const uint i = DOWN != 0 ? y : x;
-    const uint table = plan[step + S_TABLE];
-    const uint left = plan[table + i];
-    const uint coef = table + (DOWN != 0 ? plan[step + S_OUT_H] : plan[step + S_OUT_W]) + i * FW;
-    const uint stepIn = DOWN != 0 ? inW : 1u;
-    uint at = DOWN != 0 ? left * inW + x : y * inW + left;
-    const Place in = place_of(plan[step + S_IN], IN_WHERE);
-#if STEP == 1
-    // Tap k into accumulator k % 2 (zimg's AVX2 kernels); each accumulator's
-    // first tap starts it: fma(c, x, +0.0) across, c * x down (they differ
-    // only in a zero's sign).
-    const uint mode = step + S_READ;
+    const uint s = vertical;
+    const bool down = A_DOWN == 0;
+    const uint i = down ? y : x;
+    const uint table = plan[s + S_TABLE];
+    const uint coef = table + (down ? plan[s + S_OUT_H] : plan[s + S_OUT_W]) + i * B_FW;
+    uint at = down ? (plan[table + i] - lo) * TILE + (x - x0) : (y - y0) * SPAN + (plan[table + i] - lo);
+    const uint stepIn = down ? TILE : 1u;
+#if RESIZE_FLOATS
     float acc0 = 0.0, acc1 = 0.0;
-    for (uint k = 0; k < FW; ++k, at += stepIn) {
-        const float c = asfloat(plan[coef + k]);
-        const float v = read_value(READ, mode, load(in, at));
-        const float first = DOWN != 0 ? c * v : fma(c, v, asfloat(zero));
-        if (k == 0)
-            acc0 = first;
-        else if (k == 1)
-            acc1 = first;
-        else if ((k & 1u) == 0u)
-            acc0 = fma(c, v, acc0);
-        else
-            acc1 = fma(c, v, acc1);
-    }
-    return write_value(WRITE, step + S_WRITE, FW == 1 ? acc0 : acc0 + acc1);
+    for (uint k = 0; k < B_FW; ++k, at += stepIn)
+        add_tap(k, asfloat(plan[coef + k]), read_value(B_READ, s + S_READ, gMiddle[at]), down, acc0, acc1);
+    return write_value(B_WRITE, s + S_WRITE, B_FW == 1 ? acc0 : acc0 + acc1);
 #else
-    // Exact in 32-bit integers, any order.
     int sum = 0;
-    for (uint k = 0; k < FW; ++k, at += stepIn)
-        sum += int(plan[coef + k]) * (int(load(in, at)) - 32768);
+    for (uint k = 0; k < B_FW; ++k, at += stepIn)
+        sum += int(plan[coef + k]) * (int(gMiddle[at]) - 32768);
     const int v = clamp((sum + 8192) >> 14, -32768, 32767);
-    return uint(min(v, int(plan[step + S_LIMIT]) - 32768) + 32768);
+    return uint(min(v, int(plan[s + S_LIMIT]) - 32768) + 32768);
 #endif
 }
 #endif
@@ -392,6 +458,7 @@ uint3 colour_sample(uint x, uint y, uint index)
 #define OUT_WHERE kShape3
 #endif
 
+#if STEP != 5
 [numthreads(16, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -401,7 +468,8 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     const bool both = x + 1 < outW;
 #if STEP == 1 || STEP == 2
-    const uint v0 = resize_sample(x, y), v1 = both ? resize_sample(x + 1, y) : 0u;
+    const uint v0 = resize_sample(step, FW, DOWN, READ, WRITE, IN_WHERE, x, y);
+    const uint v1 = both ? resize_sample(step, FW, DOWN, READ, WRITE, IN_WHERE, x + 1, y) : 0u;
     store2(place_of(plan[step + S_OUT], OUT_WHERE), outW, x, y, v0, v1, both);
 #elif STEP == 3
     // Each sample's three planes are read before any is written: the step
@@ -419,3 +487,46 @@ void main(uint3 id : SV_DispatchThreadID)
     store2(place_of(plan[step + S_OUT], OUT_WHERE), outW, x, y, v0, v1, both);
 #endif
 }
+#else
+// A thread makes two neighbouring samples of a row in each of four rows,
+// 8 apart, of the tile.
+[numthreads(16, 8, 1)]
+void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local : SV_GroupIndex)
+{
+    const uint s = vertical;
+    const uint outW = plan[s + S_OUT_W], outH = plan[s + S_OUT_H];
+    const uint x0 = group.x * TILE, y0 = group.y * TILE;
+    const uint xEnd = min(x0 + TILE, outW), yEnd = min(y0 + TILE, outH);
+    // The first's samples the tile reaches, lo to lo + span - 1 in the second's
+    // direction (its filters' lefts rise with the output).
+    const bool down = A_DOWN == 0;
+    const uint table = plan[s + S_TABLE];
+    const uint lo = plan[table + (down ? y0 : x0)];
+    const uint span = plan[table + (down ? yEnd : xEnd) - 1] + B_FW - lo;
+    for (uint i = local; i < TILE * span; i += 128) {
+        if (down) {
+            const uint r = i / TILE, c = i % TILE;
+            if (x0 + c < xEnd)
+                gMiddle[i] = resize_sample(step, A_FW, A_DOWN, A_READ, A_WRITE, A_IN_WHERE, x0 + c, lo + r);
+        } else {
+            const uint r = i / span, c = i % span;
+            if (y0 + r < yEnd)
+                gMiddle[r * SPAN + c] = resize_sample(step, A_FW, A_DOWN, A_READ, A_WRITE, A_IN_WHERE, lo + c, y0 + r);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint x = x0 + inGroup.x * 2;
+    if (x >= xEnd)
+        return;
+    const bool both = x + 1 < xEnd;
+    const Place out = place_of(plan[s + S_OUT], B_OUT_WHERE);
+    [unroll]
+    for (uint j = 0; j < TILE / 8; ++j) {
+        const uint y = y0 + inGroup.y + 8 * j;
+        if (y < yEnd) {
+            const uint v0 = second_sample(x, y, x0, y0, lo), v1 = both ? second_sample(x + 1, y, x0, y0, lo) : 0u;
+            store2(out, outW, x, y, v0, v1, both);
+        }
+    }
+}
+#endif

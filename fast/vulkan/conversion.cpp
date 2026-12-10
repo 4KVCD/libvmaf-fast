@@ -159,6 +159,73 @@ Upsample plan_upsample(const uint32_t *plan)
     return u;
 }
 
+// Two resizes as one pass (convert.slang's STEP 5): where step i + 1 resizes
+// the other way, of the same kind (float or int16), just what step i resized
+// into scratch, and no step after it reads that scratch before one writes it
+// again, step i runs inside step i + 1's pass, each tile of the second's
+// output making the first's samples that its filters reach in shared memory
+// (at most kTile x kSpan: the second's lefts rise and a tile's reach at most
+// kSpan). first[i]: step i is made in step i + 1's pass.
+constexpr uint32_t kTile = 32, kSpan = 64;  // convert.slang's TILE and SPAN
+
+std::vector<char> plan_pairs(const uint32_t *plan, const std::vector<char> &skip)
+{
+    const uint32_t steps = plan[VMAF_GPU_PLAN_H_STEP_COUNT];
+    auto step = [&](uint32_t i) { return plan + plan[VMAF_GPU_PLAN_H_STEPS] + i * VMAF_GPU_PLAN_STEP_WORDS; };
+    auto record = [&](uint32_t b) { return plan + plan[VMAF_GPU_PLAN_H_BUFFERS] + b * VMAF_GPU_PLAN_BUFFER_WORDS; };
+    auto partner = [](uint32_t kind) -> uint32_t {
+        switch (kind) {
+        case VMAF_GPU_PLAN_RESIZE_FLOAT_H: return VMAF_GPU_PLAN_RESIZE_FLOAT_V;
+        case VMAF_GPU_PLAN_RESIZE_FLOAT_V: return VMAF_GPU_PLAN_RESIZE_FLOAT_H;
+        case VMAF_GPU_PLAN_RESIZE_INT16_H: return VMAF_GPU_PLAN_RESIZE_INT16_V;
+        case VMAF_GPU_PLAN_RESIZE_INT16_V: return VMAF_GPU_PLAN_RESIZE_INT16_H;
+        default: return 0;
+        }
+    };
+    std::vector<char> first(steps, 0);
+    for (uint32_t i = 0; i + 1 < steps; ++i) {
+        if (skip[i] || skip[i + 1] || (i > 0 && first[i - 1]))
+            continue;
+        const uint32_t *a = step(i), *b = step(i + 1);
+        const uint32_t mid = a[VMAF_GPU_PLAN_S_OUT];
+        if (!partner(a[VMAF_GPU_PLAN_S_KIND]) || b[VMAF_GPU_PLAN_S_KIND] != partner(a[VMAF_GPU_PLAN_S_KIND])
+            || a[VMAF_GPU_PLAN_S_PLANES] != 1 || b[VMAF_GPU_PLAN_S_PLANES] != 1
+            || b[VMAF_GPU_PLAN_S_IN] != mid || record(mid)[VMAF_GPU_PLAN_B_KIND] != VMAF_GPU_PLAN_SCRATCH
+            || b[VMAF_GPU_PLAN_S_OUT] == a[VMAF_GPU_PLAN_S_IN] || b[VMAF_GPU_PLAN_S_OUT] == mid
+            || a[VMAF_GPU_PLAN_S_OUT_W] != b[VMAF_GPU_PLAN_S_IN_W] || a[VMAF_GPU_PLAN_S_OUT_H] != b[VMAF_GPU_PLAN_S_IN_H])
+            continue;
+        // No later step reads what step i wrote.
+        bool read = false;
+        for (uint32_t j = i + 2; j < steps && !read; ++j) {
+            const uint32_t *s = step(j);
+            bool written = false;
+            for (uint32_t p = 0; p < s[VMAF_GPU_PLAN_S_PLANES]; ++p) {
+                read = read || s[VMAF_GPU_PLAN_S_IN + p] == mid;
+                written = written || s[VMAF_GPU_PLAN_S_OUT + p] == mid;
+            }
+            if (written)
+                break;
+        }
+        if (read)
+            continue;
+        // The second's lefts rise, and a tile's filters reach at most kSpan
+        // of the first's samples.
+        const bool down = b[VMAF_GPU_PLAN_S_KIND] == VMAF_GPU_PLAN_RESIZE_FLOAT_V
+                          || b[VMAF_GPU_PLAN_S_KIND] == VMAF_GPU_PLAN_RESIZE_INT16_V;
+        const uint32_t n = down ? b[VMAF_GPU_PLAN_S_OUT_H] : b[VMAF_GPU_PLAN_S_OUT_W];
+        const uint32_t *left = plan + b[VMAF_GPU_PLAN_S_TABLE];
+        const uint32_t fw = b[VMAF_GPU_PLAN_S_FILTER_WIDTH];
+        bool fits = true;
+        for (uint32_t k = 1; k < n && fits; ++k)
+            fits = left[k] >= left[k - 1];
+        for (uint32_t t = 0; t < n && fits; t += kTile)
+            fits = (uint64_t)left[std::min(t + kTile, n) - 1] + fw - left[t] <= kSpan;
+        if (fits)
+            first[i] = 1;
+    }
+    return first;
+}
+
 // A side's plan checked, step by step, so that the shaders read and write
 // only inside their buffers whatever the words (a read past a buffer's end
 // can reset the GPU), and kept.
@@ -273,6 +340,33 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
     }
     const uint32_t downAt = (uint32_t)c.words.size();
     c.words.insert(c.words.end(), up.down, up.down + 3);
+    // The resizes made two as one pass (plan_pairs): the first's step left
+    // out, made in the second's pass (push constant `vertical` the second's
+    // offset, `step` the first's). A scratch buffer that no pass reads or
+    // writes then (the first's output) gets no memory of its own.
+    const uint32_t steps = c.words[VMAF_GPU_PLAN_H_STEP_COUNT];
+    const std::vector<char> skip = rooms ? up.skip : std::vector<char>(steps, 0);
+    const std::vector<char> paired = env.resize2d ? plan_pairs(c.words.data(), skip) : std::vector<char>(steps, 0);
+    std::vector<char> touched(buffers, 0);
+    for (uint32_t i = 0; i < steps; ++i) {
+        if (skip[i])
+            continue;
+        const uint32_t *s = c.words.data() + c.words[VMAF_GPU_PLAN_H_STEPS] + i * VMAF_GPU_PLAN_STEP_WORDS;
+        for (uint32_t p = 0; p < s[VMAF_GPU_PLAN_S_PLANES]; ++p) {
+            const uint32_t in = s[VMAF_GPU_PLAN_S_IN + p], out = s[VMAF_GPU_PLAN_S_OUT + p];
+            // (a pair's second reads the first's samples from shared memory,
+            // and the first writes them there; a colour step's plane made
+            // from a room keeps its buffer, which the shader still names)
+            const bool reads = !(i > 0 && paired[i - 1]);
+            if (reads && in < buffers)
+                touched[in] = 1;
+            if (!paired[i] && out < buffers)
+                touched[out] = 1;
+        }
+    }
+    for (const Upsample::Room &room : up.room)
+        if (room.elements && room.buffer >= 0)
+            touched[(size_t)room.buffer] = 1;
     std::vector<uint32_t> places;
     uint64_t scratchWords = 0;
     std::vector<uint64_t> scratchAt(buffers);
@@ -289,7 +383,8 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
             case VMAF_GPU_PLAN_SCRATCH:  // the side's own, the same for every slot: commit's first two barriers
                                          // (compute -> transfer -> compute) order it after the last frame's passes
                 places.insert(places.end(), { 1u, (uint32_t)scratchWords, 0u });
-                scratchWords += record[VMAF_GPU_PLAN_B_ELEMENTS];
+                if (touched[b])
+                    scratchWords += record[VMAF_GPU_PLAN_B_ELEMENTS];
                 break;
             default:  // the target's: luma at the features' stride, chroma in SpEED's layout (ref U, ref V, dis U, dis V)
                 if (plane == 0)
@@ -325,13 +420,17 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
     if (int error = gpu.create_buffer(c.scratch, std::max<uint64_t>(scratchWords, 1) * 4, Memory::device))
         return error;
     Buffer *luma = side ? &picDis : &picRef;
-    for (uint32_t i = 0; i < plan[VMAF_GPU_PLAN_H_STEP_COUNT]; ++i) {
-        if (rooms && up.skip[i])
+    for (uint32_t i = 0; i < steps; ++i) {
+        if (skip[i] || paired[i])
             continue;
         const uint32_t at = plan[VMAF_GPU_PLAN_H_STEPS] + i * VMAF_GPU_PLAN_STEP_WORDS;
         const uint32_t kind = plan[at + VMAF_GPU_PLAN_S_KIND];
         const bool withDown = kind == VMAF_GPU_PLAN_COLOUR && rooms;
-        const int shader = withDown ? kShader_convert_colour_up
+        const bool second = i > 0 && paired[i - 1];
+        const uint32_t firstAt = at - VMAF_GPU_PLAN_STEP_WORDS;
+        const int shader = second ? (kind <= VMAF_GPU_PLAN_RESIZE_FLOAT_V ? kShader_convert_resize2d_float
+                                                                          : kShader_convert_resize2d_int16)
+                           : withDown ? kShader_convert_colour_up
                            : kind == VMAF_GPU_PLAN_COLOUR ? kShader_convert_colour
                            : kind == VMAF_GPU_PLAN_CONVERT ? kShader_convert_samples
                            : kind <= VMAF_GPU_PLAN_RESIZE_FLOAT_V ? kShader_convert_resize_float
@@ -339,13 +438,22 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
         const uint32_t vertical = withDown ? downAt
                                   : kind == VMAF_GPU_PLAN_RESIZE_FLOAT_V || kind == VMAF_GPU_PLAN_RESIZE_INT16_V;
         // (the places' offset is slot 0's here: Conversion::record pushes the frame's slot's)
-        std::vector<uint32_t> constants = { at, placesAt, vertical, 0 };  // (the last: 0.0f)
+        std::vector<uint32_t> constants = { second ? firstAt : at, placesAt, second ? at : vertical, 0 };  // (the last: 0.0f)
         // Then the step's shape (convert.slang's kShape words), which its
         // pipeline is made for; `where` a buffer's kind of place (slot 0's,
         // the same in every slot).
         auto where = [&](uint32_t b) { return places[3 * b]; };
         const uint32_t *s = plan + at;
-        if (kind == VMAF_GPU_PLAN_COLOUR) {
+        if (second) {
+            const uint32_t *a = plan + firstAt;
+            const uint32_t aKind = a[VMAF_GPU_PLAN_S_KIND];
+            constants.insert(constants.end(), { a[VMAF_GPU_PLAN_S_FILTER_WIDTH],
+                                                aKind == VMAF_GPU_PLAN_RESIZE_FLOAT_V || aKind == VMAF_GPU_PLAN_RESIZE_INT16_V,
+                                                a[VMAF_GPU_PLAN_S_READ], a[VMAF_GPU_PLAN_S_WRITE],
+                                                where(a[VMAF_GPU_PLAN_S_IN]), s[VMAF_GPU_PLAN_S_FILTER_WIDTH],
+                                                s[VMAF_GPU_PLAN_S_READ], s[VMAF_GPU_PLAN_S_WRITE],
+                                                where(s[VMAF_GPU_PLAN_S_OUT]) });
+        } else if (kind == VMAF_GPU_PLAN_COLOUR) {
             const uint32_t list = s[VMAF_GPU_PLAN_S_TABLE], ops = s[VMAF_GPU_PLAN_S_FILTER_WIDTH];
             constants.push_back(ops);
             for (uint32_t k = 0; k < 8; ++k)
@@ -371,11 +479,13 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
                                                 where(s[VMAF_GPU_PLAN_S_OUT]) });
         }
         const uint32_t outW = plan[at + VMAF_GPU_PLAN_S_OUT_W], outH = plan[at + VMAF_GPU_PLAN_S_OUT_H];
-        // A thread makes two samples of a row (convert.slang's 16 x 8 groups).
+        // A thread makes two samples of a row (convert.slang's 16 x 8 groups;
+        // a pair's, of a 32 x 32 tile).
         Buffer *chroma = speed.on ? &speed.slotParts[0].speedChroma : &convertChroma;
         if (int error = builder.add(c.passes, shader, { &c.tables, &convertSource, &c.scratch, luma, chroma },
                                     constants.data(), (uint32_t)constants.size() * 4,
-                                    groups((int)(outW + 1) / 2, 16), groups((int)outH, 8)))
+                                    second ? groups((int)outW, (int)kTile) : groups((int)(outW + 1) / 2, 16),
+                                    second ? groups((int)outH, (int)kTile) : groups((int)outH, 8)))
             return error;
         // SpEED's chroma is the slot's own: a set a slot for a step that writes it.
         bool writesChroma = false;

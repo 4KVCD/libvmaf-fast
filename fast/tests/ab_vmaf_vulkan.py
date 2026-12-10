@@ -111,6 +111,9 @@ CASES = [
     case("v1_convert_12", v1=True, w=640, h=360, bits=16, convert=True, source=(960, 540, 12)),
     case("v1_convert_odd", v1=True, w=642, h=362, bits=16, convert=True, speed=True, source=(482, 270, 10)),
     case("v1_convert_odd_up", v1=True, w=642, h=362, bits=16, convert=True, source=(322, 182, 12)),
+    # (luma up, chroma down from 4:4:4 by 1.33: both resizes made two as one pass, convert.slang's STEP 5)
+    case("v1_convert_both", v1=True, w=960, h=540, bits=16, convert=True, source=(640, 360, 10)),
+    case("v1_convert_both_odd", v1=True, w=966, h=542, bits=16, convert=True, speed=True, source=(642, 362, 10)),
     # Failures: their codes and texts
     case("fail_size", w=16, h=16, frames=0, expect_fail=True),
     case("fail_bits", bits=7, frames=0, expect_fail=True),

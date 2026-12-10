@@ -33,6 +33,7 @@ struct BuildEnv {
     bool split;            // each slot's planes in two buffers (flag bit 3)
     bool pictures;         // VMAF v1's pictures read where a decoder left them (vv_pictures)
     bool shared;           // the frames from GPU memory a decoder shares (flag bit 19)
+    bool resize2d;         // HDR VMAF's conversion: two resizes as one pass where it can (vv_context::resize2d)
     // VMAF v1 from a decoder: the chroma planes in a slot's staging (vv_context::sharedChroma)
     uint32_t sharedChroma, sharedChromaSpacing, sharedChromaStride;
     // The pictures the features read (unless direct), the sums they add to, the division table, and ADM's band

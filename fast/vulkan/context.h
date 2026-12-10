@@ -230,6 +230,9 @@ struct vv_context {
     // pictures read where the decoder left them (pictureImport), not copied
     // into the slots.
     bool pictures = false;
+    // HDR VMAF's conversion: two resizes as one pass where the plan allows
+    // (conversion.cpp's plan_pairs; choose_routes).
+    bool resize2d = true;
     PictureImport pictureImport{ gpu };
     int set_pictures(HANDLE reference, uint32_t referenceW, uint32_t referenceH, int referenceX, int referenceY,
                      HANDLE distorted, uint32_t distortedW, uint32_t distortedH, int distortedX, int distortedY);
