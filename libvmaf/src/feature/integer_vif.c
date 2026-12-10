@@ -645,8 +645,12 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     s->vif_statistic_8 = vif_statistic_8;
     s->vif_statistic_16 = vif_statistic_16;
 
+    /* Pictures of 8 to 15 columns have a single one at scale 3. The C code then
+     * takes for its neighbours what its scale 2 left in buf.tmp: no SIMD. */
+    const unsigned flags = w < 16 ? 0 : vmaf_get_cpu_flags();
+    (void) flags;
+
 #if ARCH_X86
-    unsigned flags = vmaf_get_cpu_flags();
     if (flags & VMAF_X86_CPU_FLAG_AVX2) {
         s->subsample_rd_8 = vif_subsample_rd_8_avx2;
         s->subsample_rd_16 = vif_subsample_rd_16_avx2;
@@ -677,10 +681,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     }
 #endif
 #elif ARCH_AARCH64
-    unsigned flags = vmaf_get_cpu_flags();
-    /* Pictures of 8 to 15 columns have a single one at scale 3. The C code then
-     * takes for its neighbours what its scale 2 left in buf.tmp. */
-    if ((flags & VMAF_ARM_CPU_FLAG_NEON) && w >= 16) {
+    if (flags & VMAF_ARM_CPU_FLAG_NEON) {
         s->subsample_rd_8 = vif_subsample_rd_8_neon;
         s->subsample_rd_16 = vif_subsample_rd_16_neon;
         s->vif_statistic_8 = vif_statistic_8_neon;

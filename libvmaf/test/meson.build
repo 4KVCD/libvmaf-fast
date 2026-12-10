@@ -206,6 +206,12 @@ test_adm_region = executable('test_adm_region',
     dependencies: [math_lib, thread_lib, cuda_dependency, stdatomic_dependency, builtin_clz_dependency]
 )
 
+test_vif_widths = executable('test_vif_widths',
+    ['test.c', 'test_vif_widths.c'],
+    include_directories : [libvmaf_inc, test_inc],
+    link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
+)
+
 test_merged_models = executable('test_merged_models',
     ['test.c', 'test_merged_models.c'],
     include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
@@ -389,6 +395,7 @@ test('test_xpsnr', test_xpsnr, timeout : 120)
 test('test_framesync', test_framesync)
 test('test_propagate_metadata', test_propagate_metadata)
 test('test_adm_width', test_adm_width)
+test('test_vif_widths', test_vif_widths)
 test('test_adm_csf', test_adm_csf)
 test('test_adm_region', test_adm_region)
 test('test_merged_models', test_merged_models)
@@ -432,13 +439,6 @@ if is_asm_enabled and (host_machine.cpu_family().startswith('arm64') or host_mac
     )
 
     test('test_adm_neon', test_adm_neon)
-
-    test_vif_neon = executable('test_vif_neon',
-        ['test.c', 'test_vif_neon.c'],
-        include_directories : [libvmaf_inc, test_inc],
-        link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
-    )
-    test('test_vif_neon', test_vif_neon)
 endif
 
 if get_option('enable_checkasm')
