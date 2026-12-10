@@ -23,4 +23,9 @@ double compute_cov_kernel_neon(const float *data_x, const float *data_y,
                                size_t stride_px, size_t height, size_t width,
                                double mean_x, double mean_y);
 
+/* vif_filter1d_dec16_scalar_s (vif_tools.c), bit for bit; strides in floats. */
+void filter1d_dec16_neon(const float *f, const float *src, float *dst,
+                         float *tmp, int w, int h, ptrdiff_t src_stride,
+                         ptrdiff_t dst_stride, int fwidth);
+
 #endif /* ARM64_SPEED_NEON_H_ */
