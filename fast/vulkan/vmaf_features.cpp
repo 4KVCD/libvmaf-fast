@@ -7,6 +7,9 @@
 // VMAF v0.6.1's and NEG's features: their passes and their scores.
 #include "vmaf_features.h"
 
+#include <algorithm>
+#include <climits>
+
 namespace vv {
 
 // As libvmaf: write_scores() of integer_vif_cuda.c.
@@ -203,6 +206,67 @@ const uint32_t kVifTileRows[4] = { 2, 2, 2, 2 };
 // adm_dcm.slang's tile of contrast masking's positions (its TX x TY).
 const int kDcmTile[2] = { 16, 8 };
 
+namespace {
+
+// Positions of a scale's bands, inclusive: rows top..bottom, columns left..right.
+struct DwtBox {
+    int top, bottom, left, right;
+    void add(int t, int b, int l, int r)
+    {
+        top = std::min(top, t);
+        bottom = std::max(bottom, b);
+        left = std::min(left, l);
+        right = std::max(right, r);
+    }
+};
+
+// The positions of each scale's bands (h, v, d and a) that adm_dwt makes: those
+// the scale's passes read (adm_csf_den's region; adm_decouple's, its region
+// and two around it, which holds adm_dcm's and its masking's ring of one) and
+// those the next scale's transform reads of its a (its row I from rows
+// 2I - 1 .. 2I + 2, mirrored only at the band's edge; the same across). The
+// rest of the bands is never read, so it is not made. From the last scale
+// back, from the picture's size, with the regions as build() takes them.
+void adm_dwt_boxes(int w, int h, DwtBox boxes[kScales])
+{
+    int bw[kScales], bh[kScales];
+    for (int s = 0, W = w, H = h; s < kScales; ++s) {
+        W = (W + 1) / 2;
+        H = (H + 1) / 2;
+        bw[s] = W;
+        bh[s] = H;
+    }
+    for (int s = kScales - 1; s >= 0; --s) {
+        const int BW = bw[s], BH = bh[s];
+        DwtBox box = { INT_MAX, -1, INT_MAX, -1 };
+        {   // adm_csf_den
+            const int left = BW * (float)(ADM_BORDER_FACTOR) - 0.5f, top = BH * (float)(ADM_BORDER_FACTOR) - 0.5f;
+            box.add(top, BH - top - 1, left, BW - left - 1);
+        }
+        {   // adm_decouple's region (adm_dcm's and its ring inside it)
+            int left = BW * (float)(ADM_BORDER_FACTOR) - 0.5f - 1, top = BH * (float)(ADM_BORDER_FACTOR) - 0.5f - 1;
+            int right = BW - left + 2, bottom = BH - top + 2;
+            left = std::max(left, 0);
+            top = std::max(top, 0);
+            right = std::min(right, BW);
+            bottom = std::min(bottom, BH);
+            box.add(top, bottom - 1, left, right - 1);
+        }
+        if (s < kScales - 1) {  // the next scale's transform
+            const DwtBox &next = boxes[s + 1];
+            box.add(std::max(0, 2 * next.top - 1), std::min(BH - 1, 2 * next.bottom + 2),
+                    std::max(0, 2 * next.left - 1), std::min(BW - 1, 2 * next.right + 2));
+        }
+        box.top = std::max(box.top, 0);
+        box.left = std::max(box.left, 0) & ~1;  // (scale 0's a is paired from even columns)
+        box.bottom = std::min(box.bottom, BH - 1);
+        box.right = std::min(box.right, BW - 1);
+        boxes[s] = box;
+    }
+}
+
+} // namespace
+
 int VmafFeatures::build(const BuildEnv &env)
 {
     // What the passes are built from, by the names it had as the context's.
@@ -285,6 +349,8 @@ int VmafFeatures::build(const BuildEnv &env)
     // ADM (integer_adm_cuda.c: integer_compute_adm_cuda).
     uint32_t i_rfactor[12];
     adm_rfactors(i_rfactor);
+    DwtBox dwtBoxes[kScales];
+    adm_dwt_boxes(w, h, dwtBoxes);
     int inW = w, inH = h, inStride = strideWords;
     for (int scale = 0; scale < kScales && !error && !(skip & 4); ++scale) {
         const int set = scale % 2;
@@ -298,9 +364,10 @@ int VmafFeatures::build(const BuildEnv &env)
         {   // dwt2_8_device / adm_dwt2_16_device / adm_dwt2_s123_combined_device
             static const int kV[4][2] = { { 0, 0 }, { 0, 0 }, { 16, 32768 }, { 16, 32768 } };
             static const int kH[4][2] = { { 16, 32768 }, { 15, 16384 }, { 16, 32768 }, { 15, 16384 } };
+            const DwtBox &box = dwtBoxes[scale];  // the positions made (adm_dwt_boxes)
             const int32_t constants[] = { inW, inH, inStride, bandStride,
                                           scale == 0 ? bpc : kV[scale][0], scale == 0 ? 1 << (bpc - 1) : kV[scale][1],
-                                          kH[scale][0], kH[scale][1], aStride0 };
+                                          kH[scale][0], kH[scale][1], aStride0, box.left, box.top };
             // Scales 1-3: a shader each, with these shifts (kV, kH) built in. Scale 0
             // stores a as 16-bit values where the GPU can (samples16).
             const int shader = scale != 0 ? kShader_adm_dwt_1 + (scale - 1)
@@ -308,7 +375,8 @@ int VmafFeatures::build(const BuildEnv &env)
                                            : (deep ? kShader_adm_dwt_0_16 : kShader_adm_dwt_0_8);
             error = builder.add(scored, shader, { inRef, inDis, &bandsRef[set], &bandsDis[set], &bandsARef[set],
                                                   &bandsADis[set] }, constants,
-                                sizeof constants, groups(bw, 16), groups(bh, 8));
+                                sizeof constants, groups(box.right - box.left + 1, 16),
+                                groups(box.bottom - box.top + 1, 8));
             if (error)
                 break;
         }

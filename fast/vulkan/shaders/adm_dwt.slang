@@ -22,6 +22,7 @@ struct Params {
     int shiftV, addV;
     int shiftH, addH;
     int aStride;       // scale 0's a: positions a row, even (two a word)
+    int x0, y0;        // the first position made (x0 even): the host makes only those read (adm_dwt_boxes)
 };
 [[vk::push_constant]] Params pc;
 // The parameters as specialization constants (constant k: Params' word k):
@@ -45,6 +46,10 @@ struct Params {
 #define P_addH kSpec_addH
 [vk::constant_id(8)] const int kSpec_aStride = 0;
 #define P_aStride kSpec_aStride
+[vk::constant_id(9)] const int kSpec_x0 = 0;
+#define P_x0 kSpec_x0
+[vk::constant_id(10)] const int kSpec_y0 = 0;
+#define P_y0 kSpec_y0
 
 #if !SCALE0
 // Scales 1-3, built one by one (DWT_SCALE 1-3) with their shifts (the
@@ -199,7 +204,7 @@ groupshared int gA[2 * 16 * 8];
 [numthreads(16, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
 {
-    int x = int(id.x), y = int(id.y);
+    int x = P_x0 + int(id.x), y = P_y0 + int(id.y);
     const bool inside = x < (P_w + 1) / 2 && y < (P_h + 1) / 2;
 #if PAIR_A
     int aRef = 0, aDis = 0;
@@ -224,7 +229,7 @@ void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
     }
 #if PAIR_A
     // a two a word, the even column's low half, written by its thread (the
-    // group 16 columns wide from an even one: x + 1 is local + 1). Past the
+    // group 16 columns wide from an even one, x0 even: x + 1 is local + 1). Past the
     // last column, 0.
     gA[local] = aRef;
     gA[128 + local] = aDis;
