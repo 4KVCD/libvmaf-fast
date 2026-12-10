@@ -180,6 +180,16 @@ static void random_samples(unsigned mask, int related, unsigned *ref,
     }
 }
 
+/*
+ * Two samples of almost flat pictures: their means' rounding makes some of the
+ * variances negative, and those count as none.
+ */
+static void nearly_flat_samples(unsigned *ref, unsigned *dis)
+{
+    *ref = 128 + checkasm_rand_uint32() % 2;
+    *dis = 200 + (checkasm_rand_uint32() % 64 == 0);
+}
+
 static void check_vif_statistic_8(void)
 {
     checkasm_declare(void, struct VifPublicState *, float *, float *,
@@ -195,12 +205,15 @@ static void check_vif_statistic_8(void)
         const unsigned h = 17;
         if (vif_buffer_alloc(&s.buf, w, h, 8)) continue;
 
-        for (int related = 0; related < 2; related++) {
+        for (int content = 0; content < 3; content++) {
             uint8_t *ref = s.buf.ref, *dis = s.buf.dis;
             for (unsigned r = 0; r < h; r++)
                 for (unsigned c = 0; c < w; c++) {
                     unsigned x, y;
-                    random_samples(255, related, &x, &y);
+                    if (content == 2)
+                        nearly_flat_samples(&x, &y);
+                    else
+                        random_samples(255, content, &x, &y);
                     ref[r * s.buf.stride + c] = (uint8_t) x;
                     dis[r * s.buf.stride + c] = (uint8_t) y;
                 }
@@ -215,9 +228,9 @@ static void check_vif_statistic_8(void)
                 if (num_c != num_a || den_c != den_a) {
                     if (checkasm_fail())
                         fprintf(stderr,
-                                "%ux%u related=%d limit=%g: expected {%f,%f}, "
+                                "%ux%u content=%d limit=%g: expected {%f,%f}, "
                                 "got {%f,%f}\n",
-                                w, h, related, gain_limits[l], num_c, den_c,
+                                w, h, content, gain_limits[l], num_c, den_c,
                                 num_a, den_a);
                 }
             }
