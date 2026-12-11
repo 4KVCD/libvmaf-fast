@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-from collections.abc import Callable
 
 import numpy as np
 
@@ -254,12 +253,10 @@ class _HostUpload:
 class GpuScorer:
     """One libvmaf context on the GPU, given frame pairs in order: 4:2:0
     frames packed as FFmpeg's rawvideo writes them, at `bit_depth` bits
-    (16-bit little-endian samples above 8), whose luma is uploaded (add;
-    VMAF reads nothing else) -- or, with `on_device`, pictures in GPU memory
-    that add_on_device has filled, and nothing allocated for uploads."""
+    (16-bit little-endian samples above 8), whose luma is uploaded (VMAF
+    reads nothing else)."""
 
-    def __init__(self, width: int, height: int, bit_depth: int, models: dict[str, str], n_subsample: int = 1,
-                 on_device: bool = False):
+    def __init__(self, width: int, height: int, bit_depth: int, models: dict[str, str], n_subsample: int = 1):
         self._lib = lib = _load()
         self._upload: _HostUpload | None = None
         self._step = max(1, n_subsample)
@@ -279,13 +276,11 @@ class GpuScorer:
                        f"Loading the {version} model")
                 self._models[name] = model
                 _check(lib.vmaf_use_features_from_model(self._context, model), f"Setting up {version}")
-            # libvmaf's pictures in GPU memory, whoever fills them: _HostUpload
-            # from frames in system memory, or the caller (add_on_device).
+            # libvmaf's pictures in GPU memory, which _HostUpload fills from frames in system memory.
             parameters = _PictureParameters(width, height, bit_depth, _VMAF_PIX_FMT_YUV420P)
             pictures = _CudaPictureConfiguration(parameters, _PREALLOCATE_ON_DEVICE)
             _check(lib.vmaf_cuda_preallocate_pictures(self._context, pictures), "Allocating pictures")
-            if not on_device:
-                self._upload = _HostUpload(width, height, 1 if bit_depth <= 8 else 2)
+            self._upload = _HostUpload(width, height, 1 if bit_depth <= 8 else 2)
         except BaseException:
             self.close()
             raise
@@ -297,8 +292,6 @@ class GpuScorer:
         """Scores one more pair (frame index = how many came before). The
         frames are the caller's again when it returns."""
         upload = self._upload
-        if upload is None:
-            raise VmafGpuError("this scorer takes pictures in GPU memory only")
 
         def fill_distorted(picture: _Picture) -> None:
             # Both copies are under way together; the reference's is waited
@@ -310,13 +303,6 @@ class GpuScorer:
 
         with upload:
             self._add(lambda picture: upload.send(0, reference, picture.data[0], picture.stride[0]), fill_distorted)
-
-    def add_on_device(self, reference: Callable[[int, int], None], distorted: Callable[[int, int], None]) -> None:
-        """Scores one more pair of pictures in GPU memory: `reference` and
-        `distorted` are each given a picture's luma plane (address, pitch)
-        to fill, and return once it is filled."""
-        self._add(lambda picture: reference(picture.data[0], picture.stride[0]),
-                  lambda picture: distorted(picture.data[0], picture.stride[0]))
 
     def _add(self, fill_reference, fill_distorted) -> None:
         fetch = self._lib.vmaf_cuda_fetch_preallocated_picture

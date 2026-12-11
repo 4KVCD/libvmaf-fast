@@ -32,8 +32,6 @@ from . import libvmaf as vmaf_cuda
 _log = logging.getLogger(__name__)
 
 LIBRARY_PATH = DIST / "vmaf_vulkan" / "vmaf_vulkan.dll"
-#: What a score records it was calculated with (its provenance).
-LIBRARY_BUILD = "vmaf_vulkan 1 (libvmaf-fast)"
 
 #: Positions in the library's feature rows (vmaf_vulkan.cpp).
 _VIF, _ADM2, _MOTION2, _VIF_NEG, _ADM2_NEG, _MOTION = 0, 4, 5, 6, 10, 11
@@ -246,30 +244,6 @@ class VulkanScorer:
         _check(self._lib, self._lib.vv_submit(self._context, ctypes.addressof(ref), self._luma_stride,
                                               ctypes.addressof(dist), self._luma_stride, int(score)),
                f"Scoring frame {self._count}")
-        self._count += 1
-
-    def add_decoded(self, reference, distorted) -> None:
-        """Scores one more pair that a decoder writes itself: `reference` and
-        `distorted` are each given the address to write a luma plane to,
-        rows packed, and return
-        once it is written. The planes go straight into the memory the GPU
-        copies them from; a frame that is not scored (n_subsample) needs the
-        reference alone, for motion."""
-        score = self._count % self._step == 0
-        ref, dist, stride = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_uint32()
-        _check(self._lib, self._lib.vv_staging(self._context, ctypes.byref(ref), ctypes.byref(dist),
-                                               ctypes.byref(stride)), f"Scoring frame {self._count}")
-        for fill, address in ((reference, ref.value), (distorted, dist.value)) if score else ((reference, ref.value),):
-            if stride.value == self._luma_stride:
-                fill(address)
-            else:  # rows padded to four bytes: an odd width
-                packed = np.empty(self._luma_bytes, dtype=np.uint8)
-                fill(packed.ctypes.data)
-                rows = self._luma_bytes // self._luma_stride
-                target = np.ctypeslib.as_array(ctypes.cast(address, ctypes.POINTER(ctypes.c_uint8)),
-                                               shape=(rows, stride.value))
-                target[:, :self._luma_stride] = packed.reshape(rows, self._luma_stride)
-        _check(self._lib, self._lib.vv_commit(self._context, int(score)), f"Scoring frame {self._count}")
         self._count += 1
 
     def add_shared(self, reference, distorted) -> None:

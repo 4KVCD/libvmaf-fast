@@ -93,11 +93,6 @@ uint image_pixel(Texture2D<uint> image, int x, int y, int ox, int oy)
 {
     return image.Load(int3(x + ox, y + oy, 0)) >> IMAGE_SHIFT;
 }
-uint image_chroma(Texture2D<uint2> image, int x, int y, int ox, int oy, uint component)
-{
-    const uint2 both = image.Load(int3(x + (ox >> 1), y + (oy >> 1), 0));
-    return (component == 0 ? both.x : both.y) >> IMAGE_SHIFT;
-}
 #endif
 
 int sext16(int v) { return (v << 16) >> 16; }

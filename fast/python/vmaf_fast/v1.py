@@ -50,9 +50,6 @@ from . import vulkan as vmaf_vulkan
 
 _log = logging.getLogger(__name__)
 
-#: What a score records it was calculated with (its provenance).
-LIBRARY_BUILD = "vmaf_vulkan 2 (ADM3, motion3, CAMBI, SpEED) + libvmaf (where the GPU does not)"
-
 _ADM3, _MOTION3 = "VMAF_integer_feature_adm3_score", "VMAF_integer_feature_motion3_score"
 _CAMBI, _SPEED = "Cambi_feature_cambi_score", "Speed_chroma_feature_speed_chroma_uv_score"
 #: The model's feature -> (libvmaf's extractor, the start of the name libvmaf
@@ -664,76 +661,6 @@ def cpu_reference(model_path: Path, width: int, height: int, bit_depth: int, ref
         if model:
             lib.vmaf_model_destroy(model)
         lib.vmaf_close(context)
-
-
-# ------------------------------------------- with VMAF v0.6.1 and VMAF NEG
-
-V1_KEY = "vmaf_v1"
-
-
-class MultiScorer:
-    """A run's GPU scorers fed the same frames: VMAF v0.6.1 and NEG's
-    (libvmaf's CUDA code or the Vulkan port, by `backend`) and VMAF v1's.
-    `models` as vmaf_cuda.gpu_models gives them: "vmaf_v1" maps to the
-    model's "path=<file>"."""
-
-    def __init__(self, width: int, height: int, bit_depth: int, models: dict[str, str], n_subsample: int = 1,
-                 backend: str = "cuda", device: int | None = None, shared=None):
-        """`shared`: a decoder that keeps its pictures on the GPU
-        (GpuFrameStream: NVIDIA's; AMD's handing over), which the scorers then
-        take on the GPU (add_decoded) instead of from system memory (add).
-        libvmaf's CUDA code takes only NVIDIA's. VmafGpuError where they
-        cannot."""
-        models = dict(models)
-        v1_model = models.pop(V1_KEY, None)
-        self._scorers = []
-        self._vmaf = None
-        try:
-            if models:
-                if backend == "vulkan":
-                    self._vmaf = vmaf_vulkan.VulkanScorer(width, height, bit_depth, models, n_subsample,
-                                                          device=device, shared=shared)
-                else:
-                    self._vmaf = vmaf_cuda.GpuScorer(width, height, bit_depth, models, n_subsample,
-                                                     on_device=shared is not None)
-                self._scorers.append(self._vmaf)
-            if v1_model is not None:
-                self._scorers.append(V1Scorer(width, height, bit_depth, Path(v1_model.removeprefix("path=")),
-                                              n_subsample, device=device if backend == "vulkan" else None,
-                                              shared=shared))
-        except BaseException:
-            self.close()
-            raise
-        self.frame_bytes = self._scorers[0].frame_bytes
-
-    def add_decoded(self, ref_stream, ref_slot: int, test_stream, test_slot: int) -> None:
-        """One more pair held by the decoders, scored without a CPU copy."""
-        for scorer in self._scorers:
-            if isinstance(scorer, V1Scorer):
-                scorer.add_decoded(ref_stream, ref_slot, test_stream, test_slot)
-            else:  # VMAF v0.6.1 and NEG: the luma planes, copied on the GPU
-                (scorer.add_shared if isinstance(scorer, vmaf_vulkan.VulkanScorer) else scorer.add_on_device)(
-                    lambda address, pitch: ref_stream.copy_luma(ref_slot, address, pitch),
-                    lambda address, pitch: test_stream.copy_luma(test_slot, address, pitch))
-
-    def add(self, reference: bytearray, distorted: bytearray) -> None:
-        for scorer in self._scorers:
-            scorer.add(reference, distorted)
-
-    def finish(self) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-        frames, scores = None, {}
-        for scorer in self._scorers:
-            numbers, values = scorer.finish()
-            if frames is not None and not np.array_equal(frames, numbers):
-                raise VmafV1Error("the GPU's scorers scored different frames")
-            frames = numbers
-            scores.update(values)
-        return frames, scores
-
-    def close(self) -> None:
-        for scorer in self._scorers:
-            scorer.close()
-        self._scorers = []
 
 
 # ------------------------------------------------------------ availability

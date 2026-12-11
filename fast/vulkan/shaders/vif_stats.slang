@@ -217,11 +217,6 @@ int64_t gain_term(uint64_t gm, int ge, int sigma1, uint limit)
 #ifndef VIF_FAST
 #define VIF_FAST 1
 #endif
-// Verification builds: the first of three spare sums (the engine's kSlots
-// raised by three) for the fast path's disagreements, refusals and pixels.
-#ifndef VIF_STATS_VERIFY
-#define VIF_STATS_VERIFY 0
-#endif
 
 // The fast path to what gain(), residual(), above() and gain_term() give
 // a pixel with sigma12 > 0, sigma2 > 0 and sigma1 >= 2^17: the residual sv
@@ -339,15 +334,7 @@ void statistics(uint mu1, uint mu2, uint xx, uint yy, uint xy, inout int sums[SU
     if (gained)
         fast = fast_gain(sigma12, sigma1, sigma2, sv, terms);
 #endif
-#if VIF_STATS_VERIFY
-    // Verification builds: the exact path for every gained pixel too, and
-    // counts of the fast path's disagreements, refusals and pixels.
-    const int fastSv = sv;
-    const int64_t fastTerms[2] = { terms[0], terms[1] };
-    if (gained) {
-#else
     if (gained && !fast) {
-#endif
         uint64_t gm = 0;
         int ge = 0;
         gain(sigma12, sigma1, gm, ge);
@@ -358,15 +345,6 @@ void statistics(uint mu1, uint mu2, uint xx, uint yy, uint xy, inout int sums[SU
         terms[1] = VIF_GAIN_B == VIF_GAIN_A || !above(gm, ge, VIF_GAIN_B)
             ? terms[0] : int64_t(uint64_t(VIF_GAIN_B) * VIF_GAIN_B * uint64_t(sigma1));
     }
-#if VIF_STATS_VERIFY
-    if (gained) {
-        InterlockedAdd(acc[2 * (VIF_STATS_VERIFY + 2)], 1u);
-        if (!fast)
-            InterlockedAdd(acc[2 * (VIF_STATS_VERIFY + 1)], 1u);
-        else if (fastSv != sv || fastTerms[0] != terms[0] || fastTerms[1] != terms[1])
-            InterlockedAdd(acc[2 * VIF_STATS_VERIFY], 1u);
-    }
-#endif
     uint numer1 = uint(sv + kSigmaNsq);
     int x2;
     uint denLog = log_generate(best16(uint64_t(numer1), x2));
