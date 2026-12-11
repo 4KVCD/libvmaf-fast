@@ -37,6 +37,9 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "log.h"
 #if ARCH_X86
 #include "../../x86/psnr_hvs_avx2.h"
+#if HAVE_AVX512
+#include "../../x86/psnr_hvs_avx512.h"
+#endif
 #elif ARCH_AARCH64
 #include "../../arm64/psnr_hvs_neon.h"
 #endif
@@ -246,6 +249,9 @@ static double calc_psnrhvs(const unsigned char *_src, int _systride,
 
 #if ARCH_X86
     const int simd = !!(vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2);
+#if HAVE_AVX512
+    const int avx512 = (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX512) && _step == PSNR_HVS_AVX512_STEP;
+#endif
 #elif ARCH_AARCH64
     const int simd = !!(vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON);
 #endif
@@ -253,7 +259,14 @@ static double calc_psnrhvs(const unsigned char *_src, int _systride,
         x = 0;
 #if ARCH_X86
         /* libvmaf-fast: the row's blocks 8 at a time (x86/psnr_hvs_avx2.c,
-         * arm64/psnr_hvs_neon.c), the same values; those left over here */
+         * arm64/psnr_hvs_neon.c) or 16 (x86/psnr_hvs_avx512.c), the same
+         * values; those left over here */
+#if HAVE_AVX512
+        if (avx512)
+            x = psnr_hvs_blocks_avx512(_src, _systride, _dst, _dystride, depth, y, _w,
+                                       &mask[0][0], &_csf[0][0], &ret, &pixels);
+        else
+#endif
         if (simd)
             x = psnr_hvs_blocks_avx2(_src, _systride, _dst, _dystride, depth, y, _w, _step,
                                      &mask[0][0], &_csf[0][0], &ret, &pixels);

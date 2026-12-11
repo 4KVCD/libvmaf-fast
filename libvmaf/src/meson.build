@@ -403,6 +403,7 @@ if is_asm_enabled
             feature_src_dir + 'x86/motion_avx512.c',
             feature_src_dir + 'x86/adm_avx512.c',
             feature_src_dir + 'x86/ciede_avx512.c',
+            feature_src_dir + 'x86/psnr_hvs_avx512.c',
             feature_src_dir + 'x86/speed_avx512.c',
         ]
 

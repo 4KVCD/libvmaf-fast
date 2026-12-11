@@ -17,7 +17,7 @@
  */
 
 /*
- * libvmaf-fast: psnr_hvs scores 8 blocks at a time with AVX2 and NEON.
+ * libvmaf-fast: psnr_hvs scores 8 blocks at a time with AVX2 and NEON, 16 with AVX-512.
  * Its scores must be the scalar code's to the last bit.
  * Fails on Arm where GCC builds the library: there only the NEON code fuses its
  * products, with clang the scalar code does, too.
@@ -107,21 +107,34 @@ static int run_psnr_hvs(VmafPicture *ref, VmafPicture *dis, double scores[4])
     return err;
 }
 
+/* With the CPU's best SIMD, and on x86 without AVX-512 too */
+static const unsigned simd_masks[] = {
+    ~0u,
+#if ARCH_X86
+    ~(VMAF_X86_CPU_FLAG_AVX512 | VMAF_X86_CPU_FLAG_AVX512ICL),
+#endif
+};
+enum { SIMD_MASKS = sizeof simd_masks / sizeof simd_masks[0] };
+
 /* Where the scores of one pair with SIMD differ from the scalar code's: NULL if nowhere */
 static char *compare(unsigned bpc, unsigned w, unsigned h, int content, int noise)
 {
     VmafPicture ref, dis;
     mu_assert("alloc", !make_picture(&ref, bpc, w, h, 1, content, 0) &&
                        !make_picture(&dis, bpc, w, h, 1, content, noise));
-    double want[4], got[4];
+    double want[4], got[SIMD_MASKS][4];
     vmaf_set_cpu_flags_mask(0);
     int err = run_psnr_hvs(&ref, &dis, want);
+    for (int i = 0; i < SIMD_MASKS; i++) {
+        vmaf_set_cpu_flags_mask(simd_masks[i]);
+        err |= run_psnr_hvs(&ref, &dis, got[i]);
+    }
     vmaf_set_cpu_flags_mask(~0u);
-    err |= run_psnr_hvs(&ref, &dis, got);
     vmaf_picture_unref(&ref);
     vmaf_picture_unref(&dis);
     mu_assert("psnr_hvs failed", !err);
-    mu_assert("the SIMD psnr_hvs is not the scalar code's", !memcmp(got, want, sizeof got));
+    for (int i = 0; i < SIMD_MASKS; i++)
+        mu_assert("the SIMD psnr_hvs is not the scalar code's", !memcmp(got[i], want, sizeof want));
     return NULL;
 }
 
