@@ -22,8 +22,9 @@
  * psnr_y as well, the psnr extractor's, from the squared errors summed here
  * anyway. Where the CPU has AVX2 or NEON, the sums are made by
  * libvmaf-fast's own kernels and VMAFx's PSNR rows (x86/xpsnr_any_avx2.c,
- * x86/psnr_avx2.c, and their NEON copies in arm64/), a strip of blocks at a
- * time, row by row: the same integers.
+ * x86/psnr_avx2.c, and their NEON copies in arm64/), or with AVX-512 by
+ * x86/xpsnr_avx512icl.c, a strip of blocks at a time, row by row: the same
+ * integers.
  *
  * This file is free software; you can redistribute it and/or modify it
  * under the terms of the GNU Lesser General Public License as published by
@@ -57,9 +58,13 @@
 #include "feature_collector.h"
 #include "feature_extractor.h"
 #include "opt.h"
+#include "xpsnr_strip.h"
 #if ARCH_X86
 #include "x86/psnr_avx2.h"
 #include "x86/xpsnr_any_avx2.h"
+#if HAVE_AVX512
+#include "x86/xpsnr_avx512icl.h"
+#endif
 #define XPSNR_SIMD_FLAG VMAF_X86_CPU_FLAG_AVX2
 #define psnr_sse_line_simd_8 psnr_sse_line_8_avx2
 /* for the samples of at most 12 bits that init takes */
@@ -104,9 +109,10 @@ typedef struct XpsnrState {
     /* a row of zero samples: the pictures before the first */
     void *zeros;
     /* where the CPU has AVX2 or NEON: the sums of a strip's blocks
-     * (x86/xpsnr_any_avx2.c, arm64/xpsnr_any_neon.c), into strip_sse,
-     * strip_sa and strip_ta (w_blk each) */
+     * (x86/xpsnr_any_avx2.c, x86/xpsnr_avx512icl.c, arm64/xpsnr_any_neon.c),
+     * into strip_sse, strip_sa and strip_ta (w_blk each) */
     bool simd;
+    void (*strip_sums)(const XpsnrStrip *st, uint64_t *sse, uint64_t *sa, uint64_t *ta);
     uint64_t *strip_sse, *strip_sa, *strip_ta;
 } XpsnrState;
 
@@ -243,6 +249,11 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     s->num64 = (uint64_t) w * (uint64_t) h * max_error_64;
 #ifdef XPSNR_SIMD_FLAG
     s->simd = !!(vmaf_get_cpu_flags() & XPSNR_SIMD_FLAG);
+    s->strip_sums = bpc == 8 ? xpsnr_strip_simd_8 : xpsnr_strip_simd_16;
+#if ARCH_X86 && HAVE_AVX512
+    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX512ICL)
+        s->strip_sums = bpc == 8 ? xpsnr_strip_avx512icl_8 : xpsnr_strip_avx512icl_16;
+#endif
 #endif
 
     s->sse_luma = malloc(sizeof(double) * s->w_blk * s->h_blk);
@@ -299,8 +310,7 @@ static void smooth_weights(const XpsnrState *s, double *weights)
 
 #ifdef XPSNR_SIMD_FLAG
 /* the sums of the blocks of the strip from row y, block_height rows, into
- * s->strip_sse, strip_sa and strip_ta (x86/xpsnr_any_avx2.c,
- * arm64/xpsnr_any_neon.c) */
+ * s->strip_sse, strip_sa and strip_ta */
 static void strip_simd(XpsnrState *s, const XpsnrPlanes *p, uint32_t y, uint32_t block_height)
 {
     const size_t bytes = s->bpc > 8 ? 2 : 1;
@@ -316,10 +326,7 @@ static void strip_simd(XpsnrState *s, const XpsnrPlanes *p, uint32_t y, uint32_t
         .y_act = a.y_act, .h_act = a.h_act,
         .second_order = s->frame_rate >= 32,
     };
-    if (s->bpc == 8)
-        xpsnr_strip_simd_8(&st, s->strip_sse, s->strip_sa, s->strip_ta);
-    else
-        xpsnr_strip_simd_16(&st, s->strip_sse, s->strip_sa, s->strip_ta);
+    s->strip_sums(&st, s->strip_sse, s->strip_sa, s->strip_ta);
 }
 #endif
 

@@ -428,6 +428,7 @@ if is_asm_enabled
             feature_src_dir + 'x86/vif_avx512icl.c',
             feature_src_dir + 'x86/vif_statistic_avx512icl.c',
             feature_src_dir + 'x86/convolve_avx512icl.c',
+            feature_src_dir + 'x86/xpsnr_avx512icl.c',
         ]
 
         if cc.get_id() == 'msvc'

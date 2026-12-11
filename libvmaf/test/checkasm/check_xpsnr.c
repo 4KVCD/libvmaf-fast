@@ -39,6 +39,9 @@
 
 #if ARCH_X86
 #include "feature/x86/xpsnr_any_avx2.h"
+#if HAVE_AVX512
+#include "feature/x86/xpsnr_avx512icl.h"
+#endif
 #elif ARCH_AARCH64
 #include "feature/arm64/xpsnr_any_neon.h"
 #endif
@@ -147,6 +150,10 @@ static xpsnr_strip_fn get_xpsnr_strip(unsigned cpu_flags, int bytes)
 #if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
         fn = bytes == 1 ? xpsnr_strip_avx2_8 : xpsnr_strip_avx2_16;
+#if HAVE_AVX512
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512ICL)
+        fn = bytes == 1 ? xpsnr_strip_avx512icl_8 : xpsnr_strip_avx512icl_16;
+#endif
 #elif ARCH_AARCH64
     if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
         fn = bytes == 1 ? xpsnr_strip_neon_8 : xpsnr_strip_neon_16;
