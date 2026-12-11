@@ -28,7 +28,7 @@
  * prefetcher does not follow. Row by row, memory is read in order.
  *
  * Each sum is the same integer as the C loops of xpsnr_template.c: every
- * term is computed exactly in 32-bit lanes (for samples of up to 12 bits,
+ * term is computed exactly in 16- or 32-bit lanes (for samples of up to 12 bits,
  * all xpsnr.c takes: |f| < 96 * 4095 for the spatial sums), and a sum of
  * integers does not depend on the order it is added in. A block row's
  * lanes hold at most b / 8 terms, far below 2^32, and are added into the
@@ -56,6 +56,19 @@ static inline __m256i lanes_below(int n)
     return _mm256_cmpgt_epi32(_mm256_set1_epi32(n), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
 }
 
+/* 16-bit lanes 0 .. n - 1 all ones, the rest zero */
+static inline __m256i lanes16_below(int n)
+{
+    return _mm256_cmpgt_epi16(_mm256_set1_epi16((short)n),
+                              _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+}
+
+/* the sums of the pairs of unsigned 16-bit lanes */
+static inline __m256i add_pairs(__m256i v)
+{
+    return _mm256_add_epi32(_mm256_and_si256(v, _mm256_set1_epi32(0xFFFF)), _mm256_srli_epi32(v, 16));
+}
+
 /* the 8 unsigned 32-bit lanes added up */
 static inline uint64_t sum_lanes(__m256i v)
 {
@@ -71,25 +84,21 @@ static inline uint64_t sum_lanes(__m256i v)
 
 #define T uint8_t
 #define FN(name) name##_8
-#define LOAD8_EPI32(p) _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(p)))
 #define LOAD16_EPI16(p) _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(p)))
 #define SSE_ROW(org, rec, w) psnr_sse_line_8_avx2(org, rec, w)
 #include "xpsnr_any_avx2_kernels.h"
 #undef T
 #undef FN
-#undef LOAD8_EPI32
 #undef LOAD16_EPI16
 #undef SSE_ROW
 
 #define T uint16_t
 #define FN(name) name##_16
-#define LOAD8_EPI32(p) _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p)))
 #define LOAD16_EPI16(p) _mm256_loadu_si256((const __m256i *)(p))
 /* FFmpeg sums a row's squared errors in 32 bits */
 #define SSE_ROW(org, rec, w) ((uint32_t) psnr_sse_line_12_avx2(org, rec, w))
 #include "xpsnr_any_avx2_kernels.h"
 #undef T
 #undef FN
-#undef LOAD8_EPI32
 #undef LOAD16_EPI16
 #undef SSE_ROW

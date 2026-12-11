@@ -18,17 +18,17 @@
 
 /*
  * The kernels of x86/xpsnr_any_avx2.c for one sample type, included there
- * with T (the sample type), FN (a name for its functions), LOAD8_EPI32 (8
- * samples into 32-bit lanes), LOAD16_EPI16 (16 samples into 16-bit lanes)
- * and SSE_ROW (VMAFx's squared errors of a row, as a 32-bit sum) defined.
+ * with T (the sample type), FN (a name for its functions), LOAD16_EPI16 (16
+ * samples into 16-bit lanes) and SSE_ROW (VMAFx's squared errors of a row,
+ * as a 32-bit sum) defined.
  *
  * Each kernel sums one row of a block. Each step of a row makes a full
- * vector of results and drops the lanes past the block (lanes_below). Its
- * loads read the picture directly where the row goes on far enough
- * (`readable`: the samples from the block's first column to the row's
- * end); only at the picture's right edge does a step read a zero-filled
- * copy of the samples the C code reads there, so nothing is read past the
- * row.
+ * vector of results and drops the lanes past the block (lanes_below,
+ * lanes16_below). Its loads read the picture directly where the row goes on
+ * far enough (`readable`: the samples from the block's first column to the
+ * row's end); only at the picture's right edge does a step read a
+ * zero-filled copy of the samples the C code reads there, so nothing is
+ * read past the row.
  */
 
 /* Copies n samples of a row and zero-fills the rest of dst's size. */
@@ -40,39 +40,40 @@ static inline void FN(copy_padded)(T *dst, int size, const T *src, int n)
 
 /* --- b_val 1: |12 c - 2 (4 neighbours) - (4 diagonals)| for every sample */
 
-/* |f| of the 8 samples from mid[0], the rows above and below at up and down */
-static inline __m256i FN(highpass8)(const T *up, const T *mid, const T *down)
+/* |f| of the 16 samples from mid[0], the rows above and below at up and down, in
+ * 16-bit lanes: f is the difference of two numbers of at most 12 * 4095, which
+ * fit them without a sign, as one of the two saturating differences does (the
+ * other one is 0) */
+static inline __m256i FN(highpass16)(const T *up, const T *mid, const T *down)
 {
-    const __m256i centre = LOAD8_EPI32(mid);
-    const __m256i sides = _mm256_add_epi32(_mm256_add_epi32(LOAD8_EPI32(mid - 1), LOAD8_EPI32(mid + 1)),
-                                           _mm256_add_epi32(LOAD8_EPI32(up), LOAD8_EPI32(down)));
-    const __m256i corners = _mm256_add_epi32(_mm256_add_epi32(LOAD8_EPI32(up - 1), LOAD8_EPI32(up + 1)),
-                                             _mm256_add_epi32(LOAD8_EPI32(down - 1), LOAD8_EPI32(down + 1)));
-    const __m256i f = _mm256_sub_epi32(_mm256_sub_epi32(_mm256_mullo_epi32(centre, _mm256_set1_epi32(12)),
-                                                        _mm256_slli_epi32(sides, 1)),
-                                       corners);
-    return _mm256_abs_epi32(f);
+    const __m256i sides = _mm256_add_epi16(_mm256_add_epi16(LOAD16_EPI16(mid - 1), LOAD16_EPI16(mid + 1)),
+                                           _mm256_add_epi16(LOAD16_EPI16(up), LOAD16_EPI16(down)));
+    const __m256i corners = _mm256_add_epi16(_mm256_add_epi16(LOAD16_EPI16(up - 1), LOAD16_EPI16(up + 1)),
+                                             _mm256_add_epi16(LOAD16_EPI16(down - 1), LOAD16_EPI16(down + 1)));
+    const __m256i centre = _mm256_mullo_epi16(LOAD16_EPI16(mid), _mm256_set1_epi16(12));
+    const __m256i around = _mm256_add_epi16(_mm256_add_epi16(sides, sides), corners);
+    return _mm256_or_si256(_mm256_subs_epu16(centre, around), _mm256_subs_epu16(around, centre));
 }
 
 /* columns x_act .. w_act - 1 of the row at mid */
 static inline uint64_t FN(highpass_row)(int x_act, int w_act, const T *mid, ptrdiff_t o, int readable)
 {
     __m256i row = _mm256_setzero_si256();
-    for (int x = x_act; x < w_act; x += 8) {
+    for (int x = x_act; x < w_act; x += 16) {
         const int n = w_act - x;  /* results of the block left */
         __m256i f;
-        if (x + 9 <= readable) {  /* columns x - 1 .. x + 8 */
-            f = FN(highpass8)(mid - o + x, mid + x, mid + o + x);
+        if (x + 17 <= readable) {  /* columns x - 1 .. x + 16 */
+            f = FN(highpass16)(mid - o + x, mid + x, mid + o + x);
         } else {
-            /* the C code's columns x - 1 .. w_act (n < 8 here) */
-            T rows[3][10];
+            /* the C code's columns x - 1 .. w_act (n < 16 here) */
+            T rows[3][18];
             for (int r = 0; r < 3; r++)
-                FN(copy_padded)(rows[r], 10, mid + (r - 1) * o + x - 1, n + 2);
-            f = FN(highpass8)(rows[0] + 1, rows[1] + 1, rows[2] + 1);
+                FN(copy_padded)(rows[r], 18, mid + (r - 1) * o + x - 1, n + 2);
+            f = FN(highpass16)(rows[0] + 1, rows[1] + 1, rows[2] + 1);
         }
-        if (n < 8)
-            f = _mm256_and_si256(f, lanes_below(n));
-        row = _mm256_add_epi32(row, f);
+        if (n < 16)
+            f = _mm256_and_si256(f, lanes16_below(n));
+        row = _mm256_add_epi32(row, add_pairs(f));
     }
     return sum_lanes(row);
 }
@@ -172,10 +173,7 @@ static inline uint64_t FN(temporal_row)(int width, const T *p0, const T *p1, con
     for (int x = 0; x < width; x += 16) {
         const int n = width - x;  /* samples of the block left */
         if (x + 16 <= readable) {
-            /* the 16-bit lanes below n */
-            const __m256i keep = n < 16 ? _mm256_cmpgt_epi16(_mm256_set1_epi16((short) n),
-                                              _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15))
-                                        : all;
+            const __m256i keep = n < 16 ? lanes16_below(n) : all;
             row = _mm256_add_epi32(row, FN(temporal16)(p0 + x, p1 + x, p2 + x, keep));
         } else {
             /* the C code's n < 16 samples; zeros give t = 0 */
