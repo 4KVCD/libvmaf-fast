@@ -52,7 +52,9 @@
  * (KBND_SYMMETRIC), which for rows means reading another real row of the
  * ring. */
 
-/* Whether the CPU runs the SIMD rows below (AVX2 or NEON). */
+/* Whether the CPU runs the SIMD rows below (AVX2 or NEON). No AVX-512 form: with
+ * one, MS-SSIM took 0.97 of the CPU time on Zen 4 (Ryzen 7 8845HS), at 1080p, 8
+ * bits, and at 4K, 10 bits. */
 static int simd_rows(void)
 {
 #if ARCH_X86

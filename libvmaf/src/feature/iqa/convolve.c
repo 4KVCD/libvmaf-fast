@@ -108,7 +108,8 @@ void _iqa_convolve_ws(float *img, int w, int h, const struct _kernel *k, float *
     /* libvmaf-fast: the 1D filter below for AVX2 (x86/convolve_avx2.c): the
      * same float products added in double in the same order, so the same
      * result. It needs scale 1 (a normalized kernel) and both 1D kernels, not
-     * too long, as every SSIM window here has. */
+     * too long, as every SSIM window here has. An AVX-512 form was no faster
+     * on Zen 4 (Ryzen 7 8845HS). */
     if ((vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2) && k->normalized &&
         k->kernel_h && k->kernel_v &&
         k->w <= CONVOLVE_AVX2_MAX_TAPS && k->h <= CONVOLVE_AVX2_MAX_TAPS) {

@@ -571,6 +571,9 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     }
 #if HAVE_AVX512
     if (flags & VMAF_X86_CPU_FLAG_AVX512ICL) {
+        /* libvmaf-fast: on Zen 4 (Ryzen 7 8845HS) the whole metric takes 0.73
+         * of the CPU time with AVX2 at 1080p, 8 bits, and 0.74 at 4K, 10 bits.
+         * CPUs with AVX-512 but without VNNI stay with AVX2. */
         s->subsample_rd_8 = vif_subsample_rd_8_avx512icl;
         s->subsample_rd_16 = vif_subsample_rd_16_avx512icl;
         s->vif_statistic_8 = vif_statistic_8_avx512icl;

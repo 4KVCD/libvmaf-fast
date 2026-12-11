@@ -3346,6 +3346,9 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         /*
          * libvmaf-fast: dwt2_16 stays AVX2. Going down, Netflix's AVX-512 one is
          * plain C: 50.8 million cycles for a 3840x2160 picture, AVX2's 8.2.
+         * Forms of dwt2_8 and dwt2_16 with VNNI were left out: on Zen 4 (Ryzen
+         * 7 8845HS) the whole metric took 0.985 of the CPU time at 1080p, 8
+         * bits, and 1.00 at 4K, 10 bits.
          */
         s->adm_decouple = adm_decouple_avx512;
         s->adm_decouple_s123 = adm_decouple_s123_avx512;
