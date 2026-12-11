@@ -507,13 +507,12 @@ int vif_buffer_alloc(VifBuffer *buf, unsigned w, unsigned h, unsigned bpc)
 
     buf->stride = ALIGN_CEIL(w << hbd);
     buf->stride_16 = ALIGN_CEIL(w * sizeof(uint16_t));
-    buf->stride_32 = ALIGN_CEIL(w * sizeof(uint32_t));
     buf->stride_tmp = ALIGN_CEIL((MAX_ALIGN + w + MAX_ALIGN) * sizeof(uint32_t));
     const size_t frame_size = buf->stride * h;
     const size_t pad_size = buf->stride * 8;
     const size_t data_sz =
         2 * (pad_size + frame_size + pad_size) + 2 * (h * buf->stride_16) +
-        5 * (buf->stride_32) + 7 * buf->stride_tmp;
+        7 * buf->stride_tmp;
     void *data = aligned_malloc(data_sz, MAX_ALIGN);
     if (!data) return -ENOMEM;
     memset(data, 0, data_sz);
@@ -523,11 +522,6 @@ int vif_buffer_alloc(VifBuffer *buf, unsigned w, unsigned h, unsigned bpc)
     buf->dis = data; data = (char *)data + frame_size + pad_size;
     buf->mu1 = data; data = (char *)data + h * buf->stride_16;
     buf->mu2 = data; data = (char *)data + h * buf->stride_16;
-    buf->mu1_32 = data; data = (char *)data + buf->stride_32;
-    buf->mu2_32 = data; data = (char *)data + buf->stride_32;
-    buf->ref_sq = data; data = (char *)data + buf->stride_32;
-    buf->dis_sq = data; data = (char *)data + buf->stride_32;
-    buf->ref_dis = data; data = (char *)data + buf->stride_32;
     buf->tmp.mu1 = data; data = (char *)data + buf->stride_tmp;
     buf->tmp.mu2 = data; data = (char *)data + buf->stride_tmp;
     buf->tmp.ref = data; data = (char *)data + buf->stride_tmp;
@@ -573,7 +567,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     if (flags & VMAF_X86_CPU_FLAG_AVX512ICL) {
         /* libvmaf-fast: on Zen 4 (Ryzen 7 8845HS) the whole metric takes 0.73
          * of the CPU time with AVX2 at 1080p, 8 bits, and 0.74 at 4K, 10 bits.
-         * CPUs with AVX-512 but without VNNI stay with AVX2. */
+         * CPUs whose AVX-512 is older than Ice Lake's (the flag) stay with AVX2. */
         s->subsample_rd_8 = vif_subsample_rd_8_avx512icl;
         s->subsample_rd_16 = vif_subsample_rd_16_avx512icl;
         s->vif_statistic_8 = vif_statistic_8_avx512icl;

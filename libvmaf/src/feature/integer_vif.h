@@ -49,11 +49,6 @@ typedef struct VifBuffer {
     void *dis;
     uint16_t *mu1;
     uint16_t *mu2;
-    uint32_t *mu1_32;
-    uint32_t *mu2_32;
-    uint32_t *ref_sq;
-    uint32_t *dis_sq;
-    uint32_t *ref_dis;
 
     struct {
         uint32_t *mu1;
@@ -67,7 +62,6 @@ typedef struct VifBuffer {
 
     ptrdiff_t stride;
     ptrdiff_t stride_16;
-    ptrdiff_t stride_32;
     ptrdiff_t stride_tmp;
 } VifBuffer;
 

@@ -17,7 +17,6 @@
  */
 #define CONVOLVE_AVX2_MAX_TAPS 15
 void iqa_convolve_avx2(float *img, int w, int h, const float *kernel_h, const float *kernel_v,
-                       int kw, int kh, int normalized, float *workspace, float *result, int *rw,
-                       int *rh);
+                       int kw, int kh, float *workspace, float *result, int *rw, int *rh);
 
 #endif /* LIBVMAF_FEATURE_X86_CONVOLVE_AVX2_H */

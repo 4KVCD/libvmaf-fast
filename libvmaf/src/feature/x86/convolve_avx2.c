@@ -180,15 +180,12 @@ static void filter_down(float *out, ptrdiff_t out_stride, const float *in, ptrdi
 }
 
 void iqa_convolve_avx2(float *img, int w, int h, const float *kernel_h, const float *kernel_v,
-                       int kw, int kh, int normalized, float *workspace, float *result, int *rw,
-                       int *rh)
+                       int kw, int kh, float *workspace, float *result, int *rw, int *rh)
 {
     assert(img != NULL);
     assert(kernel_h != NULL);
     assert(kernel_v != NULL);
     assert(kw <= MAX_TAPS && kh <= MAX_TAPS);
-    assert(normalized == 1);
-    (void)normalized;
 
     const int dst_w = w - kw + 1;
     const int dst_h = h - kh + 1;

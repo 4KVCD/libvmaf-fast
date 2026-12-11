@@ -250,6 +250,8 @@ static double calc_psnrhvs(const unsigned char *_src, int _systride,
 #if ARCH_X86
     const int simd = !!(vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2);
 #if HAVE_AVX512
+    /* libvmaf-fast: on Zen 4 (Ryzen 7 8845HS) the whole metric takes 0.88 of the
+     * CPU time with AVX2 at 1080p, 8 bits, and 0.97 at 4K, 10 bits. */
     const int avx512 = (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX512) && _step == PSNR_HVS_AVX512_STEP;
 #endif
 #elif ARCH_AARCH64
