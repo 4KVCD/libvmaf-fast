@@ -123,6 +123,8 @@ static bool spatial_pooling_sparse(const float *c_values, const uint64_t *groups
 static bool spatial_pooling_sparse_avx2(const float *c_values, const uint64_t *groups, double topk, unsigned width,
                                         unsigned height, double *result);
 #elif ARCH_AARCH64
+static bool spatial_pooling_sparse_neon(const float *c_values, const uint64_t *groups, double topk, unsigned width,
+                                        unsigned height, double *result);
 /* calculate_c_values with the NEON kernels (defined after it) */
 static void calculate_c_values_neon(VmafPicture *pic, const VmafPicture *mask_pic,
                                     float *c_values, uint16_t *histograms, uint16_t window_size,
@@ -641,6 +643,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         s->filter_mode_callback = filter_mode_neon;
         s->decimate_callback = decimate_neon;
         s->mask_row_callback = cambi_mask_row_neon;
+        s->sparse_pooling_callback = spatial_pooling_sparse_neon;
     }
 #endif
 
@@ -1439,6 +1442,18 @@ static bool spatial_pooling_sparse_avx2(const float *c_values, const uint64_t *g
     int topk_num_elements = clip(topk * num_elements, 1, num_elements);
     double sum;
     if (!cambi_sum_groups_avx2(c_values, groups, width, height, topk_num_elements, &sum)) return false;
+    *result = sum / topk_num_elements;
+    return true;
+}
+#elif ARCH_AARCH64
+/* libvmaf-fast: spatial_pooling_sparse() with NEON: the same decision and the same bits */
+static bool spatial_pooling_sparse_neon(const float *c_values, const uint64_t *groups, double topk, unsigned width,
+                                        unsigned height, double *result) {
+    (void)groups;
+    int num_elements = height * width;
+    int topk_num_elements = clip(topk * num_elements, 1, num_elements);
+    double sum;
+    if (!cambi_sum_sparse_neon(c_values, num_elements, topk_num_elements, &sum)) return false;
     *result = sum / topk_num_elements;
     return true;
 }

@@ -1155,6 +1155,70 @@ static char *test_avx2_sparse_pooling_is_the_scalar_pooling()
     }
     return NULL;
 }
+#elif ARCH_AARCH64
+/* spatial_pooling_sparse's two versions on n values of which `nonzero` are
+ * above 0, for the top k: the same decision, and the same bits of the mean. */
+static int sparse_pooling_matches(const float *values, int n, int nonzero, int k)
+{
+    const double topk = (k + 0.5) / n;  /* k after the cut to an int */
+    double got = -1.0, want = -1.0;
+    const bool taken = spatial_pooling_sparse(values, NULL, topk, n, 1, &want);
+    return taken == (nonzero <= k) &&
+           spatial_pooling_sparse_neon(values, NULL, topk, n, 1, &got) == taken &&
+           !memcmp(&got, &want, sizeof got);
+}
+
+static char *test_neon_sparse_pooling_is_the_scalar_pooling()
+{
+    vmaf_init_cpu();
+    if (!(vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON)) return NULL;
+    /* below 8, every n % 8, and more than the NEON code's blocks of 4096 */
+    static const int counts[] = { 1, 2, 7, 8, 9, 18, 27, 36, 45, 54, 63, 4096, 4099, 12301 };
+    static float values[12301];
+    uint32_t state = 7;
+    for (size_t c = 0; c < sizeof counts / sizeof counts[0]; c++) {
+        const int n = counts[c];
+        for (int percent = 0; percent <= 100; percent += 20) {
+            int nonzero = 0;
+            for (int i = 0; i < n; i++) {
+                state = state * 1664525u + 1013904223u;
+                const bool above_0 = (int)((state >> 8) % 100) < percent;
+                state = state * 1664525u + 1013904223u;
+                /* 2^-30 to 2^16 with full mantissas: c-values are 0.5 to
+                 * thousands, the small ones make the order of adding show */
+                const float value = ldexpf(1.0f + (state >> 9) * 0x1p-23f, (int)(state % 46) - 30);
+                values[i] = above_0 ? value : i % 3 ? 0.0f : -0.0f;
+                nonzero += above_0;
+            }
+            for (int k = nonzero - 1; k <= nonzero + 1; k++) {
+                if (k >= 1 && k <= n)
+                    mu_assert("NEON sparse pooling differs", sparse_pooling_matches(values, n, nonzero, k));
+            }
+        }
+        /* a negative value and NaN, in the vectors (of the second block too) and in the tail */
+        static const float bad[] = { -0.5f, -0x1p-149f, NAN };
+        const int places[] = { 0, n / 2, n - 1 };
+        for (int b = 0; b < 9; b++) {
+            const float kept = values[places[b / 3]];
+            double result;
+            values[places[b / 3]] = bad[b % 3];
+            mu_assert("NEON sparse pooling takes a negative value or NaN",
+                      !spatial_pooling_sparse_neon(values, NULL, 1.0, n, 1, &result));
+            values[places[b / 3]] = kept;
+        }
+        /* the smallest and the largest value above 0 */
+        for (int i = 0; i < n; i++)
+            values[i] = 0.0f;
+        values[0] = values[n - 1] = 0x1p-149f;
+        values[n / 2] = INFINITY;
+        const int nonzero = n < 3 ? n : 3;
+        for (int k = nonzero - 1; k <= nonzero; k++) {
+            if (k >= 1)
+                mu_assert("NEON sparse pooling differs at the limits", sparse_pooling_matches(values, n, nonzero, k));
+        }
+    }
+    return NULL;
+}
 #endif
 
 static char *test_validate_image_hbd()
@@ -1220,6 +1284,8 @@ char *run_tests()
     mu_run_test(test_average_topk_elements);
 #if ARCH_X86
     mu_run_test(test_avx2_sparse_pooling_is_the_scalar_pooling);
+#elif ARCH_AARCH64
+    mu_run_test(test_neon_sparse_pooling_is_the_scalar_pooling);
 #endif
     mu_run_test(test_simd_preprocessing_is_the_scalar_preprocessing);
 

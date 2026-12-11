@@ -19,7 +19,7 @@
 /*
  * libvmaf-fast's NEON code for CAMBI's kernels, each the scalar code of
  * cambi.c lane by lane (x86/cambi_avx2.c has the AVX2 ones).
- * All but the c-values are integer work. A c-value is the largest of a few
+ * All but the c-values and their sum are integer work. A c-value is the largest of a few
  * float products, each one IEEE multiply of the same two floats as the
  * scalar code's, so the same float; NEON has no gather, so the histogram
  * and reciprocal_lut entries are read one lane at a time.
@@ -454,4 +454,58 @@ void cambi_anti_dither_row_neon(uint16_t *row, const uint16_t *below, int width)
     }
     for (; j < width - 1; j++)
         row[j] = (row[j] + row[j + 1] + below[j] + below[j + 1]) >> 2;
+}
+
+/* How many values cambi_sum_sparse_neon() adds between two looks at the count:
+ * a multiple of 8. */
+#define SPARSE_SUM_BLOCK 4096
+
+/* The sum of values[0..n) if none is negative or NaN and at most k are not 0,
+ * else false: cambi.c's spatial_pooling_sparse(). Its eight accumulators are
+ * the lanes of four vectors, so every double is added in the same order and the
+ * sum has the same bits. It gives up after the first block with which more
+ * than k values are not 0, as the count only grows. */
+bool cambi_sum_sparse_neon(const float *values, int n, int k, double *sum)
+{
+    float64x2_t acc01 = vdupq_n_f64(0);
+    float64x2_t acc23 = vdupq_n_f64(0);
+    float64x2_t acc45 = vdupq_n_f64(0);
+    float64x2_t acc67 = vdupq_n_f64(0);
+    const int vector_end = n & ~7;
+    int nonzero = 0;
+    int i = 0;
+    while (i < vector_end) {
+        const int block_end = vector_end - i > SPARSE_SUM_BLOCK ? i + SPARSE_SUM_BLOCK : vector_end;
+        nonzero += block_end - i;
+        uint32x4_t zeros0 = vdupq_n_u32(0);  /* minus each lane's values that are 0 */
+        uint32x4_t zeros1 = vdupq_n_u32(0);
+        float32x4_t lowest = vdupq_n_f32(0);  /* NaN where one was: FMIN keeps it */
+        for (; i < block_end; i += 8) {
+            const float32x4_t v0 = vld1q_f32(values + i);
+            const float32x4_t v1 = vld1q_f32(values + i + 4);
+            acc01 = vaddq_f64(acc01, vcvt_f64_f32(vget_low_f32(v0)));
+            acc23 = vaddq_f64(acc23, vcvt_high_f64_f32(v0));
+            acc45 = vaddq_f64(acc45, vcvt_f64_f32(vget_low_f32(v1)));
+            acc67 = vaddq_f64(acc67, vcvt_high_f64_f32(v1));
+            zeros0 = vaddq_u32(zeros0, vceqzq_f32(v0));
+            zeros1 = vaddq_u32(zeros1, vceqzq_f32(v1));
+            lowest = vminq_f32(lowest, vminq_f32(v0, v1));
+        }
+        nonzero += vaddvq_s32(vreinterpretq_s32_u32(vaddq_u32(zeros0, zeros1)));
+        if (!(vminvq_f32(lowest) >= 0.0f) || nonzero > k)
+            return false;
+    }
+
+    double tail = vgetq_lane_f64(acc01, 0);
+    for (; i < n; i++) {
+        if (!(values[i] >= 0.0f))
+            return false;
+        tail += values[i];
+        nonzero += values[i] != 0.0f;
+    }
+    if (nonzero > k)
+        return false;
+    acc01 = vsetq_lane_f64(tail, acc01, 0);
+    *sum = (vaddvq_f64(acc01) + vaddvq_f64(acc23)) + (vaddvq_f64(acc45) + vaddvq_f64(acc67));
+    return true;
 }
