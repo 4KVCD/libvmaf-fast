@@ -949,8 +949,15 @@ static int validate_pic_params(VmafContext *vmaf, VmafPicture *ref,
     {
         return -EINVAL;
     }
-    if ((ref->bpc != dist->bpc) && (ref->bpc != vmaf->pic_params.bpc))
+    // libvmaf-fast: Netflix's && let a pair of two bit depths through, and a
+    // change of depth between pairs.
+    if ((ref->bpc != dist->bpc) || (ref->bpc != vmaf->pic_params.bpc)) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "the reference has %u bits a sample, the distorted %u, the "
+                 "first picture %u; all must be the same\n",
+                 ref->bpc, dist->bpc, vmaf->pic_params.bpc);
         return -EINVAL;
+    }
     if (ref_priv->buf_type != dist_priv->buf_type)
         return -EINVAL;
 

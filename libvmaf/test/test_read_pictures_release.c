@@ -94,6 +94,38 @@ static char *test_rejected_pair_released()
     return NULL;
 }
 
+static int read_pair_of(VmafContext *vmaf, unsigned ref_bpc,
+                        unsigned dist_bpc, unsigned index)
+{
+    VmafPicture ref, dist;
+    int err = vmaf_picture_alloc(&ref, VMAF_PIX_FMT_YUV420P, ref_bpc, 32, 32);
+    err |= vmaf_picture_alloc(&dist, VMAF_PIX_FMT_YUV420P, dist_bpc, 32, 32);
+    if (err) return err;
+    for (unsigned i = 0; i < 3; i++) {
+        memset(ref.data[i], 0, ref.stride[i] * ref.h[i]);
+        memset(dist.data[i], 0, dist.stride[i] * dist.h[i]);
+    }
+    return vmaf_read_pictures(vmaf, &ref, &dist, index);
+}
+
+static char *test_one_bit_depth()
+{
+    VmafContext *vmaf = open_context();
+    mu_assert("problem during open_context", vmaf);
+    mu_assert("10-bit reference with an 8-bit test accepted",
+              read_pair_of(vmaf, 10, 8, 0) == -EINVAL);
+    mu_assert("8-bit reference with a 10-bit test accepted",
+              read_pair_of(vmaf, 8, 10, 0) == -EINVAL);
+    mu_assert("10-bit pair refused", !read_pair_of(vmaf, 10, 10, 0));
+    mu_assert("8-bit pair after a 10-bit one accepted",
+              read_pair_of(vmaf, 8, 8, 1) == -EINVAL);
+    mu_assert("10-bit pair refused", !read_pair_of(vmaf, 10, 10, 1));
+    mu_assert("problem during vmaf_read_pictures flush",
+              !vmaf_read_pictures(vmaf, NULL, NULL, 0));
+    mu_assert("problem during vmaf_close", !vmaf_close(vmaf));
+    return NULL;
+}
+
 static char *test_unref_after_error_is_harmless()
 {
     VmafContext *vmaf = open_context();
@@ -193,6 +225,7 @@ static char *test_pic_pool_pair_released()
 char *run_tests()
 {
     mu_run_test(test_rejected_pair_released);
+    mu_run_test(test_one_bit_depth);
     mu_run_test(test_unref_after_error_is_harmless);
     mu_run_test(test_calls_that_take_nothing);
     mu_run_test(test_pic_pool_pair_released);
