@@ -17,7 +17,8 @@
  */
 
 /*
- * libvmaf-fast: iqa/convolve.c's 1D separable filter for NEON. Each output is the scalar code's
+ * libvmaf-fast's NEON copy of x86/convolve_avx2.c: iqa/convolve.c's 1D
+ * separable filter. Each output is the scalar code's
  *
  *     double sum = 0.0;
  *     for (each tap) sum += img[i] * k[j];
@@ -94,7 +95,7 @@ void iqa_convolve_neon(float *img, int w, int h, const float *kernel_h, const fl
     /* horizontal: cache row ky, columns uc .. uc + dst_w - 1. The scalar
      * code also writes row dst_h + vc for an even-tap kernel, which the
      * vertical pass never reads (and which is past the cache), so it is
-     * skipped. */
+     * skipped as in x86/convolve_avx2.c. */
     for (int ky = 0; ky < dst_h + 2 * vc - kh_even; ky++) {
         const ptrdiff_t row = (ptrdiff_t)ky * w;
         filter_row(img + row, 1, kw, kernel_h, dst_w, cache + row + uc);

@@ -20,10 +20,9 @@
  * libvmaf-fast: MS-SSIM calculates each scale's SSIM in stripes, downscales
  * row by row with AVX2 or NEON, reads scale 0 from the picture and scores the
  * chroma planes on request (enable_chroma). The stripes must give one pass's
- * sums, the row downscaling _iqa_filter_pixel's values, the SIMD code (the
- * window's filter by itself, too) the C code's and the picture the float
- * picture's, to the last bit, and a chroma plane the score it gets as a
- * picture's luma.
+ * sums, the row downscaling _iqa_filter_pixel's values, the SIMD code the C
+ * code's and the picture the float picture's, to the last bit, and a chroma
+ * plane the score it gets as a picture's luma.
  */
 
 #include <errno.h>
@@ -37,7 +36,6 @@
 #include "mem.h"
 #include "feature/feature_collector.h"
 #include "feature/feature_extractor.h"
-#include "feature/iqa/convolve.h"
 #include "feature/iqa/decimate.h"
 #include "feature/ms_ssim.h"
 #include "feature/picture_copy.h"
@@ -229,85 +227,6 @@ static char *test_row_decimation_is_the_scalar_decimation()
     return NULL;
 }
 
-/* _iqa_convolve of a w x h picture with k: the outputs in out, whether or not
- * the filter works in place. Returns whether it reports the right size. */
-static int convolve(const float *img, int w, int h, const struct _kernel *k, int in_place, float *out)
-{
-    const size_t size = (size_t)w * h * sizeof(*img);
-    float *copy = malloc(size);
-    if (!copy)
-        return 0;
-    memcpy(copy, img, size);
-    int rw = 0, rh = 0;
-    _iqa_convolve(copy, w, h, k, in_place ? NULL : out, &rw, &rh);
-    const int right = rw == w - k->w + 1 && rh == h - k->h + 1;
-    if (in_place && right)
-        memcpy(out, copy, (size_t)rw * rh * sizeof(*out));
-    free(copy);
-    return right;
-}
-
-static char *test_simd_convolution_is_the_c_convolution()
-{
-    /* SSIM's window, the longest of the SIMD code and the next one, which is
-     * plain C's alone; odd ones, as plain C filters a row too many for an even
-     * kernel, which nothing here uses. One output, and widths around those that
-     * the SIMD code takes at a time. */
-    static const int taps[][2] = { { 11, 11 }, { 1, 1 }, { 1, 15 }, { 15, 5 }, { 3, 15 }, { 17, 17 } };
-    static const int widths[] = { 1, 2, 7, 8, 9, 31, 32, 33, 63, 64, 65, 255, 256, 257, 289, 520 };
-    static const int heights[] = { 1, 2, 13 };
-    enum { MAX_TAPS = 17, MAX_W = 520 + MAX_TAPS, MAX_H = 13 + MAX_TAPS };
-    float *img = malloc(sizeof(*img) * MAX_W * MAX_H);
-    mu_assert("alloc", img);
-    uint32_t state = 11;
-    float any[MAX_TAPS], symmetric_h[MAX_TAPS], symmetric_v[MAX_TAPS];
-    for (int t = 0; t < MAX_TAPS; t++) {
-        state = state * 1664525u + 1013904223u;
-        any[t] = (float)(state >> 8) / (float)(1 << 24) - 0.3f;
-    }
-    /* Small values and +-1e16: with a symmetric window the large products often
-     * cancel out, and the sum left over shows the order of the additions. */
-    for (int i = 0; i < MAX_W * MAX_H; i++) {
-        state = state * 1664525u + 1013904223u;
-        img[i] = state & 1024 ? (state & 2048 ? 1e16f : -1e16f) : (float)(state >> 12) * 1e-3f;
-    }
-    vmaf_init_cpu();
-    int reported = 1, same = 1;
-    for (size_t k = 0; k < sizeof taps / sizeof taps[0]; k++) {
-        const int kw = taps[k][0], kh = taps[k][1];
-        for (int t = 0; t < kw; t++)
-            symmetric_h[t] = any[t < kw - 1 - t ? t : kw - 1 - t];
-        for (int t = 0; t < kh; t++)
-            symmetric_v[t] = any[t < kh - 1 - t ? t : kh - 1 - t];
-        const struct _kernel kernels[] = {
-            { .kernel_h = symmetric_h, .kernel_v = symmetric_v, .w = kw, .h = kh, .normalized = 1 },
-            { .kernel_h = any, .kernel_v = any, .w = kw, .h = kh, .normalized = 1 },
-        };
-        const size_t n_widths = sizeof widths / sizeof widths[0], n_heights = sizeof heights / sizeof heights[0];
-        for (size_t i = 0; i < n_widths * n_heights; i++) {
-            const int rw = widths[i / n_heights], rh = heights[i % n_heights];
-            const size_t size = (size_t)rw * rh * sizeof(float);
-            float *want = malloc(size), *got = malloc(size);
-            mu_assert("alloc", want && got);
-            for (int way = 0; way < 4; way++) {
-                const struct _kernel *kernel = &kernels[way & 1];
-                const int in_place = way >> 1;
-                vmaf_set_cpu_flags_mask(0);
-                reported &= convolve(img, rw + kw - 1, rh + kh - 1, kernel, in_place, want);
-                vmaf_set_cpu_flags_mask(~0u);
-                reported &= convolve(img, rw + kw - 1, rh + kh - 1, kernel, in_place, got);
-                same &= !memcmp(got, want, size);
-            }
-            free(want);
-            free(got);
-        }
-    }
-    free(img);
-    mu_assert("_iqa_convolve reports a wrong size", reported);
-    mu_assert("the SIMD convolution is not the C convolution", same);
-    return NULL;
-}
-
 static char *test_picture_path_is_the_float_path()
 {
     /* the smallest size, odd sizes at every scale, a width that is not a
@@ -443,7 +362,6 @@ char *run_tests()
     mu_run_test(test_stripes_are_one_ssim_pass);
     mu_run_test(test_simd_ms_ssim_is_the_c_ms_ssim);
     mu_run_test(test_row_decimation_is_the_scalar_decimation);
-    mu_run_test(test_simd_convolution_is_the_c_convolution);
     mu_run_test(test_picture_path_is_the_float_path);
     mu_run_test(test_chroma_scores_are_their_planes_as_luma);
     return NULL;

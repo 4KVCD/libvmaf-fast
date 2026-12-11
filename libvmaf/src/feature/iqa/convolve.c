@@ -105,15 +105,13 @@ void _iqa_convolve_ws(float *img, int w, int h, const struct _kernel *k, float *
 #ifdef IQA_CONVOLVE_1D
 
 #if ARCH_X86
-    /* libvmaf-fast: the 1D filter below for AVX2 (x86/convolve_avx2.c): the
-     * same float products added in double in the same order, so the same
-     * result. It needs scale 1 (a normalized kernel) and both 1D kernels, not
-     * too long, as every SSIM window here has. An AVX-512 form was no faster
-     * in a trial on Zen 4 (Ryzen 7 8845HS); its CPU time was not measured. */
+    /* libvmaf-fast: VMAFx's AVX2 copy of the 1D filter below
+     * (x86/convolve_avx2.c): the same float products added in double in the
+     * same order, so the same result. It needs scale 1 (a normalized
+     * kernel) and both 1D kernels, as every SSIM window here has. */
     if ((vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2) && k->normalized &&
-        k->kernel_h && k->kernel_v &&
-        k->w <= CONVOLVE_AVX2_MAX_TAPS && k->h <= CONVOLVE_AVX2_MAX_TAPS) {
-        iqa_convolve_avx2(img, w, h, k->kernel_h, k->kernel_v, k->w, k->h, cache, result, rw, rh);
+        k->kernel_h && k->kernel_v) {
+        iqa_convolve_avx2(img, w, h, k->kernel_h, k->kernel_v, k->w, k->h, 1, cache, result, rw, rh);
         return;
     }
 #elif ARCH_AARCH64
