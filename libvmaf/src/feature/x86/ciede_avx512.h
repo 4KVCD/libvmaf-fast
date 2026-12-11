@@ -1,6 +1,7 @@
 /**
  *
  *  Copyright 2016-2020 Netflix, Inc.
+ *  SPDX-License-Identifier: BSD-2-Clause-Patent
  *
  *     Licensed under the BSD+Patent License (the "License");
  *     you may not use this file except in compliance with the License.
@@ -16,14 +17,14 @@
  *
  */
 
-#ifndef X86_AVX512_VIF_H_
-#define X86_AVX512_VIF_H_
+#ifndef X86_AVX512_CIEDE_H_
+#define X86_AVX512_CIEDE_H_
 
-#include "feature/integer_vif.h"
-#include "config.h"
+#include <stdint.h>
 
-void vif_statistic_8_avx512(struct VifPublicState *s, float *num, float *den, unsigned w, unsigned h);
+/* ciede2000_avx2(), and lab_colors_avx2() for 1 <= n <= 64: the same floats. Every
+ * array has room up to a multiple of 8. */
+void ciede2000_avx512(const float *const lab[6], unsigned n, float k25_7, float *de00);
+void lab_colors_avx512(const uint16_t *const yuv[3], unsigned n, unsigned bpc, float *const lab[3]);
 
-void vif_statistic_16_avx512(struct VifPublicState *s, float *num, float *den, unsigned w, unsigned h, int bpc, int scale);
-
-#endif /* X86_AVX512_VIF_H_ */
+#endif /* X86_AVX512_CIEDE_H_ */

@@ -17,7 +17,7 @@
  */
 
 /*
- * libvmaf-fast: psnr_hvs scores 8 blocks at a time with AVX2 and NEON.
+ * libvmaf-fast: psnr_hvs scores 8 blocks at a time with AVX2 and NEON, 16 with AVX-512.
  * Its scores must be the scalar code's to the last bit.
  * Fails on Arm where GCC builds the library: there only the NEON code fuses its
  * products, with clang the scalar code does, too.
@@ -33,11 +33,19 @@
 #include "feature/feature_extractor.h"
 #include "libvmaf/picture.h"
 
-/* Noise over gradients, flat squares (blocks without variance) and hard
- * edges in every plane; the distorted picture is the reference with noise
- * of seed-dependent strength, none in places. */
+/* What the pictures hold */
+enum {
+    MIXED,    /* gradients, flat squares (blocks without variance) and hard edges */
+    LOWEST,   /* the lowest sample alone */
+    HIGHEST,  /* the highest one alone: the largest first coefficient */
+    EXTREMES, /* the two in an uneven checkerboard: large coefficients in other places */
+    RANDOM,   /* any sample */
+    CONTENTS
+};
+
+/* The distorted picture is the reference with noise below `noise`, none in places. */
 static int make_picture(VmafPicture *pic, unsigned bpc, unsigned w, unsigned h, uint32_t seed,
-                        int noise)
+                        int content, int noise)
 {
     int err = vmaf_picture_alloc(pic, VMAF_PIX_FMT_YUV420P, bpc, w, h);
     if (err) return err;
@@ -53,10 +61,18 @@ static int make_picture(VmafPicture *pic, unsigned bpc, unsigned w, unsigned h, 
                 else if (((x / 13) + (y / 9)) % 7 == 0)
                     value = (x & 1) ? peak : 0;         /* edges */
                 state = state * 1664525u + 1013904223u;
-                if (noise && (x / 40) % 4)
-                    value += (state >> 24) % (unsigned)noise;
-                if (value > peak)
-                    value = peak;
+                if (content == LOWEST || content == HIGHEST)
+                    value = content == HIGHEST ? peak : 0;
+                else if (content == EXTREMES)
+                    value = ((x * 2654435761u ^ y * 1013904223u) >> 13) % 2 ? peak : 0;
+                else if (content == RANDOM)
+                    value = (x * 2654435761u ^ (y * 64 + x) * 1013904223u) >> (32 - bpc);
+                if (noise && (x / 40) % 4) {
+                    const uint32_t change = (state >> 16) % (unsigned)noise;
+                    value = value >= change ? value - change : value + change;
+                    if (value > peak)
+                        value = peak;
+                }
                 if (bpc > 8)
                     ((uint16_t *)row)[x] = (uint16_t)value;
                 else
@@ -91,31 +107,76 @@ static int run_psnr_hvs(VmafPicture *ref, VmafPicture *dis, double scores[4])
     return err;
 }
 
-static char *test_simd_psnr_hvs_is_the_scalar_psnr_hvs()
+/* With the CPU's best SIMD, and on x86 without AVX-512 too */
+static const unsigned simd_masks[] = {
+    ~0u,
+#if ARCH_X86
+    ~(VMAF_X86_CPU_FLAG_AVX512 | VMAF_X86_CPU_FLAG_AVX512ICL),
+#endif
+};
+enum { SIMD_MASKS = sizeof simd_masks / sizeof simd_masks[0] };
+
+/* Where the scores of one pair with SIMD differ from the scalar code's: NULL if nowhere */
+static char *compare(unsigned bpc, unsigned w, unsigned h, int content, int noise)
 {
-    /* groups of 8 blocks with blocks left over in every plane; a chroma
-     * plane too narrow for one group; every bit depth psnr_hvs takes; mild
-     * noise (most terms masked to 0), strong noise and none */
-    static const unsigned sizes[][2] = { { 203, 117 }, { 120, 64 }, { 64, 16 } };
-    static const unsigned depths[] = { 8, 10, 12 };
+    VmafPicture ref, dis;
+    mu_assert("alloc", !make_picture(&ref, bpc, w, h, 1, content, 0) &&
+                       !make_picture(&dis, bpc, w, h, 1, content, noise));
+    double want[4], got[SIMD_MASKS][4];
+    vmaf_set_cpu_flags_mask(0);
+    int err = run_psnr_hvs(&ref, &dis, want);
+    for (int i = 0; i < SIMD_MASKS; i++) {
+        vmaf_set_cpu_flags_mask(simd_masks[i]);
+        err |= run_psnr_hvs(&ref, &dis, got[i]);
+    }
+    vmaf_set_cpu_flags_mask(~0u);
+    vmaf_picture_unref(&ref);
+    vmaf_picture_unref(&dis);
+    mu_assert("psnr_hvs failed", !err);
+    for (int i = 0; i < SIMD_MASKS; i++)
+        mu_assert("the SIMD psnr_hvs is not the scalar code's", !memcmp(got[i], want, sizeof want));
+    return NULL;
+}
+
+static const unsigned depths[] = { 8, 9, 10, 11, 12 };  /* all that psnr_hvs takes */
+enum { DEPTHS = sizeof depths / sizeof depths[0] };
+
+static char *test_every_width()
+{
+    /* 2 to 38 blocks in a row of luma and 1 to 19 in one of chroma: every number left
+     * over by groups of 8 (and 16). Mild noise (most terms masked to 0), strong noise and none. */
     static const int noises[] = { 3, 200, 0 };
     vmaf_init_cpu();
-    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
-        for (size_t d = 0; d < sizeof depths / sizeof depths[0]; d++) {
-            const unsigned w = sizes[i][0], h = sizes[i][1], bpc = depths[d];
-            const int noise = noises[(i + d) % 3] << (bpc - 8);
-            VmafPicture ref, dis;
-            mu_assert("alloc", !make_picture(&ref, bpc, w, h, 1, 0) &&
-                               !make_picture(&dis, bpc, w, h, 1, noise));
-            double got[4], want[4];
-            int err = run_psnr_hvs(&ref, &dis, got);
-            vmaf_set_cpu_flags_mask(0);
-            err |= run_psnr_hvs(&ref, &dis, want);
-            vmaf_set_cpu_flags_mask(~0u);
-            vmaf_picture_unref(&ref);
-            vmaf_picture_unref(&dis);
-            mu_assert("psnr_hvs failed", !err);
-            mu_assert("the SIMD psnr_hvs is not the scalar code's", !memcmp(got, want, sizeof got));
+    for (unsigned w = 16; w < 270; w += 6) {
+        for (size_t d = 0; d < DEPTHS; d++) {
+            char *message = compare(depths[d], w, 30, MIXED, noises[(w / 6 + w / 48 + d) % 3] << (depths[d] - 8));
+            if (message) return message;
+        }
+    }
+    return NULL;
+}
+
+static char *test_contents()
+{
+    vmaf_init_cpu();
+    for (int content = 0; content < CONTENTS; content++) {
+        for (size_t d = 0; d < DEPTHS; d++) {
+            char *message = compare(depths[d], 203, 117, content, 20 << (depths[d] - 8));
+            if (message) return message;
+        }
+    }
+    return NULL;
+}
+
+/* So many blocks that their sum is large against a single term, as in a real picture */
+static char *test_long_sums()
+{
+    static const int noises[] = { 2, 12, 90 };
+    vmaf_init_cpu();
+    for (size_t n = 0; n < sizeof noises / sizeof noises[0]; n++) {
+        for (size_t d = 0; d < DEPTHS; d += 2) {
+            char *message = compare(depths[d], 640, 480, n == 2 ? RANDOM : MIXED, noises[n] << (depths[d] - 8));
+            if (message) return message;
         }
     }
     return NULL;
@@ -123,6 +184,8 @@ static char *test_simd_psnr_hvs_is_the_scalar_psnr_hvs()
 
 char *run_tests()
 {
-    mu_run_test(test_simd_psnr_hvs_is_the_scalar_psnr_hvs);
+    mu_run_test(test_every_width);
+    mu_run_test(test_contents);
+    mu_run_test(test_long_sums);
     return NULL;
 }

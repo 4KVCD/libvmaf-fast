@@ -34,23 +34,10 @@
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
 #endif
 
-/* Moves the windows of the histograms down by a row: picture row `leaving`
- * goes, `entering` comes (CAMBI_NO_ROW for none). A SIMD one may write back up
- * to CAMBI_HISTOGRAM_SPARE counts past the last one it changes. */
-typedef void (*VmafHistogramUpdater)(uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
-                                     int leaving, int entering, int width, ptrdiff_t stride,
-                                     uint16_t pad_size, uint16_t v_band_base, uint16_t v_band_size);
+/* For an update_histograms: no row comes, or none goes. */
 enum { CAMBI_NO_ROW = -1 };
+/* A SIMD one may write back up to this many counts past the last one it changes. */
 #define CAMBI_HISTOGRAM_SPARE 15
-
-/* The c-values of a row (calculate_c_values_row or a SIMD version). A SIMD one
- * must write every column, 0 where the pixel is masked: c_values is cleared for
- * the plain C one only (calculate_c_values). */
-typedef void (*VmafCValuesRow)(float *c_values, const uint16_t *histograms, const uint16_t *image,
-                               const uint16_t *mask, int row, int width, ptrdiff_t stride,
-                               const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                               const int *diff_weights, const int *all_diffs,
-                               const float *reciprocal_lut);
 
 /* The spatial mask (get_spatial_mask_for_index) counts in bytes. Row `row`
  * comes into each column's count of the pixels equal to their right and bottom
@@ -70,6 +57,16 @@ void cambi_mask_row(uint16_t *mask, const uint8_t *counts, int width, int filter
  * which read and write whole vectors. */
 #define CAMBI_MASK_COUNTS_STRIDE(width) (((width) + 31) / 32 * 32 + 64)
 
+/* Most pixels do not count, as they are masked: a calculate_c_values may skip
+ * them in groups of 16 columns, the first from column 0 on. It sets a bit in
+ * groups[] for each that it calculates, CAMBI_GROUP_WORDS(width) words a row,
+ * and leaves the others' c-values, which are 0, as they were. */
+#define CAMBI_GROUP 16
+#define CAMBI_GROUP_WORDS(width) (((width) + 64 * CAMBI_GROUP - 1) / (64 * CAMBI_GROUP))
+
+/* Writes those zeros, for who reads all c-values. */
+void cambi_clear_other_groups(float *c_values, const uint64_t *groups, int width, int height);
+
 void decimate(VmafPicture *image, unsigned width, unsigned height);
 
 void filter_mode(const VmafPicture *image, int width, int height,
@@ -88,19 +85,7 @@ void calculate_c_values(VmafPicture *pic, const VmafPicture *mask_pic,
                          uint16_t window_size, const uint16_t num_diffs,
                          const uint16_t *tvi_for_diff, uint16_t vlt_luma,
                          const int *diff_weights, const int *all_diffs,
-                         int width, int height);
-
-/* The pass over the rows that makes the c-values, with the kernels as given:
- * plain C or SIMD. histograms holds width * (the band's size) +
- * CAMBI_HISTOGRAM_SPARE counts. c_values is not cleared: row_fn writes every
- * column, or the caller has cleared it. */
-void cambi_c_values_pass(const VmafPicture *pic, const VmafPicture *mask_pic,
-                         float *c_values, uint16_t *histograms,
-                         uint16_t window_size, const uint16_t num_diffs,
-                         const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                         const int *diff_weights, const int *all_diffs,
-                         int width, int height, VmafCValuesRow row_fn,
-                         VmafHistogramUpdater update_fn);
+                         int width, int height, uint64_t *groups);
 
 /* Neighbouring columns with the same row in the histograms (CAMBI_NO_VALUE
  * where they count nowhere: masked, or a value outside the band), from `first`

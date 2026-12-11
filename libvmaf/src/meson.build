@@ -401,15 +401,17 @@ if is_asm_enabled
       if is_avx512_enabled and is_avx512_supported
         x86_avx512_sources = [
             feature_src_dir + 'x86/motion_avx512.c',
-            feature_src_dir + 'x86/vif_avx512.c',
             feature_src_dir + 'x86/adm_avx512.c',
+            feature_src_dir + 'x86/ciede_avx512.c',
+            feature_src_dir + 'x86/psnr_hvs_avx512.c',
             feature_src_dir + 'x86/speed_avx512.c',
         ]
 
         if cc.get_id() == 'msvc'
             avx512_cflags = ['/arch:AVX512']
         else
-            avx512_cflags = ['-mavx512f', '-mavx512dq', '-mavx512bw', '-mavx512cd', '-mavx512vl']
+            # -ffp-contract=off: as for AVX2 above
+            avx512_cflags = ['-mavx512f', '-mavx512dq', '-mavx512bw', '-mavx512cd', '-mavx512vl', '-ffp-contract=off']
         endif
         x86_avx512_static_lib = static_library(
             'x86_avx512',
@@ -420,6 +422,27 @@ if is_asm_enabled
         )
 
         platform_specific_cpu_objects += x86_avx512_static_lib.extract_all_objects(recursive: true)
+
+        # The instructions of VMAF_X86_CPU_FLAG_AVX512ICL: Ice Lake's
+        x86_avx512icl_sources = [
+            feature_src_dir + 'x86/vif_avx512icl.c',
+            feature_src_dir + 'x86/vif_statistic_avx512icl.c',
+        ]
+
+        if cc.get_id() == 'msvc'
+            avx512icl_cflags = avx512_cflags
+        else
+            avx512icl_cflags = avx512_cflags + ['-mavx512vnni']
+        endif
+        x86_avx512icl_static_lib = static_library(
+            'x86_avx512icl',
+            x86_avx512icl_sources,
+            include_directories : vmaf_base_include,
+            c_args : avx512icl_cflags + vmaf_cflags_common,
+            dependencies: [builtin_clz_dependency],
+        )
+
+        platform_specific_cpu_objects += x86_avx512icl_static_lib.extract_all_objects(recursive: true)
       endif
 
     endif

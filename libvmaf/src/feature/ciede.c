@@ -56,21 +56,31 @@ SOFTWARE.
 #include "opt.h"
 #if ARCH_X86
 #include "x86/ciede_avx2.h"
+#if HAVE_AVX512
+#include "x86/ciede_avx512.h"
+#endif
 #elif ARCH_AARCH64
 #include "arm64/ciede_neon.h"
 #endif
 
-// The Lab colours of recently seen (y, u, v) triplets, direct-mapped: on
-// real video 62 to 91 % of the conversions repeat (4K 10-bit and 1080p 8-bit
-// x265/x264 encodes), and get_lab_color is a third of a pixel's time. An
-// entry holds its full key, so a hit gives exactly get_lab_color's result.
-// 2^16 entries (1.5 MB) per extractor context, one per libvmaf thread.
+// The Lab colours of recently seen (y, u, v) triplets, direct-mapped: on real
+// video 45 to 80 % of the conversions repeat (4K 10-bit encodes), and
+// looking a colour up takes a fraction of the time of get_lab_color.
+// 2^16 entries (1 MB) per extractor context, one per libvmaf thread: twice as
+// many gain 2 to 5 % of CIEDE2000's time. With AVX2 a colour is calculated about
+// as fast as it is looked up, and there is no cache.
 enum { LAB_CACHE_BITS = 16 };
 
+// A triplet's 48 bits are hashed to 48 bits without loss: 16 are the entry's
+// place in the cache and the other 32 its tag, so an entry with a triplet's tag
+// in the triplet's place is that triplet's.
 typedef struct LabCacheEntry {
-    uint64_t key;  // y | u << 16 | v << 32 | 1 << 48 (the 1 marks it used)
-    float l, a, b;
+    uint32_t tag;
+    float l, a, b;  // l is NaN in an empty entry
 } LabCacheEntry;
+
+// Colours looked up, and the missing ones calculated, at a time
+enum { LAB_BATCH = 64 };
 
 typedef struct CiedeState {
     // 4:2:2 pictures, upscaled to 4:4:4 (scale_chroma_planes); 4:2:0 and
@@ -78,14 +88,27 @@ typedef struct CiedeState {
     VmafPicture ref;
     VmafPicture dist;
     void (*scale_chroma_planes)(VmafPicture *in, VmafPicture *out);
-    LabCacheEntry *lab_cache;
-    // The Lab colours of a row's pixels that differ (the reference's L, a, b,
-    // then the distorted video's) and their dE00 values, w floats each.
+    LabCacheEntry *lab_cache;  // NULL: every colour is calculated
+    // A row's pixels that differ, w numbers each and room up to whole batches:
+    // their samples (the reference's y, u, v, then the distorted video's), Lab
+    // colours (L, a, b of both) and dE00 values.
+    uint16_t *row_yuv[6];
     float *row_lab[6];
     float *row_de00;
-    // dE00 of a row's whole fours of pixels where the CPU has SIMD
-    // (x86/ciede_avx2.c, arm64/ciede_neon.c), else NULL; the scalar
-    // ciede2000 does the rest.
+    // get_lab_color of n colours, 1 <= n <= LAB_BATCH. yuv and lab have room
+    // for LAB_BATCH: SIMD reads and writes whole vectors. SIMD calculates
+    // without pow, and marks with a NaN in lab[0] a colour whose rounding to
+    // float may depend on the last bits of the C library's pow. So the colours
+    // are get_lab_color's on every system whose pow is good to about an ulp.
+    void (*lab_colors)(const uint16_t *const yuv[3], unsigned n, unsigned bpc, float *const lab[3]);
+    // pack_differing for the first w columns, a multiple of 8, of the rows `row`
+    // of the planes (the reference's y, u, v, then the distorted video's), u and v
+    // half as wide if `halved`; NULL where the CPU has no SIMD for it
+    unsigned (*pack_differing_simd)(uint16_t *const packed[6], const uint8_t *const row[6], unsigned w,
+                                    unsigned bpc, int halved);
+    // dE00 of a row's n pixels, filled up to a whole eight, where the CPU has SIMD
+    // (x86/ciede_avx2.c, x86/ciede_avx512.c, arm64/ciede_neon.c), else NULL:
+    // the scalar ciede2000. Both have room for whole batches.
     void (*ciede2000_simd)(const float *const lab[6], unsigned n, float k25_7, float *de00);
 } CiedeState;
 
@@ -125,6 +148,8 @@ static void scale_chroma_planes(VmafPicture *in, VmafPicture *out)
     }
 }
 
+static void lab_colors_c(const uint16_t *const yuv[3], unsigned n, unsigned bpc, float *const lab[3]);
+
 static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
                 unsigned bpc, unsigned w, unsigned h)
 {
@@ -149,10 +174,37 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         }
     }
 
-    s->lab_cache = calloc((size_t)1 << LAB_CACHE_BITS, sizeof(*s->lab_cache));
-    // one block for the seven rows
-    s->row_lab[0] = malloc(sizeof(float) * 7 * w);
-    if (!s->lab_cache || !s->row_lab[0]) {
+    int use_lab_cache = 1;
+    s->lab_colors = lab_colors_c;
+    s->ciede2000_simd = NULL;
+    s->pack_differing_simd = NULL;
+#if ARCH_X86
+    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2) {
+        use_lab_cache = 0;
+        s->lab_colors = lab_colors_avx2;
+        s->ciede2000_simd = ciede2000_avx2;
+        s->pack_differing_simd = ciede_pack_differing_avx2;
+    }
+#if HAVE_AVX512
+    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX512) {
+        /* libvmaf-fast: on Zen 4 (Ryzen 7 8845HS) the whole metric takes 0.88 of
+         * the CPU time with AVX2 at 1080p, 8 bits, and 0.89 at 4K, 10 bits. */
+        s->lab_colors = lab_colors_avx512;
+        s->ciede2000_simd = ciede2000_avx512;
+    }
+#endif
+#elif ARCH_AARCH64
+    if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON) {
+        s->lab_colors = lab_colors_neon;
+        s->ciede2000_simd = ciede2000_neon;
+    }
+#endif
+
+    s->lab_cache = use_lab_cache ? malloc(sizeof(*s->lab_cache) << LAB_CACHE_BITS) : NULL;
+    // one block for the thirteen rows
+    const size_t room = ((size_t)w + LAB_BATCH - 1) / LAB_BATCH * LAB_BATCH;
+    s->row_lab[0] = malloc((7 * sizeof(float) + 6 * sizeof(uint16_t)) * room);
+    if ((use_lab_cache && !s->lab_cache) || !s->row_lab[0]) {
         // close() does not run after a failed init
         free(s->lab_cache);
         free(s->row_lab[0]);
@@ -160,17 +212,14 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         s->row_lab[0] = NULL;
         return -ENOMEM;
     }
+    for (unsigned k = 0; use_lab_cache && k < 1u << LAB_CACHE_BITS; k++)
+        s->lab_cache[k] = (LabCacheEntry) { .l = NAN };
     for (unsigned k = 1; k < 6; k++)
-        s->row_lab[k] = s->row_lab[k - 1] + w;
-    s->row_de00 = s->row_lab[5] + w;
-    s->ciede2000_simd = NULL;
-#if ARCH_X86
-    if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2)
-        s->ciede2000_simd = ciede2000_avx2;
-#elif ARCH_AARCH64
-    if (vmaf_get_cpu_flags() & VMAF_ARM_CPU_FLAG_NEON)
-        s->ciede2000_simd = ciede2000_neon;
-#endif
+        s->row_lab[k] = s->row_lab[k - 1] + room;
+    s->row_de00 = s->row_lab[5] + room;
+    s->row_yuv[0] = (uint16_t *)(s->row_de00 + room);
+    for (unsigned k = 1; k < 6; k++)
+        s->row_yuv[k] = s->row_yuv[k - 1] + room;
 
     if (pix_fmt != VMAF_PIX_FMT_YUV422P)
         return 0;
@@ -394,24 +443,89 @@ static LABColor get_lab_color(double y, double u, double v, unsigned bpc)
     return lab_color;
 }
 
-// get_lab_color of the sample values (integers, as the float the extractor
-// read them into always held them exactly), through the cache.
-static LABColor lab_color_cached(LabCacheEntry *cache, unsigned y, unsigned u, unsigned v, unsigned bpc)
+static void lab_colors_c(const uint16_t *const yuv[3], unsigned n, unsigned bpc, float *const lab[3])
 {
-    const uint64_t key = y | (uint64_t)u << 16 | (uint64_t)v << 32 | (uint64_t)1 << 48;
-    LabCacheEntry *entry = &cache[(key * 0x9E3779B97F4A7C15ull) >> (64 - LAB_CACHE_BITS)];
-    if (entry->key != key) {
-        const LABColor lab = get_lab_color(y, u, v, bpc);
-        entry->key = key;
-        entry->l = lab.l;
-        entry->a = lab.a;
-        entry->b = lab.b;
+    for (unsigned k = 0; k < n; k++) {
+        const LABColor color = get_lab_color(yuv[0][k], yuv[1][k], yuv[2][k], bpc);
+        lab[0][k] = color.l;
+        lab[1][k] = color.a;
+        lab[2][k] = color.b;
     }
-    const LABColor lab = { .l = entry->l, .a = entry->a, .b = entry->b };
-    return lab;
+}
+
+// get_lab_color of n colours, 1 <= n <= LAB_BATCH, as s->lab_colors, but with no
+// doubt
+static void calculate_lab(const CiedeState *s, const uint16_t *const yuv[3], unsigned n, unsigned bpc,
+                          float *const lab[3])
+{
+    // samples above the depth's maximum are converted as they are, but only
+    // by lab_colors_c: the SIMD colours are not proved there
+    unsigned bits = 0;
+    for (unsigned k = 0; k < n; k++)
+        bits |= yuv[0][k] | yuv[1][k] | yuv[2][k];
+    (bits >> bpc ? lab_colors_c : s->lab_colors)(yuv, n, bpc, lab);
+    for (unsigned k = 0; k < n; k++)
+        if (lab[0][k] != lab[0][k])  // a NaN: isnan is slow with MSVC
+            lab_colors_c((const uint16_t *const[3]) { yuv[0] + k, yuv[1] + k, yuv[2] + k }, 1, bpc,
+                         (float *const[3]) { lab[0] + k, lab[1] + k, lab[2] + k });
+}
+
+// get_lab_color of n colours, through the cache
+static void lab_colors_cached(const CiedeState *s, uint16_t *const yuv[3], unsigned n, unsigned bpc,
+                              float *const lab[3])
+{
+    for (unsigned start = 0; start < n; start += LAB_BATCH) {
+        const unsigned end = n - start < LAB_BATCH ? n : start + LAB_BATCH;
+        // the missing colours: samples, column in yuv and lab, place in the cache, tag
+        uint16_t samples[3][LAB_BATCH] = { { 0 } };
+        unsigned column[LAB_BATCH];
+        uint32_t place[LAB_BATCH], tag[LAB_BATCH];
+        unsigned missing = 0;
+        for (unsigned j = start; j < end; j++) {
+            // No branch on what is found: it is hard to predict. A colour that
+            // is there overwrites the list's end.
+            const uint64_t key = yuv[0][j] | (uint64_t)yuv[1][j] << 16 | (uint64_t)yuv[2][j] << 32;
+            const uint64_t hash = (key * 0x9E3779B97F4A7C15ull) << 16;  // 48 bits, at the top
+            const LabCacheEntry *entry = &s->lab_cache[hash >> (64 - LAB_CACHE_BITS)];
+            lab[0][j] = entry->l;
+            lab[1][j] = entry->a;
+            lab[2][j] = entry->b;
+            for (unsigned k = 0; k < 3; k++)
+                samples[k][missing] = yuv[k][j];
+            column[missing] = j;
+            place[missing] = (uint32_t)(hash >> (64 - LAB_CACHE_BITS));
+            tag[missing] = (uint32_t)(hash >> 16);
+            missing += (entry->tag != (uint32_t)(hash >> 16)) | !!isnan(entry->l);
+        }
+        if (!missing)
+            continue;
+
+        float color[3][LAB_BATCH];
+        calculate_lab(s, (const uint16_t *const[3]) { samples[0], samples[1], samples[2] }, missing, bpc,
+                      (float *const[3]) { color[0], color[1], color[2] });
+        for (unsigned m = 0; m < missing; m++) {
+            s->lab_cache[place[m]] = (LabCacheEntry) { tag[m], color[0][m], color[1][m], color[2][m] };
+            for (unsigned k = 0; k < 3; k++)
+                lab[k][column[m]] = color[k][m];
+        }
+    }
 }
 
 static unsigned min_unsigned(unsigned a, unsigned b) { return a < b ? a : b; }
+
+// get_lab_color of a row's n colours
+static void lab_colors_of_row(const CiedeState *s, uint16_t *const yuv[3], unsigned n, unsigned bpc,
+                              float *const lab[3])
+{
+    if (s->lab_cache) {
+        lab_colors_cached(s, yuv, n, bpc, lab);
+        return;
+    }
+    for (unsigned start = 0; start < n; start += LAB_BATCH)
+        calculate_lab(s, (const uint16_t *const[3]) { yuv[0] + start, yuv[1] + start, yuv[2] + start },
+                      min_unsigned(n - start, LAB_BATCH), bpc,
+                      (float *const[3]) { lab[0] + start, lab[1] + start, lab[2] + start });
+}
 
 static unsigned sample(const VmafPicture *pic, unsigned plane, unsigned i, unsigned j)
 {
@@ -420,15 +534,73 @@ static unsigned sample(const VmafPicture *pic, unsigned plane, unsigned i, unsig
     return ((const uint16_t *)pic->data[plane])[i * (pic->stride[plane] / 2) + j];
 }
 
-// Puts the two colours of a pixel in column n of the rows of Lab colours.
-static void store_lab(float *const row_lab[6], unsigned n, LABColor color_1, LABColor color_2)
+// Packs the samples of row i's columns from `first` to `end` whose pixels differ,
+// in raster order, into s->row_yuv. Returns how many do. The chroma planes are
+// halved by `shift`.
+static unsigned pack_differing(const CiedeState *s, const VmafPicture *ref, const VmafPicture *dist,
+                               unsigned shift, unsigned i, unsigned first, unsigned end)
 {
-    row_lab[0][n] = color_1.l;
-    row_lab[1][n] = color_1.a;
-    row_lab[2][n] = color_1.b;
-    row_lab[3][n] = color_2.l;
-    row_lab[4][n] = color_2.a;
-    row_lab[5][n] = color_2.b;
+    // An odd size's last luma row and column read the last chroma row and
+    // column (the chroma planes are half the size rounded down); the upscale
+    // read past the planes there.
+    const unsigned ci = min_unsigned(i >> shift, ref->h[1] - 1);
+    unsigned n = 0, j = first;
+    if (s->pack_differing_simd && !first) {
+        const uint8_t *row[6];
+        for (unsigned k = 0; k < 3; k++) {
+            row[k] = (const uint8_t *)ref->data[k] + (k ? ci : i) * ref->stride[k];
+            row[k + 3] = (const uint8_t *)dist->data[k] + (k ? ci : i) * dist->stride[k];
+        }
+        j = end & ~7u;
+        n = s->pack_differing_simd(s->row_yuv, row, j, ref->bpc, shift);
+    }
+    for (; j < end; j++) {
+        const unsigned cj = min_unsigned(j >> shift, ref->w[1] - 1);
+        unsigned differs = 0;
+        for (unsigned k = 0; k < 3; k++) {
+            const unsigned a = sample(ref, k, k ? ci : i, k ? cj : j);
+            const unsigned b = sample(dist, k, k ? ci : i, k ? cj : j);
+            s->row_yuv[k][n] = a;
+            s->row_yuv[k + 3][n] = b;
+            differs |= a ^ b;
+        }
+        n += differs != 0;  // else the next pixel overwrites it
+    }
+    return n;
+}
+
+// Adds the dE00 of row i's columns from `first` to `end` to `sum`, in raster
+// order, as one pixel at a time did. Pixels that are the same in both videos are
+// left out: their dE00 is exactly 0, scalar and SIMD, which changes no sum.
+static double add_de00(double sum, const CiedeState *s, const VmafPicture *ref, const VmafPicture *dist,
+                       unsigned shift, unsigned i, unsigned first, unsigned end, int simd)
+{
+    const unsigned n = pack_differing(s, ref, dist, shift, i, first, end);
+    if (!n)
+        return sum;
+
+    // SIMD's last eight filled up with its last pixel, whose copies' dE00 are not
+    // added
+    unsigned filled = n;
+    for (; filled & 7; filled++)
+        for (unsigned k = 0; k < 6; k++)
+            s->row_yuv[k][filled] = s->row_yuv[k][n - 1];
+    lab_colors_of_row(s, s->row_yuv, filled, ref->bpc, s->row_lab);
+    lab_colors_of_row(s, s->row_yuv + 3, filled, dist->bpc, s->row_lab + 3);
+    float *const *lab = s->row_lab;
+    if (simd) {
+        s->ciede2000_simd((const float *const *)lab, filled, powf(25., 7), s->row_de00);
+    } else {
+        const KSubArgs default_ksub = { .l = 0.65, .c = 1.0, .h = 4.0 };
+        for (unsigned k = 0; k < n; k++) {
+            const LABColor color_1 = { .l = lab[0][k], .a = lab[1][k], .b = lab[2][k] };
+            const LABColor color_2 = { .l = lab[3][k], .a = lab[4][k], .b = lab[5][k] };
+            s->row_de00[k] = ciede2000(color_1, color_2, default_ksub);
+        }
+    }
+    for (unsigned k = 0; k < n; k++)
+        sum += s->row_de00[k];
+    return sum;
 }
 
 static int extract(VmafFeatureExtractor *fex,
@@ -456,47 +628,11 @@ static int extract(VmafFeatureExtractor *fex,
         return -EINVAL;
 
     const unsigned w = ref->w[0];
-    const KSubArgs default_ksub = { .l = 0.65, .c = 1.0, .h = 4.0 };
     const unsigned simd_end = s->ciede2000_simd ? w & ~3u : 0;
     double de00_sum = 0.;
     for (unsigned i = 0; i < ref->h[0]; i++) {
-        // An odd size's last luma row and column read the last chroma row and
-        // column (the chroma planes are half the size rounded down); the
-        // upscale read past the planes there.
-        const unsigned ci = min_unsigned(i >> shift, ref->h[1] - 1);
-        // Pixels that are the same in both videos are left out: their dE00 is
-        // exactly 0, scalar and SIMD, which changes no sum. The others of the
-        // whole fours of columns are packed for the SIMD code; which lane a
-        // pixel is in does not change its dE00.
-        unsigned packed = 0, scalar = 0;
-        for (unsigned j = 0; j < w; j++) {
-            const unsigned cj = min_unsigned(j >> shift, ref->w[1] - 1);
-            const unsigned y1 = sample(ref, 0, i, j), y2 = sample(dist, 0, i, j);
-            const unsigned u1 = sample(ref, 1, ci, cj), u2 = sample(dist, 1, ci, cj);
-            const unsigned v1 = sample(ref, 2, ci, cj), v2 = sample(dist, 2, ci, cj);
-            if (y1 == y2 && u1 == u2 && v1 == v2)
-                continue;
-            const LABColor color_1 = lab_color_cached(s->lab_cache, y1, u1, v1, ref->bpc);
-            const LABColor color_2 = lab_color_cached(s->lab_cache, y2, u2, v2, dist->bpc);
-            if (j < simd_end)
-                store_lab(s->row_lab, packed++, color_1, color_2);
-            else
-                s->row_de00[simd_end + scalar++] = ciede2000(color_1, color_2, default_ksub);
-        }
-        if (packed) {
-            // the last four filled up with its last pixel, whose copies' dE00
-            // are not added
-            unsigned n = packed;
-            for (; n & 3; n++)
-                for (unsigned k = 0; k < 6; k++)
-                    s->row_lab[k][n] = s->row_lab[k][packed - 1];
-            s->ciede2000_simd((const float *const *)s->row_lab, n, powf(25., 7), s->row_de00);
-        }
-        // added in raster order, as one pixel at a time did
-        for (unsigned j = 0; j < packed; j++)
-            de00_sum += s->row_de00[j];
-        for (unsigned j = simd_end; j < simd_end + scalar; j++)
-            de00_sum += s->row_de00[j];
+        de00_sum = add_de00(de00_sum, s, ref, dist, shift, i, 0, simd_end, 1);
+        de00_sum = add_de00(de00_sum, s, ref, dist, shift, i, simd_end, w, 0);
     }
 
     const double score = 45. - 20. *

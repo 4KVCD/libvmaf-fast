@@ -143,7 +143,8 @@ typedef void (*calc_c_values_fn)(VmafPicture *pic, const VmafPicture *mask_pic,
                                   const uint16_t num_diffs,
                                   const uint16_t *tvi_for_diff,
                                   uint16_t vlt_luma, const int *diff_weights,
-                                  const int *all_diffs, int width, int height);
+                                  const int *all_diffs, int width, int height,
+                                  uint64_t *groups);
 
 static decimate_fn get_decimate(unsigned cpu_flags)
 {
@@ -288,7 +289,8 @@ static void check_calculate_c_values(void)
 {
     checkasm_declare(void, VmafPicture *, const VmafPicture *, float *,
                       uint16_t *, uint16_t, uint16_t, const uint16_t *,
-                      uint16_t, const int *, const int *, int, int);
+                      uint16_t, const int *, const int *, int, int,
+                      uint64_t *);
 
     if (!checkasm_check_func(get_calc_c_values(checkasm_get_cpu_flags()),
                               "calculate_c_values"))
@@ -339,15 +341,19 @@ static void check_calculate_c_values(void)
             for (unsigned c = 0; c < w; c++) {
                 image[r * stride + c] =
                     (uint16_t) checkasm_rand_uint32() & 0x3ff;
+                // some groups of columns are masked altogether
                 mask[r * mask_stride + c] =
-                    (uint16_t) (checkasm_rand_uint32() & 1);
+                    (uint16_t) (checkasm_rand_uint32() & 1 && (c / CAMBI_GROUP + r) % 3);
             }
         }
 
         float *c_values_c = malloc((size_t) w * h * sizeof(float));
         float *c_values_a = malloc((size_t) w * h * sizeof(float));
-        // not a value it makes: every column has to be written
+        // not a value it makes: every column has to be written, or left out in groups
         memset(c_values_a, 0xFF, (size_t) w * h * sizeof(float));
+        const size_t groups_size = CAMBI_GROUP_WORDS(w) * h * sizeof(uint64_t);
+        uint64_t *groups = malloc(groups_size);
+        memset(groups, 0xFF, groups_size);  // the plain C code leaves them: all groups
         uint16_t *hist_c =
             malloc(((size_t) w * v_band_size + CAMBI_HISTOGRAM_SPARE) * sizeof(uint16_t));
         uint16_t *hist_a =
@@ -355,10 +361,12 @@ static void check_calculate_c_values(void)
 
         checkasm_call_ref(&pic, &mask_pic, c_values_c, hist_c, window_size,
                            num_diffs, tvi_for_diff, vlt_luma, diff_weights,
-                           all_diffs, (int) w, (int) h);
+                           all_diffs, (int) w, (int) h, groups);
         checkasm_call_new(&pic, &mask_pic, c_values_a, hist_a, window_size,
                            num_diffs, tvi_for_diff, vlt_luma, diff_weights,
-                           all_diffs, (int) w, (int) h);
+                           all_diffs, (int) w, (int) h, groups);
+
+        cambi_clear_other_groups(c_values_a, groups, (int) w, (int) h);
 
         for (unsigned r = 0; r < h; r++) {
             for (unsigned c = 0; c < w; c++) {
@@ -375,10 +383,11 @@ static void check_calculate_c_values(void)
 
         checkasm_bench_new(&pic, &mask_pic, c_values_a, hist_a, window_size,
                             num_diffs, tvi_for_diff, vlt_luma, diff_weights,
-                            all_diffs, (int) w, (int) h);
+                            all_diffs, (int) w, (int) h, groups);
 
         free(c_values_c);
         free(c_values_a);
+        free(groups);
         free(hist_c);
         free(hist_a);
         vmaf_picture_unref(&pic);
