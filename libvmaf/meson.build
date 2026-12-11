@@ -28,6 +28,20 @@ elif host_machine.system() == 'darwin'
     add_project_arguments('-D_DARWIN_C_SOURCE', language: ['c', 'cpp'])
 endif
 
+# GCC saves AVX registers on the stack with moves that want it aligned to 32 or
+# 64 bytes, but Windows' stack is aligned to 16 only (GCC bug 54412): the code
+# could crash. The assembler writes them as moves that take any address. With
+# link-time optimization it runs as the library is linked.
+if host_machine.system() in ['windows', 'cygwin'] and cc.get_id() == 'gcc' and host_machine.cpu_family() == 'x86_64'
+    any_address = '-Wa,-muse-unaligned-vector-move'
+    if cc.has_argument(any_address)
+        add_project_arguments(any_address, language: ['c', 'cpp'])
+        add_project_link_arguments(any_address, language: ['c', 'cpp'])
+    else
+        warning('This assembler is older than binutils 2.38: the AVX code may crash')
+    endif
+endif
+
 # M_PI, M_E, etc are only defined in math.h if _USE_MATH_DEFINES is defined before including math.h
 if cc.get_id() == 'msvc'
 	add_project_arguments('-D_USE_MATH_DEFINES', language: ['c', 'cpp'])
