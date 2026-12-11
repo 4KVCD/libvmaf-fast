@@ -37,9 +37,13 @@
 #include <assert.h>
 #include "convolve.h"
 #include "iqa_options.h"
+#include "config.h"
 #include "cpu.h"
 #if ARCH_X86
 #include "../x86/convolve_avx2.h"
+#if HAVE_AVX512
+#include "../x86/convolve_avx512icl.h"
+#endif
 #elif ARCH_AARCH64
 #include "../arm64/convolve_neon.h"
 #endif
@@ -105,6 +109,17 @@ void _iqa_convolve_ws(float *img, int w, int h, const struct _kernel *k, float *
 #ifdef IQA_CONVOLVE_1D
 
 #if ARCH_X86
+#if HAVE_AVX512
+    /* libvmaf-fast: the 1D filter below with AVX-512, for SSIM's window */
+    if ((vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX512ICL) && cache && k->normalized &&
+        k->kernel_h && iqa_window_fits_avx512icl(k->kernel_h, k->w) &&
+        k->kernel_v && iqa_window_fits_avx512icl(k->kernel_v, k->h)) {
+        iqa_convolve_avx512icl(img, w, h, k->kernel_h, k->kernel_v, cache, result ? result : img);
+        if (rw) *rw = w - k->w + 1;
+        if (rh) *rh = h - k->h + 1;
+        return;
+    }
+#endif
     /* libvmaf-fast: VMAFx's AVX2 copy of the 1D filter below
      * (x86/convolve_avx2.c): the same float products added in double in the
      * same order, so the same result. It needs scale 1 (a normalized

@@ -427,12 +427,14 @@ if is_asm_enabled
         x86_avx512icl_sources = [
             feature_src_dir + 'x86/vif_avx512icl.c',
             feature_src_dir + 'x86/vif_statistic_avx512icl.c',
+            feature_src_dir + 'x86/convolve_avx512icl.c',
         ]
 
         if cc.get_id() == 'msvc'
             avx512icl_cflags = avx512_cflags
         else
-            avx512icl_cflags = avx512_cflags + ['-mavx512vnni']
+            # -mfma: its CPUs all have it (cpu.c asks for it), and GCC's 256-bit _mm256_fmadd_pd needs it said
+            avx512icl_cflags = avx512_cflags + ['-mavx512vnni', '-mfma']
         endif
         x86_avx512icl_static_lib = static_library(
             'x86_avx512icl',
