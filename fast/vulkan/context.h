@@ -61,8 +61,8 @@ struct vv_context {
     // distorted's in stagingDis or in staging at disOffset, distorted_apart()),
     // not from picRef and picDis after a copy: on integrated GPUs, discrete
     // ones whose memory the CPU writes (barFrames), and frames a decoder
-    // writes on the GPU (shared); VMAF v1's only from a decoder and where the
-    // GPU reads the CPU's memory as fast as its own (framesInPlace).
+    // writes on the GPU (shared); VMAF v1's only on integrated GPUs
+    // and from a decoder.
     // VV_DIRECT_FRAMES=0 for the copy, to compare.
     bool direct = true;
     // A discrete GPU whose memory the CPU can map as a whole (Resizable BAR:

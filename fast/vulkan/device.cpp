@@ -28,11 +28,6 @@ int VulkanDevice::select(InstanceApi *instance, int index)
     api->vkGetPhysicalDeviceProperties(physical, &properties);
     deviceName = properties.deviceName;
     integratedGpu = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-    // It shares the CPU's memory: VMAF v1 then takes 3 to 10 % less GPU time a pair on an M1 Pro, 13 % on the
-    // Core Ultra 9 285K's GPU (4K 15.78 -> 13.74 ms, 1080p 5.23 -> 4.55). Not yet AMD's (0x1002): a Radeon 780M read
-    // that memory more slowly than the copy cost. VV_FRAMES_IN_PLACE=1 times it there; this is the one place to turn
-    // it on.
-    framesInPlace = integratedGpu && properties.vendorID != 0x1002;
     api->vkGetPhysicalDeviceFeatures(physical, &features);
     if (!features.shaderInt64)
         return fail(-4, deviceName + " has no 64-bit integers in shaders");

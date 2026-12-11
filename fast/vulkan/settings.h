@@ -49,7 +49,7 @@ struct CreateFlags {
 // other. Read once, when a context is made (Tuning::read); each is applied where its route is chosen.
 struct Tuning {
     bool directFrames = true;      // VV_DIRECT_FRAMES=0: the frames copied into picRef and picDis
-    bool framesInPlace = false;    // VV_FRAMES_IN_PLACE=1: VMAF v1 reads them in the CPU's memory on every integrated GPU
+    bool framesInPlace = true;     // VV_FRAMES_IN_PLACE=0: VMAF v1's copied first on integrated GPUs too
     bool barFrames = true;         // VV_BAR_FRAMES=0: the staging buffers in system memory (no Resizable BAR)
     bool vifFused = true;          // VV_VIF_FUSED=0: VIF's two passes
     bool computeOnlyQueue = true;  // VV_COMPUTE_QUEUE=0: the first queue with compute

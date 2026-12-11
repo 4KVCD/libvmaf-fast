@@ -85,9 +85,6 @@ struct VulkanDevice {
     std::string deviceName;
     // An integrated GPU (the frames' staging in its own mappable memory).
     bool integratedGpu = false;
-    // One that reads the memory the CPU writes the frames to as fast as its own: VMAF v1's passes read them
-    // there, with no copy first (VMAF v0.6.1's read them once, and do so on every integrated GPU).
-    bool framesInPlace = false;
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queueFamily = 0;

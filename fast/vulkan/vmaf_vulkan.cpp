@@ -293,16 +293,16 @@ void vv_context::choose_routes(const CreateFlags &f, const Tuning &tuning)
         barFrames = barFrames && tuning.barFrames;
     }
     // VMAF v1: read where they are, in the GPU's own memory, when a decoder
-    // writes them (shared); host memory, which the GPU reads more slowly than
-    // its own (measured on a Radeon 780M: by the passes reading the pictures,
-    // more than the copy costs), is copied first -- with barFrames, from the
-    // GPU's own memory (an RTX 5090's 4K 10-bit pair: the frames' copy 0.67
-    // -> 0.07 ms of GPU time, SpEED's pass reading the chroma 0.24 -> 0.01).
-    // Not where the GPU reads both alike (framesInPlace), unless the pictures
-    // are to be converted (vv_v1_convert writes picRef and picDis: flag bit 1).
+    // writes them (shared), and on an integrated GPU, which shares the CPU's
+    // memory: less GPU time a pair on a Radeon 780M (4K 11.99 -> 10.59 ms,
+    // 1080p 2.55 -> 2.41), the Core Ultra 9 285K's GPU (4K 15.78 -> 13.74,
+    // 1080p 5.23 -> 4.55) and an M1 Pro (3 to 10 %). Not if the pictures are
+    // to be converted (vv_v1_convert writes picRef and picDis: flag bit 1).
+    // A discrete GPU copies them first -- with barFrames, from its own memory
+    // (an RTX 5090's 4K 10-bit pair: the frames' copy 0.67 -> 0.07 ms of GPU
+    // time, SpEED's pass reading the chroma 0.24 -> 0.01).
     if (v1) {
-        const bool inPlace = gpu.framesInPlace || (gpu.integratedGpu && tuning.framesInPlace);
-        direct = shared ? !convertsShared : direct && inPlace && !f.convert;
+        direct = shared ? !convertsShared : direct && gpu.integratedGpu && tuning.framesInPlace && !f.convert;
     } else {
         direct = direct && (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || barFrames || shared);
         barFrames = barFrames && direct;
