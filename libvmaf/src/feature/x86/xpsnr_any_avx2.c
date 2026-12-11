@@ -86,7 +86,7 @@ static inline uint64_t sum_lanes(__m256i v)
 #define LOAD8_EPI32(p) _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p)))
 #define LOAD16_EPI16(p) _mm256_loadu_si256((const __m256i *)(p))
 /* FFmpeg sums a row's squared errors in 32 bits */
-#define SSE_ROW(org, rec, w) ((uint32_t) psnr_sse_line_16_avx2(org, rec, w))
+#define SSE_ROW(org, rec, w) ((uint32_t) psnr_sse_line_12_avx2(org, rec, w))
 #include "xpsnr_any_avx2_kernels.h"
 #undef T
 #undef FN

@@ -62,7 +62,8 @@
 #include "x86/xpsnr_any_avx2.h"
 #define XPSNR_SIMD_FLAG VMAF_X86_CPU_FLAG_AVX2
 #define psnr_sse_line_simd_8 psnr_sse_line_8_avx2
-#define psnr_sse_line_simd_16 psnr_sse_line_16_avx2
+/* for the samples of at most 12 bits that init takes */
+#define psnr_sse_line_simd_16 psnr_sse_line_12_avx2
 #define xpsnr_strip_simd_8 xpsnr_strip_avx2_8
 #define xpsnr_strip_simd_16 xpsnr_strip_avx2_16
 #elif ARCH_AARCH64

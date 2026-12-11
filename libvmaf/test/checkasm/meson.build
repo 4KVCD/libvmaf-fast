@@ -19,6 +19,7 @@ checkasm_sources = [
     'check_speed.c',
     'check_cambi.c',
     'check_vif.c',
+    'check_xpsnr.c',
     # linked in to satisfy symbols referenced from within the feature static
     # lib objects below (mirrors test_feature_extractor.c's link set)
     '../../src/mem.c',

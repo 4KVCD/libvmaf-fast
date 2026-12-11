@@ -27,6 +27,7 @@ void checkasm_check_adm(void);
 void checkasm_check_speed(void);
 void checkasm_check_cambi(void);
 void checkasm_check_vif(void);
+void checkasm_check_xpsnr(void);
 
 static const CheckasmTest tests[] = {
     { "motion", checkasm_check_motion, NULL, NULL },
@@ -34,6 +35,7 @@ static const CheckasmTest tests[] = {
     { "speed",  checkasm_check_speed,  NULL, NULL },
     { "cambi",  checkasm_check_cambi,  NULL, NULL },
     { "vif",    checkasm_check_vif,    NULL, NULL },
+    { "xpsnr",  checkasm_check_xpsnr,  NULL, NULL },
     {0}
 };
 
