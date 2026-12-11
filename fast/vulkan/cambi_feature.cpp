@@ -60,7 +60,9 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     }
     for (int scale = 0; scale < V1_CAMBI_SCALES; ++scale) {
         const VkDeviceSize n = (VkDeviceSize)c.scale_w[scale] * c.scale_h[scale];
-        if (int error = gpu.create_buffer(cambiFiltered[scale], n * 4, Memory::device))
+        // (two pixels a word, its rows on a multiple of 4 pixels: shaders/cambi.slang's filtered_stride)
+        const VkDeviceSize filtered = (((VkDeviceSize)c.scale_w[scale] + 3) & ~(VkDeviceSize)3) * c.scale_h[scale];
+        if (int error = gpu.create_buffer(cambiFiltered[scale], filtered * 2, Memory::device))
             return error;
         if (int error = gpu.create_buffer(cambiC[scale], n * 4, Memory::device))
             return error;
@@ -102,6 +104,7 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
                                        bpc < 10 ? 1u : 0u, (uint32_t)kSlotCambiInvalid, (uint32_t)c.mask_index,
                                        step, outW, outH, (uint32_t)kLanesFrontRows };
         const bool lanes = gpu.appleLanes && !pictures;
+        const int tile = 32 / (int)step;  // FRONT's tile, in outputs
         // [from where][every pixel, or every other with the speedup][8 bits, or more]
         static const int kFront[3][2][2] = {
             { { kShader_cambi_front_8_1, kShader_cambi_front_16_1 }, { kShader_cambi_front_8, kShader_cambi_front_16 } },
@@ -117,8 +120,8 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
         error = builder.add(scored, front,
                             { pictures ? kPictureBinding : Bound(&picDis), &cambiFiltered[0], &acc },
                             pushed, pictures ? kPushBytes : (uint32_t)sizeof constants,
-                            lanes ? groups(w, kLanes) : groups((int)outW, 16),
-                            lanes ? groups(h, kLanesFrontRows) : groups((int)outH, 16));
+                            lanes ? groups(w, kLanes) : groups((int)outW, tile),
+                            lanes ? groups(h, kLanesFrontRows) : groups((int)outH, tile));
         if (!error && direct)
             error = builder.per_slot(scored, slots, [&](Slot &slot) {
                 return std::vector<Bound>{ pictures ? kPictureBinding : env.slot_dis(slot), Bound(&cambiFiltered[0]),
@@ -128,7 +131,7 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
             scored.back().pictureRole = kPictureCambi;
     }
     // Each scale's image is the one before's filtered one decimated, with its
-    // mask bit (each word holds both): MODE reads it every other pixel and row.
+    // mask bit (its 16 bits hold both): MODE reads it every other pixel and row.
     Buffer *image = &cambiFiltered[0];  // (FRONT's)
     int inW = c.scale_w[0];
     // The scales' c-values (each from its filtered image and mask) after all
@@ -140,7 +143,7 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
         if (scale > 0) {  // (scale 0's: FRONT's)
             const uint32_t constants[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)inW, 2u };
             error = builder.add(scored, kShader_cambi_mode, { image, &cambiFiltered[scale] },
-                                constants, sizeof constants, groups(sw, 16), groups(sh, 16));
+                                constants, sizeof constants, groups(sw, 32), groups(sh, 16));
         }
         if (!error) {
             // The sliding counts (CVALUES_SLIDE) for windows of at most 65, in
@@ -150,26 +153,29 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
             // scale, 2.42 -> 2.30 ms a frame at 4K and 1.08 -> 0.89 at 1080p
             // (taller bands, with fewer rows of each band's first window
             // counted, were slower: 32 and 64 rows took 2.85 and 3.54 at 4K).
+            // Scale 0 takes 8 too up to pad 16: on an RTX 3070 that is 1 to
+            // 11 % less time for the five scales, the most at 1080p.
             // CVALUES_LANES: the fastest at each scale on an M1 Pro.
             static const uint32_t kRows[V1_CAMBI_SCALES] = { 16, 8, 8, 4, 4 };
             static const uint32_t kLanesRows[V1_CAMBI_SCALES] = { 32, 16, 16, 8, 8 };
             const bool lanes = gpu.appleLanes;
-            const uint32_t rows = (lanes ? kLanesRows : kRows)[scale];
-            uint32_t constants[15] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)(c.window_size >> 1),
+            const int pad = c.window_size >> 1;
+            const uint32_t rows = lanes ? kLanesRows[scale] : scale == 0 && pad <= 16 ? 8 : kRows[scale];
+            uint32_t constants[15] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)pad,
                                        (uint32_t)c.vlt_luma, (uint32_t)c.v_band_base, (uint32_t)c.v_band_size };
             for (int d = 0; d < 4; ++d) {
                 constants[6 + d] = (uint32_t)c.tvi_for_diff[d];
                 constants[10 + d] = (uint32_t)c.diff_weights[d];
             }
             constants[14] = rows;
-            const bool slide = (c.window_size >> 1) <= 32 && c.v_band_size <= 32 * 56 && !cambiBruteForce;
+            const bool slide = pad <= 32 && c.v_band_size <= 32 * 56 && !cambiBruteForce;
             // The variant of the smallest shared tile that takes the pad: HDR
             // VMAF's 5158x2160 pictures (a letterboxed 4K film scaled to the
             // model's 2160 rows) have pad 20.
-            const int pad = c.window_size >> 1;
             const int slideShader = lanes ? (pad <= 16 ? kShader_cambi_cvalues_lanes_16 : kShader_cambi_cvalues_lanes)
-                                    : pad <= 16 ? kShader_cambi_cvalues_slide_16
-                                    : pad <= 24 ? kShader_cambi_cvalues_slide_24
+                                    : pad <= 8 ? (bytesAlone ? kShader_cambi_cvalues_bytes_8 : kShader_cambi_cvalues_slide_8)
+                                    : pad <= 16 ? (bytesAlone ? kShader_cambi_cvalues_bytes_16 : kShader_cambi_cvalues_slide_16)
+                                    : pad <= 24 ? (bytesAlone ? kShader_cambi_cvalues_bytes_24 : kShader_cambi_cvalues_slide_24)
                                                 : kShader_cambi_cvalues_slide;
             error = slide ? builder.add(cvalues, slideShader, { &cambiFiltered[scale], &cambiC[scale], &cambiReciprocal },
                                         constants, sizeof constants, groups(sw, lanes ? kLanes : 64), groups(sh, (int)rows))

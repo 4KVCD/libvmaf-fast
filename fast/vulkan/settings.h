@@ -19,9 +19,10 @@ namespace vv {
 // routes) depends on the GPU too, and is the context's (vv_context::choose_routes).
 struct CreateFlags {
     bool nativeDouble = false;  // bit 0: the GPU's double where it has one
-    bool convert = false;       // bit 1, with shared: VMAF v1's pictures converted (vv_v1_convert)
+    bool convert = false;       // bit 1: VMAF v1's pictures are to be converted (vv_v1_convert)
     bool pictures = false;      // bit 2, with shared: VMAF v1's pictures read where a decoder left them
     bool split = false;         // bit 3, with shared: each slot's planes in two buffers
+    bool chromaOnly = false;    // bit 4: VMAF v1's context for metrics of the chroma alone: no room for the luma
     int slotsWanted = 0;        // bits 8-15: frames in flight (0: the default)
     int skip = 0;               // bits 16-18: no motion (1), no VIF (2), no ADM (4)
     bool shared = false;        // bit 19: the frames from GPU memory a decoder shares
@@ -35,6 +36,7 @@ struct CreateFlags {
         f.convert = (flags >> 1) & 1;
         f.pictures = (flags >> 2) & 1;
         f.split = (flags >> 3) & 1;
+        f.chromaOnly = (flags >> 4) & 1;
         f.slotsWanted = (flags >> 8) & 0xFF;
         f.skip = (flags >> 16) & 7;
         f.shared = (flags >> 19) & 1;
@@ -42,8 +44,8 @@ struct CreateFlags {
         f.decoupleVariant = (flags >> 28) & 7;
         return f;
     }
-    // The frames in flight: as asked, 1 to 16, else 3 (VMAF v1 reading the frames in their slots adds a slot or
-    // two: vv_context::make_slots).
+    // The frames in flight: as asked, 1 to 16, else 3 (VMAF v1's motion reading the frames in their slots adds a slot
+    // or two: vv_context::make_slots).
     size_t slot_count() const { return (size_t)(slotsWanted ? std::clamp(slotsWanted, 1, 16) : 3); }
 };
 
@@ -52,6 +54,7 @@ struct CreateFlags {
 struct Tuning {
     bool admFused = true;          // VV_ADM_FUSED=0: ADM's decouple and masking as separate passes
     bool directFrames = true;      // VV_DIRECT_FRAMES=0: the frames copied into picRef and picDis
+    bool framesInPlace = false;    // VV_FRAMES_IN_PLACE=1: VMAF v1 reads them in the CPU's memory on every integrated GPU
     bool barFrames = true;         // VV_BAR_FRAMES=0: the staging buffers in system memory (no Resizable BAR)
     bool vifFused = true;          // VV_VIF_FUSED=0: VIF's two passes
     bool admBoth = true;           // VV_ADM_BOTH=0: a decouple pass for each gain limit
@@ -60,10 +63,14 @@ struct Tuning {
     bool samples8 = true;          // VV_SAMPLES8=0: no 8-bit samples in the shaders
     bool subgroupSum64 = true;     // VV_SUBGROUP_SUM64=0: 64-bit subgroup sums made of 32-bit ones
     bool resize2d = true;          // VV_RESIZE_2D=0: HDR VMAF's conversion, a pass for each resize (no STEP 5)
+    bool narrowScratch = true;     // VV_NARROW_SCRATCH=0: HDR VMAF's conversion, its 16-bit scratch samples a word each
+    bool cambiBytes = false;       // VV_CAMBI_BYTES=1: CAMBI's window counts from the bytes alone on every GPU
+    bool colourAcross = true;      // VV_COLOUR_ACROSS=0: HDR VMAF's conversion, the chroma's resize across up in its own pass (a room)
     unsigned copyThreads = 0;      // VV_COPY_THREADS=N (1 to 16): the threads copying frames in (0: the default)
     std::string subgroups;         // VV_SUBGROUP="shader=16,shader=8" or "*=16": shaders' SIMD widths
     std::string pipelineStats;     // VV_PIPELINE_STATS=<file>: the driver's compiler's report of each shader
     std::string gpuTimeFile;       // VV_GPU_TIME=<file>: the GPU's times, appended when the context closes
+    bool gpuTimePasses = true;     // VV_GPU_TIME_PASSES=0: each pair's time only, its passes overlapping as untimed
 
     static Tuning read();
 };

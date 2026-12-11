@@ -9,7 +9,7 @@
 
 namespace vv {
 
-// SpEED chroma's passes, per slot (each reads its slot's chroma planes and
+// SpEED chroma's passes, per slot (each reads its frame's chroma planes and
 // writes its slot's filtered ones): DEC and BLUR of shaders/speed.slang, on
 // 4:2:0's chroma, w/2 x h/2 as libvmaf's init_chroma takes it.
 int SpeedFeature::enable(const BuildEnv &env, const double *values, bool convertsShared)
@@ -83,11 +83,14 @@ int SpeedFeature::enable(const BuildEnv &env, const double *values, bool convert
         // (the planes from host memory, vv_chroma_staging: not with the pictures read where they are.
         // Converted ones: the conversion's, written and read on the GPU, so in its own memory. A shared
         // context has no Resizable BAR uploads, and the planes would cross PCIe twice: an RTX 5090's 4K
-        // HDR pair, convert_resize_float 0.4 -> 6.7 ms, speed_dec 0.02 -> 0.30.)
+        // HDR pair, convert_resize_float 0.4 -> 6.7 ms, speed_dec 0.02 -> 0.30.
+        // Of those, the first slot's serves them all: a frame's work waits for the one before's (commit).)
+        Buffer &planes = slotParts[convertsShared ? 0 : i].speedChroma;
         const VkDeviceSize chromaBytes = pictures ? 4 : (VkDeviceSize)chromaPlaneBytes * 4;
-        if (int error = convertsShared ? gpu.create_buffer(part.speedChroma, chromaBytes, Memory::device)
-                                       : gpu.create_buffer(part.speedChroma, chromaBytes, Memory::upload))
-            return error;
+        if (!convertsShared || i == 0) {
+            if (int error = gpu.create_buffer(planes, chromaBytes, convertsShared ? Memory::device : Memory::upload))
+                return error;
+        }
         if (int error = gpu.create_buffer(part.speedKeep, operating * 4 * sizeof(float), Memory::readback))
             return error;
         const uint32_t dec[] = { (uint32_t)f.scaled_w, (uint32_t)f.scaled_h, chromaStrideBytes / 4,
@@ -101,7 +104,7 @@ int SpeedFeature::enable(const BuildEnv &env, const double *values, bool convert
             std::vector<Pass> &list = shared && !fromStaging ? part.speedPassesHost : part.speedPasses;
             uint32_t constants[kPushBytes / 4] = {};
             memcpy(constants, dec, sizeof dec);
-            Bound chroma = Bound(&part.speedChroma);
+            Bound chroma = Bound(&planes);
             if (fromStaging) {
                 chroma = Bound(&slot.staging, sharedChroma, (split ? 2ull : 4ull) * sharedChromaSpacing);
                 constants[3] = sharedChromaSpacing / 4;  // planeWords

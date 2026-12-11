@@ -55,6 +55,7 @@
 #define PLACE_SCRATCH 1
 #define PLACE_LUMA 2
 #define PLACE_CHROMA 3
+#define PLACE_SCRATCH16 4  // scratch of 16-bit samples, two a word (the low one first), from word `base` on
 
 // The step record (picture_gpu_plan.h's VMAF_GPU_PLAN_S_*).
 #define S_PLANES 1
@@ -114,6 +115,7 @@
 [vk::constant_id(28)] const uint kShape24 = 0;
 [vk::constant_id(29)] const uint kShape25 = 0;
 [vk::constant_id(30)] const uint kShape26 = 0;
+[vk::constant_id(31)] const uint kShape27 = 0;
 
 // Word a, b or c by p (0, 1 or 2): a plane's own shape word.
 #define PICK3(p, a, b, c) ((p) == 0u ? (a) : (p) == 1u ? (b) : (c))
@@ -139,12 +141,17 @@ uint load(Place p, uint index)
         const uint at = p.base + index;
         return (source[at >> 1] >> ((at & 1u) * 16u)) & 0xFFFFu;
     }
+    if (p.where == PLACE_SCRATCH16) {
+        const uint at = 2u * p.base + index;
+        return (scratch[at >> 1] >> ((at & 1u) * 16u)) & 0xFFFFu;
+    }
     return scratch[p.base + index];
 }
 
 // Samples x and x + 1 of row y (the second only if `both`) of a plan buffer
-// `width` wide. A target's base and stride are even (the host checks), so
-// that x, which is even, starts a word.
+// `width` wide. A target's base and stride are even (the host checks), and
+// so is a 16-bit scratch buffer's width, so that x, which is even, starts a
+// word.
 void store2(Place p, uint width, uint x, uint y, uint v0, uint v1, bool both)
 {
     if (p.where == PLACE_SCRATCH) {
@@ -154,8 +161,12 @@ void store2(Place p, uint width, uint x, uint y, uint v0, uint v1, bool both)
             scratch[at + 1] = v1;
         return;
     }
-    const uint word = (p.base + y * p.stride + x) >> 1;
     const uint packed = (v0 & 0xFFFFu) | (both ? (v1 << 16) : 0u);
+    if (p.where == PLACE_SCRATCH16) {
+        scratch[p.base + ((y * width + x) >> 1)] = packed;
+        return;
+    }
+    const uint word = (p.base + y * p.stride + x) >> 1;
     if (p.where == PLACE_LUMA)
         targetLuma[word] = packed;
     else
@@ -227,8 +238,8 @@ uint half_from_float(float f)
     return sign | q;
 }
 
-#if STEP == 1 || STEP == 2 || STEP == 5
-#if STEP == 1 || (STEP == 5 && FLOATS)
+#if STEP == 1 || STEP == 2 || STEP == 5 || (STEP == 3 && UPSAMPLE)
+#if STEP == 1 || (STEP == 5 && FLOATS) || STEP == 3
 #define RESIZE_FLOATS 1
 #else
 #define RESIZE_FLOATS 0
@@ -352,6 +363,10 @@ uint second_sample(uint x, uint y, uint x0, uint y0, uint lo)
 #define OUT_WHERE(p) PICK3(p, kShape18, kShape19, kShape20)
 #define DOWN_FW(p) PICK3(p, kShape21, kShape22, kShape23)
 #define DOWN_READ(p) PICK3(p, kShape24, kShape25, kShape26)
+// and its across step's filter width (0: the down step reads its room) and
+// read kind, 9 bits a plane in shape word 27.
+#define ACROSS_FW(p) ((kShape27 >> (9u * (p))) & 127u)
+#define ACROSS_READ(p) ((kShape27 >> (9u * (p) + 7u)) & 3u)
 #endif
 
 #if STEP == 3 && UPSAMPLE
@@ -363,21 +378,30 @@ uint second_sample(uint x, uint y, uint x0, uint y0, uint lo)
 // sample's value of the plane is what the down step would have written
 // there, made here from the across step's samples as that step makes it.
 // Push constant `vertical` is where the down steps are, a word a plane; the
-// host has pointed each one's input at its room.
+// host has pointed each one's input at its room. Or, where the plane's
+// across step is made here too (ACROSS_FW, its offset a word a plane after
+// the down steps'), each of the down step's taps is the across step's
+// sample made from the source as STEP 1 makes it: no room, and no pass.
 
-// What down step `d` (filter width fw, read kind `read`) writes at (x, y):
-// its taps into accumulators k % 2, as STEP 1 adds them.
-uint down_value(uint d, uint fw, uint read, uint x, uint y)
+// What down step `d` (filter width fw, read kind `read`) of plane p writes
+// at (x, y): its taps into accumulators k % 2, as STEP 1 adds them.
+uint down_value(uint p, uint d, uint fw, uint read, uint x, uint y)
 {
     const uint table = plan[d + S_TABLE];
     const uint coef = table + plan[d + S_OUT_H] + y * fw;
     const uint inW = plan[d + S_IN_W];
-    uint at = plan[table + y] * inW + x;
-    const Place in = place_of(plan[d + S_IN], PLACE_SCRATCH);
+    const uint left = plan[table + y];
+    uint at = left * inW + x;
+    const uint across = plan[vertical + 3 + p];
     float acc0 = 0.0, acc1 = 0.0;
     for (uint k = 0; k < fw; ++k, at += inW) {
         const float c = asfloat(plan[coef + k]);
-        const float v = read_value(read, d + S_READ, load(in, at));
+        uint raw;
+        if (ACROSS_FW(p) != 0)
+            raw = resize_sample(across, ACROSS_FW(p), 0u, ACROSS_READ(p), WRITE_FLOAT, PLACE_SOURCE, x, left + k);
+        else  // (only then is the down step's input a room, with memory)
+            raw = load(place_of(plan[d + S_IN], PLACE_SCRATCH), at);
+        const float v = read_value(read, d + S_READ, raw);
         if (k == 0)
             acc0 = c * v;
         else if (k == 1)
@@ -429,7 +453,7 @@ uint3 colour_sample(uint x, uint y, uint index)
     [unroll]
     for (uint p = 0; p < 3; ++p) {
 #if UPSAMPLE
-        const uint raw = DOWN_FW(p) != 0 ? down_value(plan[vertical + p], DOWN_FW(p), DOWN_READ(p), x, y)
+        const uint raw = DOWN_FW(p) != 0 ? down_value(p, plan[vertical + p], DOWN_FW(p), DOWN_READ(p), x, y)
                                          : load(place_of(plan[step + S_IN + p], IN_WHERE(p)), index);
 #else
         const uint raw = load(place_of(plan[step + S_IN + p], IN_WHERE(p)), index);

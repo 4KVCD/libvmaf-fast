@@ -40,7 +40,7 @@ struct VmafV1Features {
     float rfactors[kScales][3] = {};  // each scale's contrast sensitivity factors (h, v, d)
     // adm_fused.slang's parameters per scale (kAdmParams words each).
     // adm_fused.slang's BAND (scale 0's; 16 at the others, which are small) and OWN.
-    enum { kAdmParams = 56, kAdmBandRows = 32, kAdmBandRowsSmall = 8, kAdmOwnColumns = 126 };
+    enum { kAdmParams = 57, kAdmBandRows = 32, kAdmBandRowsSmall = 8, kAdmOwnColumns = 126 };
     Buffer admParams, admPartial;
 
     // How many frames before a frame its motion's previous reference is: 2 in the five-frame window, else 1.

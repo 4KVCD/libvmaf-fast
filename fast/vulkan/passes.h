@@ -28,7 +28,10 @@ struct Pipeline {
     // set of push constants its passes use (constant k: word k), of the
     // words that are its constants (`specIds`, a bit each: the SpecIds it
     // declares): passes that differ only in other words share a pipeline.
-    bool specialized = false;
+    // Or, where it can take them from the push constants too (canPush:
+    // params.slang's kPushed, constant 32), once for every pass that asks so
+    // (Pass::pushed).
+    bool specialized = false, canPush = false;
     uint32_t specIds = 0;
     std::vector<std::pair<std::vector<uint32_t>, VkPipeline>> versions;
     uint32_t readOnly = 0;  // the bindings it only reads (NonWritable), a bit each
@@ -42,6 +45,10 @@ struct Pass {
     VkDescriptorSet set;
     uint32_t constants[32];
     uint32_t constantBytes;
+    // Its parameters read from the push constants, where its shader can
+    // (params.slang): one pipeline for every size, against the faster code of
+    // one made for this size.
+    bool pushed;
     uint32_t groups[3];
     // Its buffers, and its dependency level in its list: one more than the
     // highest of the earlier passes it shares a buffer with (PassBuilder::
@@ -56,7 +63,7 @@ struct Pass {
     std::vector<VkDescriptorSet> slotSets;
     // Independent of the pass after it (neither writes what the other reads
     // or writes): no barrier between them, so that the GPU runs them together
-    // (but when profiling, which times each).
+    // (but when profiling times each pass).
     bool overlapNext = false;
     // vv_pictures: which of VMAF v1's passes that read the pictures it is,
     // their textures bound and places pushed each frame (PictureRole).
@@ -125,18 +132,24 @@ public:
     template <typename Slots, typename F> int per_slot(std::vector<Pass> &list, Slots &slots, F bound);
     VkDescriptorSet descriptor_set(int shader, const std::vector<Bound> &bound);
 
+    // The passes added from now on: Pass::pushed.
+    bool pushed = false;
     // How many passes add was asked for (vv_context::made).
     unsigned passesMade = 0;
     // The buffers whose sharing orders no passes (shares): the pictures and
     // the division and logarithm tables, which passes only read, and acc,
     // which they only add to atomically (acc_add64).
-    const Buffer *unordered[5] = {};
-    // VMAF v0.6.1's passes that read the frames where they read them from the
-    // frame slots' staging buffers (vv_context::direct): the pictures' buffers
-    // (picRef, picDis) and, a pair a slot, what that slot's set binds in their
-    // place. Empty: no such sets.
-    const Buffer *pictures[2] = {};
-    std::vector<std::pair<Bound, Bound>> slotPictures;
+    std::vector<const Buffer *> unordered;
+    // Passes that read a slot's own planes: a buffer that stands for them
+    // (VMAF v0.6.1's picRef and picDis where it reads the frames in the slots'
+    // staging, vv_context::direct; a plane's in VMAF on Y, U or V, VmafPlanes)
+    // and what each slot's set binds in its place. A pass that binds one gets
+    // a set a slot.
+    struct Stand {
+        const Buffer *buffer;
+        std::vector<Bound> slots;
+    };
+    std::vector<Stand> stands;
 
 private:
     bool shares(const Pass &a, const Pass &b) const;

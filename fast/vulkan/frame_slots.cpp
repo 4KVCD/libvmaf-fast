@@ -17,7 +17,7 @@ int vv_context::collect(Slot &slot)
         return error;
     const size_t slotIndex = (size_t)(&slot - slots.data());
     profiler.read(slotIndex);
-    uint64_t sums[kSlots];
+    uint64_t sums[kSlotsMax];
     read_sums(slot, sums);
     const unsigned cambiPooledScales = hand_off_cambi(slot, sums);
     score_frame(slot, sums, cambiPooledScales);
@@ -39,6 +39,7 @@ int vv_context::wait_frame(Slot &slot)
         }
     }
     VkResult result = vk.vkWaitForFences(gpu.device, 1, &slot.fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+    ++fenceWaits;
     profiler.cpu_add(Profiler::kCpuWait, waitStart);
     slot.busy = false;
     if (result != VK_SUCCESS) {
@@ -50,11 +51,12 @@ int vv_context::wait_frame(Slot &slot)
     return 0;
 }
 
-// The frame's sums from its slot's result buffer (and the first frames' kept for vv_sums).
-void vv_context::read_sums(const Slot &slot, uint64_t sums[kSlots])
+// The frame's sums from its slot's result buffer (and the first frames' kept for vv_sums: kSlots, not VMAF on
+// planes').
+void vv_context::read_sums(const Slot &slot, uint64_t sums[kSlotsMax])
 {
     const uint32_t *words = (const uint32_t *)slot.result.mapped;
-    for (int i = 0; i < kSlots; ++i)
+    for (unsigned i = 0; i < vmafPlanes.sums; ++i)
         sums[i] = (uint64_t)words[2 * i] | ((uint64_t)words[2 * i + 1] << 32);
     if (slot.index < rawSums.size())
         memcpy(rawSums[slot.index].data(), sums, kSlots * sizeof(uint64_t));
@@ -63,7 +65,7 @@ void vv_context::read_sums(const Slot &slot, uint64_t sums[kSlots])
 // The scales whose top k the GPU could not sum exactly (bits): spatial_pooling
 // on the CPU, on cambiPool's threads, from a copy of their c-values; the pool
 // works out the frame's score, which flush() puts into its record.
-unsigned vv_context::hand_off_cambi(const Slot &slot, const uint64_t sums[kSlots])
+unsigned vv_context::hand_off_cambi(const Slot &slot, const uint64_t sums[kSlotsMax])
 {
     const unsigned cambiPooledScales = cambi.on && slot.scored ? cambi.pooled_scales(sums) : 0;
     if (cambiPooledScales) {
@@ -75,8 +77,17 @@ unsigned vv_context::hand_off_cambi(const Slot &slot, const uint64_t sums[kSlots
 }
 
 // The frame's record: its motion, and a scored frame's features from the sums.
-void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlots], unsigned cambiPooledScales)
+void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlotsMax], unsigned cambiPooledScales)
 {
+    for (VmafPlanes::Plane &plane : vmafPlanes.planes) {  // VMAF on planes: as a VMAF context's frame, from its block
+        if (!plane.w)
+            continue;
+        VmafRecord &record = plane.records[slot.index];
+        record.sad = sums[plane.slotBase + kSlotSad];
+        record.scored = slot.scored ? 1 : 0;
+        if (slot.scored)
+            VmafFeatures::score(sums + plane.slotBase, (unsigned)plane.w, (unsigned)plane.h, record);
+    }
     FrameRecord &frame = records[slot.index];
     frame.sad = sums[kSlotSad];
     frame.scored = slot.scored ? 1 : 0;
@@ -107,21 +118,18 @@ int vv_context::staging(uint8_t **ref, uint8_t **dis)
     Slot &slot = slots[nextSlot];
     if (int error = collect(slot))
         return error;
-    if (v1 && direct) {
-        // VMAF v1's frames after the slot's last read its reference as their
-        // previous one (motion): they are done too before it is written again.
-        // (VMAF v0.6.1's motion keeps its own blur.)
-        const size_t lag = vmafV1.motion_lag();
-        for (size_t k = 1; k <= lag; ++k) {
-            if (int error = collect(slots[(nextSlot + k) % slots.size()]))
-                return error;
-        }
+    // VMAF v1's frames after the slot's last read its reference as their
+    // previous one (motion): they are done too before it is written again.
+    // (VMAF v0.6.1's motion keeps its own blur.)
+    for (size_t k = 1, lag = reference_lag(); k <= lag; ++k) {
+        if (int error = collect(slots[(nextSlot + k) % slots.size()]))
+            return error;
     }
     if (pictures)  // given by vv_pictures before the frame's commit (which refuses it without)
         slot.pictureRef = slot.pictureDis = slot.picturePrev = -1;
     pending = &slot;
     *ref = (uint8_t *)slot.staging.mapped;
-    *dis = direct && !shared && !v1 ? (uint8_t *)slot.stagingDis.mapped
+    *dis = distorted_apart() ? (uint8_t *)slot.stagingDis.mapped
            : slot.staging.mapped ? (uint8_t *)slot.staging.mapped + disOffset : nullptr;
     return 0;
 }
@@ -212,6 +220,10 @@ int vv_context::submit(const uint8_t *ref, ptrdiff_t refStride, const uint8_t *d
         return fail(-3, "this context takes its frames from GPU memory");
     if (conversion.on)
         return fail(-3, "this context converts its pictures: they go in with vv_submit_v1");
+    if (vmafPlanes.reads_chroma())  // (vv_submit has no chroma to copy)
+        return fail(-3, "VMAF on Cb and Cr takes the chroma too: the frames go in with vv_submit_v1");
+    if (chromaOnly)
+        return fail(-3, "this context takes no luma (flag bit 4): its frames go in with vv_submit_v1");
     if (int error = staging(&targets[0], &targets[1]))
         return error;
     const double copyBegun = profiler.cpu_start();
@@ -220,28 +232,32 @@ int vv_context::submit(const uint8_t *ref, ptrdiff_t refStride, const uint8_t *d
     job.count = 0;
     if (reference_read())
         job.planes[job.count++] = { targets[0], strideBytes, ref, refStride, rowBytes, (uint32_t)h };
-    if (score)
+    if (score && distorted_read())
         job.planes[job.count++] = { targets[1], strideBytes, dis, disStride, rowBytes, (uint32_t)h };
     copier.run();
     profiler.cpu_add(Profiler::kCpuCopy, copyBegun);
     return commit(score);
 }
 
-// VMAF v1's way in with the chroma planes, which SpEED reads: planes and
-// strides of the reference's Y, U and V and the distorted's.
+// VMAF v1's way in with the chroma planes: planes and strides of the
+// reference's Y, U and V and the distorted's. A plane no metric reads is not
+// looked at.
 int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t strides[6], bool score)
 {
     if (shared)
         return fail(-3, "this context takes its frames from GPU memory");
-    if (!planes[0] || (score && !planes[3]))
+    const bool copied[2] = { reference_read(), score && distorted_read() };
+    if ((copied[0] && !planes[0]) || (copied[1] && !planes[3]))
         return fail(-3, "a frame needs its reference picture, a scored one its distorted one too");
-    if ((speed.on || chroma_copied()) && score) {
-        for (int plane : { 1, 2, 4, 5 }) {
-            if (!planes[plane])
-                return fail(-3, speed.on   ? "SpEED needs the chroma planes"
-                                : ciede.on ? "CIEDE2000 needs the chroma planes"
-                                           : "MS-SSIM YUV needs the chroma planes");
-        }
+    for (int plane : { 1, 2, 4, 5 }) {
+        // (VMAF on Cb or Cr: the reference's every frame, its motion)
+        const bool needed = (score && (speed.on || chroma_copied())) || (plane < 3 && vmafPlanes.reads_chroma());
+        if (needed && !planes[plane])
+            return fail(-3, !score                       ? "VMAF on Cb and Cr needs the reference's chroma every frame"
+                            : speed.on                   ? "SpEED needs the chroma planes"
+                            : ciede.on                   ? "CIEDE2000 needs the chroma planes"
+                            : vmafPlanes.reads_chroma() ? "VMAF on Cb and Cr needs the chroma planes"
+                                                         : "MS-SSIM YUV needs the chroma planes");
     }
     if (conversion.on) {
         for (int plane : { 1, 2, 4, 5 }) {
@@ -272,11 +288,11 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
                                             c.planeH[p] };
         }
     } else {
-        job.planes[job.count++] = { targets[0], strideBytes, planes[0], strides[0], (size_t)w * sampleBytes,
-                                    (uint32_t)h };
-        if (score)
-            job.planes[job.count++] = { targets[1], strideBytes, planes[3], strides[3], (size_t)w * sampleBytes,
-                                        (uint32_t)h };
+        for (int side = 0; side < 2; ++side) {
+            if (copied[side])
+                job.planes[job.count++] = { targets[side], strideBytes, planes[3 * side], strides[3 * side],
+                                            (size_t)w * sampleBytes, (uint32_t)h };
+        }
     }
     if (speed.on && score && !conversion.on) {
         const SpeedFeature &s = speed;
@@ -286,11 +302,11 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
             job.planes[job.count++] = { chroma + (size_t)i * s.chromaPlaneBytes, s.chromaStrideBytes,
                                         planes[order[i]], strides[order[i]], s.chromaW * sampleBytes, s.chromaH };
     }
-    if (chroma_copied() && score) {
+    if (chroma_copied() && (score || vmafPlanes.reads_chroma())) {  // (unscored: the reference's, for VMAF's motion)
         const ChromaCopies &c = this->chroma;
         uint8_t *chroma = (uint8_t *)c.ciedeChroma[pendingIndex].mapped;
         const int order[4] = { 1, 2, 4, 5 };  // ref U, ref V, dis U, dis V
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < (score ? 4 : 2); ++i)
             job.planes[job.count++] = { chroma + (size_t)i * c.ciedePlaneBytes, c.ciedeStrideBytes,
                                         planes[order[i]], strides[order[i]], c.ciedeW * sampleBytes, c.ciedeH };
     }
@@ -319,7 +335,7 @@ int vv_context::flush()
 
 // Copies `data` into a device buffer through slot 0's command buffer (and
 // a staging buffer of its own): slot 0's frame, if one is in flight, first.
-int vv_context::upload(Buffer &target, const void *data, size_t bytes)
+int vv_context::upload(Buffer &target, const void *data, size_t bytes, VkDeviceSize at)
 {
     if (int error = collect(slots[0]))
         return error;
@@ -332,7 +348,7 @@ int vv_context::upload(Buffer &target, const void *data, size_t bytes)
     VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk.vkBeginCommandBuffer(commands, &begin);
-    VkBufferCopy region = { 0, 0, bytes };
+    VkBufferCopy region = { 0, at, bytes };
     vk.vkCmdCopyBuffer(commands, staging.buffer.buffer, target.buffer, 1, &region);
     vk.vkEndCommandBuffer(commands);
     const VkResult result = gpu.run_now(commands);

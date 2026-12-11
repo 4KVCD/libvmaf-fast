@@ -73,13 +73,16 @@ VkResult Pipelines::compile_one(int shader, const std::vector<uint32_t> &words, 
 
 // Every pass's pipeline: those not made yet compiled (a specialized shader
 // anew for each set of values of its constants, which may follow the picture's
-// size), then given to the passes.
+// size, or once for its pushed passes), then given to the passes.
 // One at a time in the process: NVIDIA's driver crashed inside
 // vkCreateComputePipelines (an access violation in nvoglv64.dll) while these
 // were compiled a thread each, although the calls may run at once. One at a
 // time costs nothing where the driver's shader cache has the pipelines, and
 // up to a second for a size it has not met (a 10-bit VMAF context near 4K on
-// an RTX 5090: 0.65 s instead of 0.18 s).
+// an RTX 5090: 0.65 s instead of 0.18 s). Not threads again, on any GPU's
+// driver: 71b7b9be made it one at a time after two such crashes in
+// VideoMetricsLab's golden suite (driver 616.92), which 1,600 threaded
+// creations then did not reproduce, so no measurement can show threads safe.
 int Pipelines::compile(const std::vector<Pass *> &passes)
 {
     struct Job { int shader; std::vector<uint32_t> words; VkPipeline made = VK_NULL_HANDLE; VkResult result = VK_SUCCESS; };
@@ -90,6 +93,11 @@ int Pipelines::compile(const std::vector<Pass *> &passes)
         const Pipeline &pipeline = items[pass.shader];
         if (!pipeline.specialized)
             return std::vector<uint32_t>();
+        if (pass.pushed && pipeline.canPush) {  // kPushed (params.slang) 1, the parameters not used
+            std::vector<uint32_t> words(33);
+            words[32] = 1;
+            return words;
+        }
         std::vector<uint32_t> words(pass.constants, pass.constants + pass.constantBytes / 4);
         for (uint32_t k = 0; k < (uint32_t)words.size(); ++k)
             if (!((pipeline.specIds >> k) & 1))
@@ -172,6 +180,8 @@ int Pipelines::make_layouts(int shader, uint32_t bindings)
             pipeline.specialized = true;
             if (code[at + 3] < 32)
                 pipeline.specIds |= 1u << code[at + 3];
+            else if (code[at + 3] == 32)
+                pipeline.canPush = true;
         }
         if (opcode == 71 && length == 4 && code[at + 2] == 33)
             bindingOf.emplace_back(code[at + 1], code[at + 3]);
@@ -293,14 +303,16 @@ PassBuilder::~PassBuilder()
 }
 
 // A set a pass, and one a frame slot more for each pass that reads the
-// frames: VMAF v1 with CAMBI and SpEED about 150 passes and 7 a slot (up
-// to 16 slots); VMAF v0.6.1 fewer.
+// frames: at 16 slots, VMAF v1 with CAMBI and SpEED about 150 passes and 7
+// a slot, CIEDE2000 16, MS-SSIM YUV 27 a slot, VMAF on three planes in
+// place about 80 and 12 a slot: about 1000 sets together; 2048 for room
+// (a few hundred KB of descriptors). VMAF v0.6.1 fewer.
 int PassBuilder::create_pool()
 {
-    const VkDescriptorPoolSize poolSizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 * kMaxBindings },
+    const VkDescriptorPoolSize poolSizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048 * kMaxBindings },
                                                 { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256 } };  // (vv_pictures')
     VkDescriptorPoolCreateInfo descriptorInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    descriptorInfo.maxSets = 512;
+    descriptorInfo.maxSets = 2048;
     descriptorInfo.poolSizeCount = 2;
     descriptorInfo.pPoolSizes = poolSizes;
     if (gpu.vk.vkCreateDescriptorPool(gpu.device, &descriptorInfo, nullptr, &pool) != VK_SUCCESS)
@@ -343,6 +355,8 @@ int PassBuilder::add(std::vector<Pass> &list, int shader, std::initializer_list<
                      uint32_t constantBytes, uint32_t gx, uint32_t gy)
 {
     ++passesMade;
+    if (constantBytes > sizeof(Pass::constants))  // (and a word past 31 would be no specialization constant)
+        return fail(-1, "a pass's constants do not fit");
     if (bound.size() > kMaxBindings)
         return fail(-1, std::string("too many buffers bound to the shader ") + kShaders[shader].name);
     if (!pipelines[shader].module) {  // its pipeline compiled by compile_pipelines, once every pass is in
@@ -357,22 +371,23 @@ int PassBuilder::add(std::vector<Pass> &list, int shader, std::initializer_list<
     pass.set = descriptor_set(shader, std::vector<Bound>(bound));
     if (!pass.set)
         return fail(-1, "vkAllocateDescriptorSets failed");
-    // VMAF v0.6.1's passes that read the frames, where they read them from
-    // the frame slots' staging buffers (slotPictures): a set for each slot.
-    // (VMAF v1's give theirs with per_slot.)
-    bool perSlot = false;
+    // Passes that read a slot's own planes through a stand-in (stands): a set
+    // for each slot. (VMAF v1's give theirs with per_slot.)
+    auto stand_of = [&](const Bound &entry) -> const Stand * {
+        for (const Stand &stand : stands)
+            if (entry.buffer && entry.buffer == stand.buffer)
+                return &stand;
+        return nullptr;
+    };
+    size_t slotCount = 0;
     for (const Bound &entry : bound)
-        perSlot = perSlot || (!slotPictures.empty() && entry.buffer
-                              && (entry.buffer == pictures[0] || entry.buffer == pictures[1]));
-    for (size_t i = 0; perSlot && i < slotPictures.size(); ++i) {
+        if (const Stand *stand = stand_of(entry))
+            slotCount = stand->slots.size();
+    for (size_t i = 0; i < slotCount; ++i) {
         std::vector<Bound> slotBound;
         for (const Bound &entry : bound) {
-            if (entry.buffer == pictures[0])
-                slotBound.push_back(slotPictures[i].first);
-            else if (entry.buffer == pictures[1])
-                slotBound.push_back(slotPictures[i].second);
-            else
-                slotBound.push_back(entry);
+            const Stand *stand = stand_of(entry);
+            slotBound.push_back(stand ? stand->slots[i] : entry);
         }
         const VkDescriptorSet set = descriptor_set(shader, slotBound);
         if (!set)
@@ -381,6 +396,7 @@ int PassBuilder::add(std::vector<Pass> &list, int shader, std::initializer_list<
     }
     memcpy(pass.constants, constants, constantBytes);
     pass.constantBytes = constantBytes;
+    pass.pushed = pushed;
     pass.groups[0] = gx;
     pass.groups[1] = gy;
     pass.groups[2] = 1;
@@ -431,6 +447,10 @@ int vv_context::compile_pipelines()
                                      &conversion.convertSides[1].passes })
         for (Pass &pass : *list)
             passes.push_back(&pass);
+    for (VmafPlanes::Plane &plane : vmafPlanes.planes)  // VMAF on planes' (none until vv_v1_vmaf)
+        for (std::vector<Pass> *list : { &plane.motion[0], &plane.motion[1], &plane.scored })
+            for (Pass &pass : *list)
+                passes.push_back(&pass);
     // VMAF v1's per slot (CAMBI's kept c-values, SpEED, CIEDE2000, MS-SSIM),
     // slot by slot; a feature's lists exist once it is started.
     for (size_t i = 0; i < slots.size(); ++i) {
@@ -438,7 +458,7 @@ int vv_context::compile_pipelines()
                                        i < speed.slotParts.size() ? &speed.slotParts[i].speedPasses : nullptr,
                                        i < speed.slotParts.size() ? &speed.slotParts[i].speedPassesHost : nullptr,
                                        i < ciede.slotPasses.size() ? &ciede.slotPasses[i] : nullptr,
-                                       i < msSsim.slotParts.size() ? &msSsim.slotParts[i].passes : nullptr };
+                                       i < msSsim.slotPasses.size() ? &msSsim.slotPasses[i] : nullptr };
         for (std::vector<Pass> *list : lists)
             if (list)
                 for (Pass &pass : *list)

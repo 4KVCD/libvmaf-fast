@@ -45,9 +45,11 @@ int Profiler::enable(unsigned frames, size_t slots)
     gpu.api->vkGetPhysicalDeviceQueueFamilyProperties(gpu.physical, &familyCount, nullptr);
     std::vector<VkQueueFamilyProperties> families(familyCount);
     gpu.api->vkGetPhysicalDeviceQueueFamilyProperties(gpu.physical, &familyCount, families.data());
-    if (!families[gpu.queueFamily].timestampValidBits || properties.limits.timestampPeriod <= 0.0f)
+    const uint32_t validBits = families[gpu.queueFamily].timestampValidBits;
+    if (!validBits || properties.limits.timestampPeriod <= 0.0f)
         return fail(-4, gpu.deviceName + " has no timestamps on its compute queue");
     timestampNs = properties.limits.timestampPeriod;
+    timestampMask = validBits >= 64 ? ~0ull : (1ull << validBits) - 1;
     VkQueryPoolCreateInfo info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
     info.queryType = VK_QUERY_TYPE_TIMESTAMP;
     info.queryCount = (uint32_t)(kQueriesPerSlot * slots);
@@ -65,7 +67,8 @@ void Profiler::begin(VkCommandBuffer commands, size_t slot)
     const uint32_t base = (uint32_t)(slot * kQueriesPerSlot);
     slotLabels[slot].clear();
     gpu.vk.vkCmdResetQueryPool(commands, pool, base, kQueriesPerSlot);
-    gpu.vk.vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, base);
+    // (once the pair before this one is done: waiting for it is no part of this pair's time)
+    gpu.vk.vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, base);
 }
 
 void Profiler::read(size_t slot)
@@ -77,12 +80,12 @@ void Profiler::read(size_t slot)
     if (!labels.empty() &&
         gpu.vk.vkGetQueryPoolResults(gpu.device, pool, (uint32_t)(slot * kQueriesPerSlot), (uint32_t)stamps.size(),
                                      stamps.size() * 8, stamps.data(), 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-        pairNs += (double)(stamps[labels.size()] - stamps[0]) * timestampNs;
+        pairNs += nanoseconds(stamps[0], stamps[labels.size()]);
         ++pairs;
         first = pairs == 1 ? stamps[0] : std::min(first, stamps[0]);
         last = std::max(last, stamps[labels.size()]);
-        for (size_t i = 0; i < labels.size(); ++i) {
-            gpuNs[labels[i]] += (double)(stamps[i + 1] - stamps[i]) * timestampNs;
+        for (size_t i = 0; passes && i < labels.size(); ++i) {
+            gpuNs[labels[i]] += nanoseconds(stamps[i], stamps[i + 1]);
             ++gpuCount[labels[i]];
         }
     }

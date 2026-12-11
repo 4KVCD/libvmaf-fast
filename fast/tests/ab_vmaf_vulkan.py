@@ -1,7 +1,8 @@
 """A/B check of two builds of vmaf_vulkan.dll: every route and knob of the engine run on the same frames by each,
 and everything they give compared bit for bit -- each frame's raw sums (vv_sums), the features (vv_features,
-vv_features_v1), the CAMBI, SpEED, CIEDE2000 and MS-SSIM scores, the converted pictures (vv_test_convert), a few of
-the engine's buffers, the profile's shader names and counts, and the return code and error text of every call. For
+vv_features_v1), the CAMBI, SpEED, CIEDE2000 and MS-SSIM scores, VMAF's features of planes, the converted pictures
+(vv_test_convert), a few of the engine's buffers, the profile's shader names and counts, and the return code and
+error text of every call. For
 changes that must not change any output (refactors, speed-ups): any difference is a bug.
 
 Each build runs in processes of its own (VMAF_FAST_DIST's layout: <dist>/vmaf_vulkan/vmaf_vulkan.dll, and
@@ -9,9 +10,14 @@ Each build runs in processes of its own (VMAF_FAST_DIST's layout: <dist>/vmaf_vu
 them when a context is made, from the environment its C runtime copied when it was loaded). Needs a GPU with Vulkan;
 takes about five minutes (RTX 5090). Run it on a discrete and an integrated GPU: each picks routes of its own (the
 frames in its memory, Resizable BAR, subgroup sizes). The conversion's cases are skipped, and said to be, where
-neither build's libvmaf makes plans (-ENOTSUP: the Mac's, for one; x86-64 builds with zimg's sources make them).
+neither build's libvmaf makes plans (-ENOTSUP: the Mac's, for one; x86-64 builds with zimg's sources make them),
+and a case that calls a function an older base does not have; the last line counts them.
 
-    python fast/tests/ab_vmaf_vulkan.py --base DIST --new DIST [--device NAME] [--only REGEX] [--list]
+    python fast/tests/ab_vmaf_vulkan.py --base DIST --new DIST [--device NAME] [--only REGEX] [--list] [--base-older]
+
+--base-older: the base is an engine before CIEDE2000's fix at odd sizes; what differs for that (meant) is said to be
+expected and counted apart, not as a failure. The profile's cases print CAMBI's shaders: on Apple's GPUs they must be
+the lanes forms (cambi_front_lanes_*, cambi_cvalues_lanes_*), as a silent fall back to the others gives the same scores.
 """
 import argparse
 import ctypes
@@ -30,19 +36,25 @@ V1_OPTIONS = [3.0, 1080.0, 0.0, 0.03125, 1.0, 0.0, 10000.0, 0.0, 0.0]  # vv_crea
 CAMBI_OPTIONS = [0.0, 0.0, 1000.0, 0.6, 65.0, 0.019, 2.0, 0.0]          # vv_v1_cambi's first eight, cambi.c's
 SPEED_OPTIONS = [1.0, 1.0, 0.0, 0.29, 0.0, 0.0, 1000.0]                 # vv_v1_speed's seven, speed.c's
 SHARED = 1 << 19
+CONVERT = 1 << 1               # VMAF v1's pictures are converted (case() sets it)
+ALONE = (1 << 16) | (1 << 18)  # no VMAF v1 motion, no ADM
+NO_LUMA = 1 << 4               # with ALONE: no room for the luma (a build that does not know the bit has it)
 
 
 def case(name, w=641, h=361, bits=8, frames=7, flags=0, env=None, v1=False, route="submit", step=1, options=None,
-         cambi=None, speed=False, ciede=False, ms_ssim=0, convert=False, profile=False, read_buffers=False,
+         cambi=None, speed=False, ciede=False, ms_ssim=0, vmaf=0, convert=False, profile=False, read_buffers=False,
          evidence=False, expect_fail=False, banded=False, on_off=False, k_edges=False, lanes=0, speedup=0,
          source=(960, 540, 10)):
     """One case: a context, how its frames go in (route) and what it calculates. `route`: submit (vv_submit, or
     vv_submit_v1 where chroma is needed), staging (vv_staging + vv_commit), shared (flag bit 19: vv_shared_next +
-    vv_test_fill_slot), host_plane (shared, the distorted luma by vv_shared_host_plane), split (flag bits 19 and 3:
-    the reference by vv_test_fill_slot, the distorted into its own buffer by vv_shared_host_plane). `step`: every
-    step-th frame scored. `cambi`: vv_v1_cambi's test flags. `evidence`: a small profiled context too, whose shader
-    names show which passes the knobs chose. `banded`: the distorted picture banded all over (frames()), or "right"
-    its right part only. `on_off`: the CAMBI scores the same with every scale pooled on the CPU (cambi flag 1)
+    vv_test_fill_slot), host_plane (shared, the distorted luma by vv_shared_host_plane), host_planes (shared,
+    both lumas by it: without vv_test_fill_slot, which waits for the GPU, the frames overlap), split (flag bits 19
+    and 3: the reference by vv_test_fill_slot, the distorted into its own buffer by vv_shared_host_plane). With
+    `convert`, shared: vv_test_fill_slot gives every slot its own pictures before the first frame and the frames take
+    them in turn, so that they overlap (fill_sources). `step`:
+    every step-th frame scored. `cambi`: vv_v1_cambi's test flags. `vmaf`: vv_v1_vmaf's planes. `evidence`: a small
+    profiled context too, whose shader names show which passes the knobs chose. `banded`: the distorted picture banded
+    all over (frames()), or "right" its right part only. `on_off`: the CAMBI scores the same with every scale pooled on the CPU (cambi flag 1)
     toggled. `k_edges`: CAMBI's first frame with k (scale 0's) at the nonzero c-values' count less one, the
     count, and one more, as the threshold slot finds it (cambi_edges); scale 0 pooled from its lanes (FLAG_LANES) at
     the count and one more, not one less. `lanes`: the scales (bits) every frame must pool from their lanes. `speedup`:
@@ -50,6 +62,8 @@ def case(name, w=641, h=361, bits=8, frames=7, flags=0, env=None, v1=False, rout
     CAMBI case also checks the last frame's lane slots against its c-values (read_lanes)."""
     spec = dict(locals())  # (the arguments)
     spec["env"] = env or {}
+    if convert:
+        spec["flags"] |= CONVERT
     return spec
 
 
@@ -72,6 +86,7 @@ CASES = [
     case("v0_split", route="split", flags=SHARED | 8),
     case("v0_profile", profile=True),
     case("v0_gpu_time", env={"VV_GPU_TIME": "?"}),
+    case("v0_gpu_time_pairs", env={"VV_GPU_TIME": "?", "VV_GPU_TIME_PASSES": "0"}),  # (its report: a line a context)
     # VMAF v1
     case("v1_8", v1=True),
     case("v1_10_staging", v1=True, bits=10, route="staging"),
@@ -100,11 +115,21 @@ CASES = [
          speedup=1080, banded=True),
     case("v1_cambi_speedup_wide", v1=True, w=5158, h=2160, bits=10, frames=3, flags=(1 << 16) | (1 << 18), cambi=0,
          speedup=1080, banded="right"),
+    # windows of 43 and 55 pixels: half a window (21, 27) not a multiple of 4, in CVALUES_SLIDE's two larger variants
+    case("v1_cambi_pad_21", v1=True, w=2560, h=1440, bits=10, frames=3, flags=(1 << 16) | (1 << 18), cambi=0,
+         banded=True),
+    case("v1_cambi_pad_27_odd", v1=True, w=3201, h=1799, frames=3, flags=(1 << 16) | (1 << 18), cambi=0,
+         banded="right"),
+    # windows of 17 and 33 pixels: the most that CVALUES_SLIDE's two smaller variants take
+    case("v1_cambi_pad_8", v1=True, w=1920, h=1080, bits=10, frames=3, flags=ALONE, cambi=0, speedup=1080),
+    case("v1_cambi_pad_16", v1=True, w=1920, h=1080, frames=3, flags=ALONE, cambi=0, banded=True),
     case("v1_cambi_k_edges", v1=True, bits=10, cambi=0, frames=1, banded="right", k_edges=True),
     case("v1_speed_8", v1=True, speed=True),
     case("v1_speed_10", v1=True, bits=10, speed=True, cambi=0),
     case("v1_speed_shared", v1=True, bits=10, route="shared", flags=SHARED, speed=True),
     case("v1_ciede", v1=True, ciede=True),
+    case("v1_ciede_even", v1=True, w=640, h=360, bits=10, ciede=True),
+    case("v1_ciede_odd_chroma", v1=True, w=642, h=362, ciede=True),
     case("v1_ciede_alone", v1=True, bits=10, flags=(1 << 16) | (1 << 18), ciede=True),
     case("v1_ciede_alone_step2", v1=True, w=320, h=192, flags=(1 << 16) | (1 << 18), ciede=True, step=2),
     case("v1_ms_ssim_1", v1=True, ms_ssim=1),
@@ -112,8 +137,24 @@ CASES = [
     case("v1_ms_ssim_alone", v1=True, flags=(1 << 16) | (1 << 18), ms_ssim=1),
     case("v1_ms_ssim_shared", v1=True, route="shared", flags=SHARED, ms_ssim=1),
     case("v1_all", v1=True, bits=10, cambi=0, speed=True, ciede=True, ms_ssim=3),
+    # Metrics beside which nobody reads the reference's luma, or either
+    case("v1_vmaf_uv", v1=True, flags=ALONE, vmaf=6, step=3),
+    case("v1_vmaf_uv_speed", v1=True, bits=10, flags=ALONE, vmaf=6, speed=True),
+    case("v1_vmaf_uv_cambi", v1=True, bits=10, flags=ALONE, vmaf=6, cambi=0),
+    case("v1_vmaf_uv_shared", v1=True, w=640, h=360, bits=10, route="shared", flags=SHARED | ALONE, vmaf=6, step=2),
+    case("v1_chroma_only", v1=True, bits=10, flags=ALONE | NO_LUMA, vmaf=6, speed=True, step=2),
+    case("v1_chroma_only_shared", v1=True, w=640, h=360, route="shared", flags=SHARED | ALONE | NO_LUMA,
+         vmaf=6, speed=True, step=3),
+    case("v1_chroma_only_split", v1=True, w=640, h=360, route="shared", flags=SHARED | ALONE | NO_LUMA | 8, speed=True),
+    case("v1_cambi_ciede_alone", v1=True, w=640, h=360, bits=10, flags=ALONE, cambi=0, ciede=True),
+    case("v1_alone_shared", v1=True, w=640, h=360, bits=10, route="shared", flags=SHARED | ALONE, cambi=0, ms_ssim=1,
+         vmaf=7, frames=9),
+    case("v1_alone_host_planes", v1=True, w=640, h=360, bits=10, route="host_planes", flags=SHARED | ALONE, cambi=0,
+         ms_ssim=1, vmaf=1, frames=12),
     case("v1_profile", v1=True, cambi=0, speed=True, ms_ssim=1, profile=True),
+    case("v1_profile_cambi_10", v1=True, bits=10, flags=ALONE, cambi=0, profile=True),
     case("v1_gpu_time", v1=True, cambi=0, env={"VV_GPU_TIME": "?"}),
+    case("v1_gpu_time_pairs", v1=True, cambi=0, env={"VV_GPU_TIME": "?", "VV_GPU_TIME_PASSES": "0"}),
     # The HDR models' conversion (from 960x540 10-bit PQ to 640x360 16-bit)
     case("v1_convert", v1=True, w=640, h=360, bits=16, convert=True, options=V1_OPTIONS + [1.0]),
     case("v1_convert_speed_cambi", v1=True, w=640, h=360, bits=16, convert=True, speed=True, cambi=0),
@@ -126,11 +167,18 @@ CASES = [
     # (luma up, chroma down from 4:4:4 by 1.33: both resizes made two as one pass, convert.slang's STEP 5)
     case("v1_convert_both", v1=True, w=960, h=540, bits=16, convert=True, source=(640, 360, 10)),
     case("v1_convert_both_odd", v1=True, w=966, h=542, bits=16, convert=True, speed=True, source=(642, 362, 10)),
+    # ... and from a decoder's shared buffers: one for both pictures, or one each
+    case("v1_convert_shared", v1=True, w=640, h=360, bits=16, convert=True, route="shared", flags=SHARED,
+         speed=True, cambi=0, source=(640, 360, 10), frames=12),
+    case("v1_convert_split", v1=True, w=640, h=360, bits=16, convert=True, route="shared", flags=SHARED | 8,
+         source=(482, 270, 10), frames=12),
     # Failures: their codes and texts
     case("fail_size", w=16, h=16, frames=0, expect_fail=True),
     case("fail_bits", bits=7, frames=0, expect_fail=True),
     case("fail_cambi_v0", cambi=0, frames=0, expect_fail=True),
     case("fail_destroy_in_flight", frames=3, expect_fail=True),
+    # (a sample above the bit depth's in the second frame: CAMBI has no score for it)
+    case("fail_cambi_sample", v1=True, bits=10, frames=3, flags=ALONE, cambi=0, expect_fail=True),
 ]
 # Each knob off, the cases of a knob in a process of their own (the environment the DLL was loaded with)
 for knob in ("VV_VIF_FUSED", "VV_ADM_FUSED", "VV_ADM_BOTH", "VV_SAMPLES16", "VV_SAMPLES8", "VV_DIRECT_FRAMES",
@@ -138,11 +186,27 @@ for knob in ("VV_VIF_FUSED", "VV_ADM_FUSED", "VV_ADM_BOTH", "VV_SAMPLES16", "VV_
     CASES.append(case(f"knob_{knob}_0", bits=10, env={knob: "0"}, evidence=True))
     CASES.append(case(f"knob_{knob}_0_v1", v1=True, cambi=0, speed=True, env={knob: "0"},
                       ciede=knob == "VV_SUBGROUP_SUM64"))
+# (VIF's two passes of VMAF on planes beside CAMBI's: both write their own slots of the sums)
+CASES.append(case("knob_VV_VIF_FUSED_0_planes_cambi", v1=True, flags=ALONE, vmaf=7, cambi=0, env={"VV_VIF_FUSED": "0"}))
+# (the form of CAMBI's window counts that Intel's GPUs take by themselves, at each of its windows' sizes)
+for size in ((641, 361), (1920, 1080), (2560, 1440)):
+    CASES.append(case(f"knob_VV_CAMBI_BYTES_1_{size[1]}", v1=True, w=size[0], h=size[1], frames=3, flags=ALONE, cambi=0,
+                      env={"VV_CAMBI_BYTES": "1"}))
 CASES.append(case("knob_VV_COPY_THREADS_1", bits=10, env={"VV_COPY_THREADS": "1"}))
 CASES.append(case("knob_VV_COPY_THREADS_1_v1", v1=True, speed=True, ciede=True, env={"VV_COPY_THREADS": "1"}))
 
 
 # ------------------------------------------------------------------ one build
+
+class NotInBuild(Exception):
+    """The case calls a function this (older) build does not have: its name."""
+
+
+def not_in_build(name):
+    def call(*_arguments):
+        raise NotInBuild(name)
+    return call
+
 
 def load(dist: pathlib.Path):
     lib = ctypes.CDLL(str(dist / "vmaf_vulkan" / "vmaf_vulkan.dll"))
@@ -158,6 +222,11 @@ def load(dist: pathlib.Path):
         "vv_commit": [p, i],
         "vv_shared_next": [p, P(i), P(u32), P(u32)],
         "vv_test_fill_slot": [p, i, p, p],
+        "vv_convert_source": [p, i, i, P(u64), P(u32), P(u32)],
+        "vv_test_fill_chroma": [p, i, p],
+        "vv_shared_chroma": [p, P(u64), P(u32), P(u32)],
+        "vv_v1_vmaf": [p, ctypes.c_uint],
+        "vv_v1_vmaf_features": [p, i, ctypes.c_uint, P(d)],
         "vv_shared_host_plane": [p, i, P(p), P(u32)],
         "vv_chroma_staging": [p, P(p), P(u32)],
         "vv_flush": [p],
@@ -179,6 +248,9 @@ def load(dist: pathlib.Path):
         "vv_read_buffer": [p, i, p, u64],
     }
     for name, arguments in signatures.items():
+        if not hasattr(lib, name):
+            setattr(lib, name, not_in_build(name))
+            continue
         function = getattr(lib, name)
         function.restype, function.argtypes = i, arguments
     lib.vv_destroy.restype, lib.vv_destroy.argtypes = None, [p]
@@ -296,6 +368,8 @@ class Run:
         self.plans = conversion_plans(dist, c) if c["convert"] else None
         source = c["source"] if c["convert"] else (c["w"], c["h"], c["bits"])
         self.pairs = frames(*source, c["frames"], seed=zlib.crc32(c["name"].encode()), banded=c["banded"])
+        if c["name"] == "fail_cambi_sample":
+            self.pairs[1][1][0][c["h"] // 2, c["w"] // 2] = 1 << c["bits"]
         self.device, self.dist = device, dist
         self.topk = CAMBI_OPTIONS[3]  # (cambi_edges)
 
@@ -388,6 +462,8 @@ class Run:
             self.call("ciede", lib.vv_v1_ciede(ctx))
         if c["ms_ssim"]:
             self.call("ms_ssim", lib.vv_v1_ms_ssim(ctx, c["ms_ssim"]))
+        if c["vmaf"]:
+            self.call("vmaf", lib.vv_v1_vmaf(ctx, c["vmaf"]))
 
     def add(self, index, pair):
         c, lib, ctx = self.c, self.lib, self.context
@@ -395,7 +471,7 @@ class Run:
         (ref_y, ref_u, ref_v), (dis_y, dis_u, dis_v) = pair
         route = c["route"]
         if route == "submit":
-            if c["speed"] or c["ciede"] or c["ms_ssim"] == 3 or c["convert"]:
+            if c["speed"] or c["ciede"] or c["ms_ssim"] == 3 or c["convert"] or c["vmaf"] & 6:
                 planes = [ref_y, ref_u, ref_v, dis_y, dis_u, dis_v]
                 pointers = (ctypes.c_void_p * 6)(*(p.ctypes.data for p in planes))
                 strides = (ctypes.c_ssize_t * 6)(*(p.strides[0] for p in planes))
@@ -412,24 +488,60 @@ class Run:
                 write_rows(dis.value, stride.value, dis_y)
             return self.call(f"commit {index}", lib.vv_commit(ctx, int(score)))
         slot, stride, offset = ctypes.c_int(), ctypes.c_uint32(), ctypes.c_uint32()
-        if self.call(f"shared_next {index}", lib.vv_shared_next(ctx, ctypes.byref(slot), ctypes.byref(stride),
-                                                                ctypes.byref(offset))) < 0:
+        slots = lib.vv_shared_next(ctx, ctypes.byref(slot), ctypes.byref(stride), ctypes.byref(offset))
+        if self.call(f"shared_next {index}", min(slots, 0)) < 0:
             return -1
-        fill_dis = dis_y if route == "shared" else ref_y  # (split: the slot's one buffer holds the reference)
-        ref_rows, dis_rows = padded(ref_y, stride.value), padded(fill_dis, stride.value)
-        self.call(f"fill {index}", lib.vv_test_fill_slot(ctx, slot.value, ref_rows.ctypes.data, dis_rows.ctypes.data))
-        if route in ("host_plane", "split") and score:
-            plane, pitch = ctypes.c_void_p(), ctypes.c_uint32()
-            if self.call(f"host_plane {index}", lib.vv_shared_host_plane(ctx, 1, ctypes.byref(plane),
-                                                                         ctypes.byref(pitch))) >= 0:
-                write_rows(plane.value, pitch.value, dis_y)
-        if c["speed"] and score:  # the chroma from host memory (staging's would be unwritten)
+        self.out["info_shared_slots"] = np.array(slots)  # (shown, not compared: a build may need fewer)
+        if c["convert"]:
+            if index == 0 and self.fill_sources(slots) < 0:
+                return -1
+            return self.call(f"commit {index}", lib.vv_commit(ctx, int(score)))
+        if route != "host_planes" and not c["flags"] & NO_LUMA:
+            fill_dis = dis_y if route == "shared" else ref_y  # (split: the slot's one buffer holds the reference)
+            ref_rows, dis_rows = padded(ref_y, stride.value), padded(fill_dis, stride.value)
+            self.call(f"fill {index}", lib.vv_test_fill_slot(ctx, slot.value, ref_rows.ctypes.data,
+                                                             dis_rows.ctypes.data))
+        if c["vmaf"] & 6:
+            at, spacing, pitch = ctypes.c_uint64(), ctypes.c_uint32(), ctypes.c_uint32()
+            self.call(f"shared_chroma {index}", lib.vv_shared_chroma(ctx, ctypes.byref(at), ctypes.byref(spacing),
+                                                                     ctypes.byref(pitch)))
+            chroma = np.zeros((4, spacing.value), np.uint8)
+            for part, plane in zip(chroma, (ref_u, ref_v, dis_u, dis_v)):
+                rows = padded(plane, pitch.value)
+                part[:rows.size] = rows.ravel()
+            self.call(f"fill_chroma {index}", lib.vv_test_fill_chroma(ctx, slot.value, chroma.ctypes.data))
+        for which, luma in ((0, ref_y), (1, dis_y)):
+            if route == "host_planes" or (route in ("host_plane", "split") and which and score):
+                plane, pitch = ctypes.c_void_p(), ctypes.c_uint32()
+                if self.call(f"host_plane {index}", lib.vv_shared_host_plane(ctx, which, ctypes.byref(plane),
+                                                                             ctypes.byref(pitch))) >= 0:
+                    write_rows(plane.value, pitch.value, luma)
+        if c["speed"] and score and not c["vmaf"] & 6:  # the chroma from host memory (staging's would be unwritten)
             chroma, pitch = (ctypes.c_void_p * 4)(), ctypes.c_uint32()
             if self.call(f"chroma_staging {index}", lib.vv_chroma_staging(ctx, chroma, ctypes.byref(pitch))) >= 0:
                 cw, ch = c["w"] // 2, c["h"] // 2
                 for address, plane in zip(chroma, (ref_u, ref_v, dis_u, dis_v)):
                     write_rows(address, pitch.value, np.ascontiguousarray(plane[:ch, :cw]))
         return self.call(f"commit {index}", lib.vv_commit(ctx, int(score)))
+
+    def fill_sources(self, slots):
+        """Each shared slot's source pictures (vv_convert_source's layout): slot k has pair k's. A build whose
+        vv_test_fill_slot takes no source pictures gives other scores."""
+        for slot, pair in zip(range(slots), self.pairs):
+            sides = []
+            for side, planes in enumerate(pair):
+                at, w, h, rows, first = ctypes.c_uint64(), ctypes.c_uint32(), ctypes.c_uint32(), [], 0
+                for number, plane in enumerate(planes):
+                    if self.call(f"convert_source {slot} {side} {number}", self.lib.vv_convert_source(
+                            self.context, side, number, ctypes.byref(at), ctypes.byref(w), ctypes.byref(h))) < 0:
+                        return -1
+                    first = first if number else at.value
+                    rows += [bytes(at.value - first - sum(map(len, rows))), plane[:h.value, :w.value].tobytes()]
+                # (the last plane's padding, and no less than such a build reads: a luma plane of the context's)
+                sides.append(b"".join(rows).ljust(self.stride * self.c["h"], b"\0") + bytes(8))
+            if self.call(f"fill {slot}", self.lib.vv_test_fill_slot(self.context, slot, *sides)) < 0:
+                return -1
+        return 0
 
     def read(self):
         c, lib, ctx, n = self.c, self.lib, self.context, len(self.pairs)
@@ -467,6 +579,12 @@ class Run:
             scores("ciede", lib.vv_v1_ciede_scores, 1)
         for plane in range(c["ms_ssim"]):
             scores(f"ms_ssim_{plane}", lib.vv_v1_ms_ssim_scores, 1, plane)
+        for plane in [plane for plane in range(3) if c["vmaf"] >> plane & 1]:
+            rows = np.zeros((n, 12))
+            for frame in range(n):
+                self.call(f"vmaf_features {plane} {frame}", lib.vv_v1_vmaf_features(
+                    ctx, plane, frame, rows[frame].ctypes.data_as(ctypes.POINTER(ctypes.c_double))))
+            self.out[f"vmaf_{plane}"] = rows
         if c["convert"]:
             self.read_conversion()
         if c["read_buffers"]:
@@ -551,10 +669,13 @@ def run_build(dist, names, out, device_name):
         prefix = c["name"] + "/"
         try:
             run = Run(lib, device, dist, c)
+            run.run()
         except NoPlan:
             results[prefix + "skipped"] = np.array(True)
             continue
-        run.run()
+        except NotInBuild as function:
+            results[prefix + "lacks"] = np.array(str(function))
+            continue
         for key, value in run.out.items():
             results[prefix + key] = np.asarray(value)
         results[prefix + "calls"] = np.array(run.calls)
@@ -575,6 +696,7 @@ def gpu_time_names(path):
 # ------------------------------------------------------------- the comparison
 
 SLOT_CAMBI, CAMBI_SCALES = 73, 5  # frame_records.h's kSlotCambi (4 a scale: sum, threshold bits, remaining, flags)
+SLOT_CIEDE = 94                   # its kSlotCiede
 SLOT_LANES = 140                  # its kSlotCambiLanes (8 a scale)
 FLAG_LANES = 8                    # shaders/cambi.slang's: a scale pooled from its lanes
 SLOT_MS_SSIM = 95                 # its kSlotMsSsim ([plane][scale][l, c, s])
@@ -644,14 +766,40 @@ def matches(c, base, new, key):
     return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
 
 
+def expected(c, base, new, key):
+    """Whether a result that differs is meant to, from an engine before 2026-12-10's (--base-older): CIEDE2000 at an odd
+    width or height (libvmaf's since then: its score, and its slot of the raw sums), and the shaders' names in the
+    profile."""
+    if key.endswith("/profile"):
+        return True
+    if not c["ciede"] or (c["w"] | c["h"]) % 2 == 0 or key not in base or key not in new:
+        return False
+    if key.endswith("/sums"):
+        sums = base[key].copy()
+        sums[:, SLOT_CIEDE] = new[key][:, SLOT_CIEDE]
+        return matches(c, dict(base, **{key: sums}), new, key)
+    return key.endswith("/ciede")
+
+
+def cambi_shaders(profile):
+    """CAMBI's first pass and c-values passes in a profile: which of their forms the GPU runs."""
+    return sorted({line.split()[1] for line in profile if re.match(r"gpu cambi_(front|cvalues)", line)})
+
+
 def check(c, results):
     """A case's results are not empty: scored frames, sums not all zero (else it proves nothing)."""
     prefix = c["name"] + "/"
     if c["expect_fail"]:
         return None
     sums = results.get(prefix + "sums")
-    if sums is None or not sums.any():
+    planes = [plane for plane in range(3) if c["vmaf"] >> plane & 1]
+    no_luma = c["flags"] & NO_LUMA  # (SpEED's and VMAF's of planes are not among the sums)
+    if sums is None or not (sums.any() or planes or no_luma):
         return "no sums"
+    if no_luma and c["speed"] and not (results[prefix + "speed"][:3] > 0).all():
+        return "no SpEED scores"
+    if not all(results[prefix + f"vmaf_{plane}"].any(axis=0).sum() >= 10 for plane in planes):
+        return "no VMAF features"
     failed = [call for call in results[prefix + "calls"] if re.search(r": -\d", call)]
     if failed:
         return "a call failed: " + "; ".join(failed)
@@ -682,6 +830,7 @@ def main():
     parser.add_argument("--device", default="RTX", help="a part of the GPU's name")
     parser.add_argument("--only", default="", help="cases whose name matches this regular expression")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--base-older", action="store_true", help="the differences meant since then are expected")
     parser.add_argument("--run", type=pathlib.Path, help=argparse.SUPPRESS)  # (a child: one build)
     parser.add_argument("--cases", default="", help=argparse.SUPPRESS)
     parser.add_argument("--out", type=pathlib.Path, help=argparse.SUPPRESS)
@@ -697,7 +846,7 @@ def main():
     groups = {}
     for c in chosen:
         groups.setdefault(tuple(sorted(c["env"].items())), []).append(c)
-    failures = compared = skipped = 0
+    failures = compared = skipped = meant = 0
     with tempfile.TemporaryDirectory() as scratch:
         for number, (env, members) in enumerate(groups.items()):
             results = []
@@ -713,29 +862,45 @@ def main():
             base, new = results
             if "gpu_time" in base:
                 same = base["gpu_time"].tobytes() == new["gpu_time"].tobytes() and len(base["gpu_time"]) > 0
-                failures += not same
-                print(f"  VV_GPU_TIME's report: {'the same' if same else 'DIFFERENT'} ({len(base['gpu_time'])} lines)")
+                failures += not (same or args.base_older)
+                meant += not same and args.base_older
+                status = "the same" if same else "other names, as expected" if args.base_older else "DIFFERENT"
+                print(f"  VV_GPU_TIME's report: {status} ({len(base['gpu_time'])} lines)")
             for c in members:
                 prefix = c["name"] + "/"
                 if prefix + "skipped" in base and prefix + "skipped" in new:  # (in one build only: DIFFERENT)
                     skipped += 1
                     print(f"{c['name']:32} skipped (libvmaf makes no conversion plan here: -ENOTSUP)")
                     continue
+                if args.base_older and c["convert"] and c["route"] == "shared":  # (fill_sources)
+                    skipped += 1
+                    print(f"{c['name']:32} skipped (an older vv_test_fill_slot takes no source pictures)")
+                    continue
+                if prefix + "lacks" in base:  # (the new build lacks it: DIFFERENT)
+                    skipped += 1
+                    print(f"{c['name']:32} skipped (the base has no {base[prefix + 'lacks']})")
+                    continue
                 keys = sorted(k for k in set(base) | set(new) if k.startswith(prefix))
                 different = [k[len(prefix):] for k in keys if not matches(c, base, new, k)]
+                wanted = [k for k in different if args.base_older and expected(c, base, new, prefix + k)]
+                different = [k for k in different if k not in wanted]
                 empty = check(c, base) or check(c, new)
                 info = [f"{k[len(prefix) + 5:]} {new[k].tolist()}" for k in keys if "/info_" in k and k in new]
                 values = sum(base[k].size for k in keys if k in base)
                 compared += values
                 failures += bool(different or empty)
-                status = "DIFFERENT: " + ", ".join(different) if different else "EMPTY: " + empty if empty else "same"
+                meant += bool(wanted)
+                status = ("DIFFERENT: " + ", ".join(different) if different else "EMPTY: " + empty if empty else
+                          "same but, as expected, " + ", ".join(wanted) if wanted else "same")
                 print(f"{c['name']:32} {status} ({values} values)")
                 for line in info:
                     print("    " + line)
+                if c["profile"] and c["cambi"] is not None and prefix + "profile" in new:
+                    print("    CAMBI's shaders: " + " ".join(cambi_shaders(new[prefix + "profile"].tolist())))
                 if c["evidence"]:
                     print("    shaders: " + " ".join(line.split()[1] for line in base[prefix + "evidence"]))
     print(f"{len(chosen)} cases, {compared} values compared, {failures} failing"
-          + (f", {skipped} skipped" if skipped else ""))
+          + (f", {meant} with expected differences" if meant else "") + (f", {skipped} skipped" if skipped else ""))
     return 1 if failures else 0
 
 

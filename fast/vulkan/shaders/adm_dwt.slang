@@ -22,29 +22,32 @@ struct Params {
     int shiftV, addV;
     int shiftH, addH;
     int aStride;       // scale 0's a: positions a row, even (two a word)
+    int x0, y0;        // the first position made (x0 even): the host makes only those read (adm_dwt_boxes)
 };
 [[vk::push_constant]] Params pc;
-// The parameters as specialization constants (constant k: Params' word k):
-// the engine compiles the shader for its passes' (a pipeline for each set),
-// and the compiler folds what they decide.
+#include "params.slang"
 [vk::constant_id(0)] const int kSpec_w = 0;
-#define P_w kSpec_w
+#define P_w PARAM(w)
 [vk::constant_id(1)] const int kSpec_h = 0;
-#define P_h kSpec_h
+#define P_h PARAM(h)
 [vk::constant_id(2)] const int kSpec_inStride = 0;
-#define P_inStride kSpec_inStride
+#define P_inStride PARAM(inStride)
 [vk::constant_id(3)] const int kSpec_outStride = 0;
-#define P_outStride kSpec_outStride
+#define P_outStride PARAM(outStride)
 [vk::constant_id(4)] const int kSpec_shiftV = 0;
-#define P_shiftV kSpec_shiftV
+#define P_shiftV PARAM(shiftV)
 [vk::constant_id(5)] const int kSpec_addV = 0;
-#define P_addV kSpec_addV
+#define P_addV PARAM(addV)
 [vk::constant_id(6)] const int kSpec_shiftH = 0;
-#define P_shiftH kSpec_shiftH
+#define P_shiftH PARAM(shiftH)
 [vk::constant_id(7)] const int kSpec_addH = 0;
-#define P_addH kSpec_addH
+#define P_addH PARAM(addH)
 [vk::constant_id(8)] const int kSpec_aStride = 0;
-#define P_aStride kSpec_aStride
+#define P_aStride PARAM(aStride)
+[vk::constant_id(9)] const int kSpec_x0 = 0;
+#define P_x0 PARAM(x0)
+[vk::constant_id(10)] const int kSpec_y0 = 0;
+#define P_y0 PARAM(y0)
 
 #if !SCALE0
 // Scales 1-3, built one by one (DWT_SCALE 1-3) with their shifts (the
@@ -199,7 +202,7 @@ groupshared int gA[2 * 16 * 8];
 [numthreads(16, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
 {
-    int x = int(id.x), y = int(id.y);
+    int x = P_x0 + int(id.x), y = P_y0 + int(id.y);
     const bool inside = x < (P_w + 1) / 2 && y < (P_h + 1) / 2;
 #if PAIR_A
     int aRef = 0, aDis = 0;
@@ -224,7 +227,7 @@ void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
     }
 #if PAIR_A
     // a two a word, the even column's low half, written by its thread (the
-    // group 16 columns wide from an even one: x + 1 is local + 1). Past the
+    // group 16 columns wide from an even one, x0 even: x + 1 is local + 1). Past the
     // last column, 0.
     gA[local] = aRef;
     gA[128 + local] = aDis;

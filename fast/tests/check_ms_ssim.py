@@ -88,7 +88,7 @@ class GpuMsSsim:
         self.lib.vv_destroy(self.context)
 
 
-# ------------------------------------------------- float_ms_ssim on the CPU (libvmaf's C API)
+# ------------------------------------------------- libvmaf on the CPU (its C API)
 
 class _Configuration(ctypes.Structure):
     _fields_ = [("log_level", ctypes.c_int), ("n_threads", ctypes.c_uint), ("n_subsample", ctypes.c_uint),
@@ -101,8 +101,9 @@ class _Picture(ctypes.Structure):
                 ("ref", ctypes.c_void_p), ("priv", ctypes.c_void_p), ("color", ctypes.c_int * 4)]
 
 
-def cpu_scores(path: pathlib.Path, pairs, width: int, height: int, bits: int) -> np.ndarray:
-    """float_ms_ssim's Y, Cb and Cr of each pair, [frame, plane]."""
+def cpu_scores(path: pathlib.Path, pairs, width: int, height: int, bits: int, feature: str = "float_ms_ssim",
+               options=(("enable_chroma", "true"),), names=_PLANES) -> np.ndarray:
+    """libvmaf's `feature` of each pair on the CPU, [frame, name] (float_ms_ssim's Y, Cb and Cr)."""
     lib = ctypes.CDLL(str(path))
     handle, pointer = ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
     lib.vmaf_init.argtypes = [pointer, _Configuration]
@@ -117,10 +118,11 @@ def cpu_scores(path: pathlib.Path, pairs, width: int, height: int, bits: int) ->
     vmaf = ctypes.c_void_p()
     if lib.vmaf_init(ctypes.byref(vmaf), _Configuration(1, 1, 1, 0, 0)):
         raise RuntimeError("vmaf_init failed")
-    options = ctypes.c_void_p()
-    lib.vmaf_feature_dictionary_set(ctypes.byref(options), b"enable_chroma", b"true")
-    if lib.vmaf_use_feature(vmaf, b"float_ms_ssim", options):
-        raise RuntimeError("float_ms_ssim with enable_chroma is not in this libvmaf")
+    given = ctypes.c_void_p()
+    for option in options:
+        lib.vmaf_feature_dictionary_set(ctypes.byref(given), *(text.encode() for text in option))
+    if lib.vmaf_use_feature(vmaf, feature.encode(), given):
+        raise RuntimeError(f"{feature} with {options} is not in this libvmaf")
     for index, (ref, dis) in enumerate(pairs):
         pictures = [_Picture(), _Picture()]
         for picture, frame in zip(pictures, (ref, dis)):
@@ -134,10 +136,10 @@ def cpu_scores(path: pathlib.Path, pairs, width: int, height: int, bits: int) ->
         if lib.vmaf_read_pictures(vmaf, ctypes.byref(pictures[0]), ctypes.byref(pictures[1]), index):
             raise RuntimeError("vmaf_read_pictures failed")
     lib.vmaf_read_pictures(vmaf, None, None, 0)  # flush
-    out = np.zeros((len(pairs), 3))
+    out = np.zeros((len(pairs), len(names)))
     score = ctypes.c_double()
     for index in range(len(pairs)):
-        for p, name in enumerate(_PLANES):
+        for p, name in enumerate(names):
             if lib.vmaf_feature_score_at_index(vmaf, name.encode(), ctypes.byref(score), index):
                 raise RuntimeError(f"no {name} for frame {index}")
             out[index, p] = score.value
@@ -247,6 +249,8 @@ def main() -> int:
         width, height = video_size(ref_path)
         pairs = list(zip(decoded_frames(ref_path, width, height, bits, count),
                          decoded_frames(dis_path, width, height, bits, count)))
+        if len(pairs) != count:
+            raise RuntimeError(f"{dis_path}: {len(pairs)} of {count} frames")
         worst = max(worst, compare(lib, args, pathlib.Path(dis_path).name, [f"frame {n}" for n in range(len(pairs))],
                                    pairs, width, height, bits))
     print(f"largest difference {worst:.3e} ({'ok' if worst <= TOLERANCE else 'FAILED'}, tolerance {TOLERANCE:g})")

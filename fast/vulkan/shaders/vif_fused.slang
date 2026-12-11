@@ -24,19 +24,27 @@ struct Params {
     uint epsLo, epsHi;   // the kernel's eps as a double (unused: no NATIVE_F64)
 };
 [[vk::push_constant]] Params pc;
-// The same parameters as specialization constants (constant k: Params' word
-// k; the engine compiles the shader for its pass's): constants to the
-// compiler, which folds what they decide (Core Ultra 9 285K's iGPU, 4K: scale
-// 0 7.78 -> 7.64 ms, 1 1.47 -> 1.44).
-[vk::constant_id(0)] const int kW = 1;
-[vk::constant_id(1)] const int kH = 1;
-[vk::constant_id(2)] const int kStride = 1;
-[vk::constant_id(3)] const uint kShiftVP = 0;
-[vk::constant_id(4)] const uint kAddVP = 0;
-[vk::constant_id(5)] const uint kShiftSq = 0;
-[vk::constant_id(6)] const uint kAddSq = 0;
-[vk::constant_id(7)] const int kRdStride = 1;
-[vk::constant_id(8)] const uint kSlot = 0;
+#include "params.slang"
+// (As constants, Core Ultra 9 285K's iGPU, 4K: scale 0 7.78 -> 7.64 ms, 1 1.47
+// -> 1.44.)
+[vk::constant_id(0)] const int kSpec_w = 1;
+#define kW PARAM(w)
+[vk::constant_id(1)] const int kSpec_h = 1;
+#define kH PARAM(h)
+[vk::constant_id(2)] const int kSpec_stride = 1;
+#define kStride PARAM(stride)
+[vk::constant_id(3)] const uint kSpec_shiftVP = 0;
+#define kShiftVP PARAM(shiftVP)
+[vk::constant_id(4)] const uint kSpec_addVP = 0;
+#define kAddVP PARAM(addVP)
+[vk::constant_id(5)] const uint kSpec_shiftSq = 0;
+#define kShiftSq PARAM(shiftSq)
+[vk::constant_id(6)] const uint kSpec_addSq = 0;
+#define kAddSq PARAM(addSq)
+[vk::constant_id(7)] const int kSpec_rdStride = 1;
+#define kRdStride PARAM(rdStride)
+[vk::constant_id(8)] const uint kSpec_slot = 0;
+#define kSlot PARAM(slot)
 #ifndef SAMPLES16
 #define SAMPLES16 0
 #endif

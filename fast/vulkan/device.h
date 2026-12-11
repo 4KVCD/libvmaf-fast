@@ -69,6 +69,12 @@ struct VulkanDevice {
     VkResult submit(VkCommandBuffer commands, VkFence fence, VkSemaphore wait, uint64_t value);
     // One command buffer run to its end (set-up, tests): submitted, then the device waited for.
     VkResult run_now(VkCommandBuffer commands);
+    // The queue's submissions so far, these two's (vv_counts)
+    uint64_t submitted()
+    {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        return submits;
+    }
     void wait_idle();
 
     InstanceApi *api = nullptr;
@@ -80,6 +86,9 @@ struct VulkanDevice {
     std::string deviceName;
     // An integrated GPU (the frames' staging in its own mappable memory).
     bool integratedGpu = false;
+    // One that reads the memory the CPU writes the frames to as fast as its own: VMAF v1's passes read them
+    // there, with no copy first (VMAF v0.6.1's read them once, and do so on every integrated GPU).
+    bool framesInPlace = false;
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queueFamily = 0;
@@ -133,6 +142,7 @@ private:
     // The queue is used from two threads once a context's submit thread runs: vkQueueSubmit and
     // vkDeviceWaitIdle hold this.
     std::mutex queueMutex;
+    uint64_t submits = 0;  // (submitted's, counted under queueMutex)
     // Every buffer create_buffer made, for free_buffers(): they live in the context's parts.
     std::vector<Buffer *> buffers;
 };

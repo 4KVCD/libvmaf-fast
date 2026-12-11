@@ -7,6 +7,9 @@
 // VMAF v1's motion3 and ADM3: their passes and their scores.
 #include "vmaf_v1_features.h"
 
+#include <algorithm>
+#include <climits>
+
 #include "v1_host.h"
 #include "vmaf_features.h"
 
@@ -35,11 +38,82 @@ bool v1_rfactors(const V1Options &o, int scale, float rfactor[3])
     return true;
 }
 
+// A region of a scale's bands: rows [top, bottom), columns [left, right).
+struct AdmBox {
+    int top, bottom, left, right;
+};
+
+// What a scale's ADM sums, in its bands of bw x bh: adm_cm / i4_adm_cm's
+// region (with a border of 0, in small pictures, also the first and last
+// rows and columns, which they sum apart) and adm_csf_den's.
+void adm_boxes(int bw, int bh, AdmBox &cm, AdmBox &den)
+{
+    const int left = bw * ADM_BORDER_FACTOR - 0.5;
+    const int top = bh * ADM_BORDER_FACTOR - 0.5;
+    const int right = bw - left;
+    const int bottom = bh - top;
+    den = { top, bottom, left, right };
+    const int start_col = (left > 1) ? left : 1;
+    const int end_col = (right < (bw - 1)) ? right : (bw - 1);
+    const int start_row = (top > 1) ? top : 1;
+    const int end_row = (bottom < (bh - 1)) ? bottom : (bh - 1);
+    cm = { top <= 0 ? 0 : start_row, bottom > bh - 1 ? bh : end_row, left <= 0 ? 0 : start_col,
+           right > bw - 1 ? bw : end_col };
+}
+
+// The rows and columns of each scale's bands adm_fused's pass goes over: those
+// it sums, and those it transforms into the next scale's positions that scale
+// reads (the next scale's row I from a's rows 2I - 1 .. 2I + 2, mirrored only
+// at the band's edge, and the same across). A scale reads its bands (h, v, d,
+// a) where it decouples for the masking (its region and a pixel around it),
+// at the denominator's region, and at a's rows and columns for the scale after
+// it; only those are kept right, the rest of the bands is never read for a
+// value that is summed. From the last scale back, from the picture's size.
+// A pass making the next scale starts on an even row and column (each
+// workgroup's next rows I from 2I = its first row, its columns J from 2J =
+// its first own column), and ends on an even row or the band's last (row I
+// is made once row 2I + 2 is: an odd last row would lose one).
+void adm_spans(int w, int h, bool skipScale0, AdmBox spans[kScales])
+{
+    int bw[kScales], bh[kScales];
+    for (int s = 0, W = w, H = h; s < kScales; ++s) {
+        W = (W + 1) / 2;
+        H = (H + 1) / 2;
+        bw[s] = W;
+        bh[s] = H;
+    }
+    AdmBox need = {};  // the next scale's positions read, inclusive: rows top..bottom, columns left..right
+    for (int s = kScales - 1; s >= 0; --s) {
+        const int BW = bw[s], BH = bh[s];
+        AdmBox span = { INT_MAX, 0, INT_MAX, 0 }, read = { INT_MAX, -1, INT_MAX, -1 };
+        if (!(s == 0 && skipScale0)) {
+            AdmBox cm, den;
+            adm_boxes(BW, BH, cm, den);
+            span = { std::min(cm.top, den.top), std::max(cm.bottom, den.bottom), std::min(cm.left, den.left),
+                     std::max(cm.right, den.right) };
+            read = { std::min(std::max(0, cm.top - 1), den.top), std::max(std::min(BH - 1, cm.bottom), den.bottom - 1),
+                     std::min(std::max(0, cm.left - 1), den.left), std::max(std::min(BW - 1, cm.right), den.right - 1) };
+        }
+        if (s < kScales - 1) {
+            span.top = std::min(span.top, 2 * need.top) & ~1;  // (even already from 32 pixels up, 2 * need the smaller; kept as a guard)
+            span.bottom = std::max(span.bottom, std::min(BH, 2 * need.bottom + 2));
+            if ((span.bottom & 1) && span.bottom != BH)
+                ++span.bottom;
+            span.left = std::min(span.left, 2 * need.left) & ~1;
+            span.right = std::max(span.right, std::min(BW, 2 * need.right + 2));
+            read = { std::min(read.top, std::max(0, 2 * need.top - 1)), std::max(read.bottom, std::min(BH - 1, 2 * need.bottom + 2)),
+                     std::min(read.left, std::max(0, 2 * need.left - 1)), std::max(read.right, std::min(BW - 1, 2 * need.right + 2)) };
+        }
+        spans[s] = span;
+        need = read;
+    }
+}
+
 } // namespace
 
 // VMAF v1's passes: motion and ADM as libvmaf's CPU code calculates them
-// (integer_motion.c, integer_adm.c), which is what the shaders' V1 and
-// ROWWISE variants follow where the CUDA kernels differ from it.
+// (integer_motion.c, integer_adm.c), which is what motion_v1 and adm_fused
+// follow where the CUDA kernels differ from it.
 int VmafV1Features::build(const BuildEnv &env)
 {
     // What the passes are built from, by the names it had as the context's.
@@ -99,6 +173,8 @@ int VmafV1Features::build(const BuildEnv &env)
         if (int created = gpu.create_buffer(admPartial, rows * across * 9 * 8, Memory::device))
             return created;
     }
+    AdmBox spans[kScales];
+    adm_spans(w, h, options.skipScale0, spans);
     int inW = w, inH = h, inStride = strideWords;
     for (int scale = 0; scale < kScales && !error; ++scale) {
         const int set = scale % 2;
@@ -136,11 +212,10 @@ int VmafV1Features::build(const BuildEnv &env)
         // adm_csf_den, adm_decouple, adm_csf and adm_cm of both images in
         // one pass (shaders/adm_fused.slang), its parameters in admParams.
         int32_t *p = &admParamValues[(size_t)scale * kAdmParams];
+        AdmBox cm, den;
+        adm_boxes(bw, bh, cm, den);
         {   // adm_csf_den_scale / adm_csf_den_s123
-            const int left = bw * ADM_BORDER_FACTOR - 0.5;
-            const int top = bh * ADM_BORDER_FACTOR - 0.5;
-            const int right = bw - left;
-            const int bottom = bh - top;
+            const int left = den.left, top = den.top, right = den.right, bottom = den.bottom;
             uint32_t shiftSq = 0, addSq = 0, shiftCub = 0, addCub = 0, shiftAccum, addAccum;
             if (scale == 0) {
                 int32_t shift_accum = (int32_t)ceil(log2((bottom - top) * (right - left)) - 20);
@@ -172,14 +247,6 @@ int VmafV1Features::build(const BuildEnv &env)
             // then (the additive impairment measure) the additive image masked
             // by the restored one. (adm_decouple's region is this one and a
             // pixel around it.)
-            const int left = bw * ADM_BORDER_FACTOR - 0.5;
-            const int top = bh * ADM_BORDER_FACTOR - 0.5;
-            const int right = bw - left;
-            const int bottom = bh - top;
-            const int start_col = (left > 1) ? left : 1;
-            const int end_col = (right < (bw - 1)) ? right : (bw - 1);
-            const int start_row = (top > 1) ? top : 1;
-            const int end_row = (bottom < (bh - 1)) ? bottom : (bh - 1);
             p[0] = bw;
             p[1] = bh;
             p[2] = bandStride;
@@ -190,10 +257,10 @@ int VmafV1Features::build(const BuildEnv &env)
             // The region adm_cm / i4_adm_cm sum: with a border of 0 (small
             // pictures), also the first and last rows and columns, which they
             // sum apart (each of the two rows rounded as one).
-            p[8] = top <= 0 ? 0 : start_row;
-            p[9] = bottom > bh - 1 ? bh : end_row;
-            p[10] = left <= 0 ? 0 : start_col;
-            p[11] = right > bw - 1 ? bw : end_col;
+            p[8] = cm.top;
+            p[9] = cm.bottom;
+            p[10] = cm.left;
+            p[11] = cm.right;
             static const int shift_sub[3] = { 10, 10, 12 }, fixed_shift[3] = { 4, 4, 3 };
             static const int shift_xsq[3] = { 29, 29, 30 };
             for (int band = 0; band < 3; ++band) {
@@ -210,12 +277,11 @@ int VmafV1Features::build(const BuildEnv &env)
             p[32] = (int32_t)(uint32_t)pow(2, ((double)shift_inner_accum - 1));
             p[39] = kSlotCm + scale * 3;
             p[40] = kSlotCm + kScales * 3 + scale * 3;
-            p[42] = std::min(p[8], p[12]);
-            p[43] = std::max(p[9], p[13]);
+            p[42] = spans[scale].top;  // the rows and columns the pass goes over (adm_spans)
+            p[43] = spans[scale].bottom;
+            p[56] = spans[scale].left;
         }
-        if (scale < kScales - 1) {  // the next scale's transform, of all of the band image's a
-            p[42] = 0;
-            p[43] = bh;
+        if (scale < kScales - 1) {  // the next scale's transform of the band image's a
             p[51] = set == 1 ? (((w + 1) / 2 + 1) / 2 + 1) / 2 : ((w + 1) / 2 + 1) / 2;  // the next scale's bands' stride
             p[52] = kV[scale + 1][0];
             p[53] = kV[scale + 1][1];
@@ -235,9 +301,8 @@ int VmafV1Features::build(const BuildEnv &env)
         {   // SLIDE: workgroups of kAdmOwnColumns columns down bands of
             // kAdmBandRows rows, each row's sums per workgroup into admPartial;
             // then ROWSUM adds and rounds each row's.
-            const bool next = scale < kScales - 1;  // all of the band image (the next scale's transform)
-            const int colStart = next ? 0 : std::min(p[10], p[14]);
-            const int colEnd = next ? bw : std::max(p[11], p[15]);
+            const bool next = scale < kScales - 1;
+            const int colStart = spans[scale].left, colEnd = spans[scale].right;
             const int rows = std::max(0, p[43] - p[42]);
             const uint32_t chunks = groups(std::max(0, colEnd - colStart), kAdmOwnColumns);
             const uint32_t constants[] = { (uint32_t)(scale * kAdmParams), chunks };

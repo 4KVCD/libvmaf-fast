@@ -1,9 +1,8 @@
-// Derived from libvmaf (https://github.com/Netflix/vmaf): its CUDA feature
-// extractors, Copyright 2016-2023 Netflix, Inc. and Copyright 2021 NVIDIA
-// Corporation, and for VMAF v1 its CPU code (integer_adm.c), Copyright
-// 2016-2020 Netflix, Inc.; licensed under the BSD+Patent License
-// (https://opensource.org/licenses/BSDplusPatent); see LICENSE at the root
-// of this repository.
+// Derived from libvmaf (https://github.com/Netflix/vmaf), whose CUDA feature
+// extractors are Copyright 2016-2023 Netflix, Inc. and Copyright 2021 NVIDIA
+// Corporation, licensed under the BSD+Patent License
+// (https://opensource.org/licenses/BSDplusPatent); see
+// LICENSE at the root of this repository.
 //
 // ADM, decoupling and contrast sensitivity in one pass. SCALE0:
 // adm_decouple_kernel (adm_decouple.cu) and adm_csf_kernel (adm_csf.cu) on
@@ -23,9 +22,6 @@ struct Params {
     int gainLimitB;    // VMAF NEG's, its outputs in restoredB, csfAB, csfFB
 #endif
     uint rfactor0, rfactor1, rfactor2;  // scalars: Intel's driver reads an array here as zeros
-#if V1
-    uint cosMantissa;  // the CPU code's cos_1deg_sq as a float: mantissa * 2^-24
-#endif
 };
 [[vk::push_constant]] Params pc;
 [[vk::binding(0, 0)]] StructuredBuffer<uint> refBands;
@@ -36,17 +32,7 @@ struct Params {
 // (int32_t)(2^30 / (float)(i - 32768)), from the host: the CUDA kernel's
 // float division, which is correctly rounded there and on the host alike.
 [[vk::binding(5, 0)]] StructuredBuffer<uint> divTable;
-#if V1
-// VMAF v1 (libvmaf's CPU integer_adm.c with ADM3's additive impairment
-// measure): the additive image itself, and the restored image through the
-// same contrast sensitivity filter, which masks it.
-[[vk::binding(6, 0)]] RWStructuredBuffer<int> additiveOut;
-[[vk::binding(7, 0)]] RWStructuredBuffer<int> csfR;
-[[vk::binding(8, 0)]] RWStructuredBuffer<int> csfRF;
-#define COS_MANTISSA pc.cosMantissa
-#else
 #define COS_MANTISSA 0xFFEC0Au
-#endif
 #if BOTH
 // VMAF's and VMAF NEG's outputs from one pass: the two differ only in the
 // gain limit, which changes nothing but where the vectors are within one
@@ -72,9 +58,6 @@ void main(uint3 id : SV_DispatchThreadID)
 #if SCALE0 && VARIANT < 2
     // The outputs, stored packed once the three bands are done.
     int outRestored[LIMITS][3], outA[LIMITS][3], outF[LIMITS][3];
-#if V1
-    int outAdditive[3], outR[3], outRF[3];
-#endif
 #endif
     int o[3], t[3];
     adm_hvd(refBands, from, SCALE0 != 0, o);
@@ -170,12 +153,6 @@ void main(uint3 id : SV_DispatchThreadID)
             if (v == 0)
                 additive = additiveV;
         }
-#if V1
-        outAdditive[b] = additive;
-        int filteredR = sext16((int(rfactor[b] * uint(sext16(rest))) + kAdd[b]) >> kShift[b]);
-        outR[b] = filteredR;
-        outRF[b] = sext16((4369 * abs(filteredR) + 2048) >> 12);
-#endif
 #endif
 #else
         uint magnitude = uint(abs(o[b]));
@@ -218,12 +195,6 @@ void main(uint3 id : SV_DispatchThreadID)
             }
 #endif
         }
-#if V1
-        additiveOut[to + b] = additive;
-        int filteredR = int((int64_t(rfactor[b]) * int64_t(rest) + 134217728) >> 28);
-        csfR[to + b] = filteredR;
-        csfRF[to + b] = int((int64_t(143165577) * abs(filteredR) - 2147483648ll) >> 32);
-#endif
 #endif
     }
 #if SCALE0 && VARIANT < 2
@@ -235,11 +206,6 @@ void main(uint3 id : SV_DispatchThreadID)
     store_packed(restoredB, pixel, outRestored[1][0], outRestored[1][1], outRestored[1][2]);
     store_packed(csfAB, pixel, outA[1][0], outA[1][1], outA[1][2]);
     store_packed(csfFB, pixel, outF[1][0], outF[1][1], outF[1][2]);
-#endif
-#if V1
-    store_packed(additiveOut, pixel, outAdditive[0], outAdditive[1], outAdditive[2]);
-    store_packed(csfR, pixel, outR[0], outR[1], outR[2]);
-    store_packed(csfRF, pixel, outRF[0], outRF[1], outRF[2]);
 #endif
 #endif
 }

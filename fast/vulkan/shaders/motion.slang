@@ -18,21 +18,19 @@ struct Params {
     uint slot;
 };
 [[vk::push_constant]] Params pc;
-// The parameters as specialization constants (constant k: Params' word k):
-// the engine compiles the shader for its passes' (a pipeline for each set),
-// and the compiler folds what they decide.
+#include "params.slang"
 [vk::constant_id(0)] const int kSpec_w = 0;
-#define P_w kSpec_w
+#define P_w PARAM(w)
 [vk::constant_id(1)] const int kSpec_h = 0;
-#define P_h kSpec_h
+#define P_h PARAM(h)
 [vk::constant_id(2)] const int kSpec_strideWords = 0;
-#define P_strideWords kSpec_strideWords
+#define P_strideWords PARAM(strideWords)
 [vk::constant_id(3)] const int kSpec_shiftY = 0;
-#define P_shiftY kSpec_shiftY
+#define P_shiftY PARAM(shiftY)
 [vk::constant_id(4)] const int kSpec_addY = 0;
-#define P_addY kSpec_addY
+#define P_addY PARAM(addY)
 [vk::constant_id(5)] const uint kSpec_slot = 0;
-#define P_slot kSpec_slot
+#define P_slot PARAM(slot)
 [[vk::binding(0, 0)]] StructuredBuffer<uint> src;
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> blur;
 [[vk::binding(2, 0)]] StructuredBuffer<uint> previous;

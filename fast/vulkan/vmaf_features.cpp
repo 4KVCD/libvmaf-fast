@@ -7,6 +7,9 @@
 // VMAF v0.6.1's and NEG's features: their passes and their scores.
 #include "vmaf_features.h"
 
+#include <algorithm>
+#include <climits>
+
 namespace vv {
 
 // As libvmaf: write_scores() of integer_vif_cuda.c.
@@ -197,13 +200,165 @@ uint32_t cuda_log_generate(uint32_t i)
     return (uint32_t)(log2 * 2048.0f + 0.5f) & 0xFFFFu;
 }
 
+void division_table(uint32_t *table, bool v1)
+{
+    const float div_Q_factor = 1073741824;  // 2^30
+    for (int i = -32768; i < 32768; ++i)
+        table[(size_t)(i + 32768)] = i == 0 ? 0 : v1 ? (uint32_t)(1073741824 / i)
+                                                    : (uint32_t)(int32_t)(div_Q_factor / float(i));
+}
+
 // vif_fused.slang's tile rows (TH) at each scale: the build script's TH
 // defines. Its tiles are 160 pixels wide.
 const uint32_t kVifTileRows[4] = { 2, 2, 2, 2 };
 // adm_dcm.slang's tile of contrast masking's positions (its TX x TY).
 const int kDcmTile[2] = { 16, 8 };
 
-int VmafFeatures::build(const BuildEnv &env)
+namespace {
+
+// Positions of a scale's bands, inclusive: rows top..bottom, columns left..right.
+struct DwtBox {
+    int top, bottom, left, right;
+    void add(int t, int b, int l, int r)
+    {
+        top = std::min(top, t);
+        bottom = std::max(bottom, b);
+        left = std::min(left, l);
+        right = std::max(right, r);
+    }
+};
+
+// The positions of each scale's bands (h, v, d and a) that adm_dwt makes: those
+// the scale's passes read (adm_csf_den's region; adm_decouple's, its region
+// and two around it, which holds adm_dcm's and its masking's ring of one) and
+// those the next scale's transform reads of its a (its row I from rows
+// 2I - 1 .. 2I + 2, mirrored only at the band's edge; the same across). The
+// rest of the bands is never read, so it is not made. From the last scale
+// back, from the picture's size, with the regions as build() takes them.
+void adm_dwt_boxes(int w, int h, DwtBox boxes[kScales])
+{
+    int bw[kScales], bh[kScales];
+    for (int s = 0, W = w, H = h; s < kScales; ++s) {
+        W = (W + 1) / 2;
+        H = (H + 1) / 2;
+        bw[s] = W;
+        bh[s] = H;
+    }
+    for (int s = kScales - 1; s >= 0; --s) {
+        const int BW = bw[s], BH = bh[s];
+        DwtBox box = { INT_MAX, -1, INT_MAX, -1 };
+        {   // adm_csf_den
+            const int left = BW * (float)(ADM_BORDER_FACTOR) - 0.5f, top = BH * (float)(ADM_BORDER_FACTOR) - 0.5f;
+            box.add(top, BH - top - 1, left, BW - left - 1);
+        }
+        {   // adm_decouple's region (adm_dcm's and its ring inside it)
+            int left = BW * (float)(ADM_BORDER_FACTOR) - 0.5f - 1, top = BH * (float)(ADM_BORDER_FACTOR) - 0.5f - 1;
+            int right = BW - left + 2, bottom = BH - top + 2;
+            left = std::max(left, 0);
+            top = std::max(top, 0);
+            right = std::min(right, BW);
+            bottom = std::min(bottom, BH);
+            box.add(top, bottom - 1, left, right - 1);
+        }
+        if (s < kScales - 1) {  // the next scale's transform
+            const DwtBox &next = boxes[s + 1];
+            box.add(std::max(0, 2 * next.top - 1), std::min(BH - 1, 2 * next.bottom + 2),
+                    std::max(0, 2 * next.left - 1), std::min(BW - 1, 2 * next.right + 2));
+        }
+        box.top = std::max(box.top, 0);
+        box.left = std::max(box.left, 0) & ~1;  // (scale 0's a is paired from even columns)
+        box.bottom = std::min(box.bottom, BH - 1);
+        box.right = std::min(box.right, BW - 1);
+        boxes[s] = box;
+    }
+}
+
+} // namespace
+
+int VmafFeatures::create_buffers(VulkanDevice &gpu, const Shared &s, int w, int h, uint32_t planeBytes, bool v1,
+                                 bool direct, int skip)
+{
+    const VkDeviceSize pixels = (VkDeviceSize)w * h;
+    const int w1 = (w + 1) / 2, h1 = (h + 1) / 2, w2 = (w1 + 1) / 2, h2 = (h1 + 1) / 2;
+    const int rw1 = (w / 2 + 1) / 2, rh1 = (h / 2 + 1) / 2;
+    const VkDeviceSize v0 = v1 ? 0 : 1, only1 = v1 ? 1 : 0;  // buffers one of the two uses hold 4 bytes in the other
+    // VIF's vertical results: only the two-pass VIF writes them (vif_fused
+    // keeps them in group memory) -- 166 MB at 4K.
+    const VkDeviceSize twoPass = vifFused && !gpu.nativeDouble ? 0 : 1;
+    // ADM's decoupled images: only the separate decouple and masking passes
+    // write them -- adm_dcm keeps them in group memory (190 MB at 4K).
+    const VkDeviceSize decoupled = admFused ? 0 : 1;
+    // VMAF v1 without motion or ADM (flag bits 16 and 18): the previous
+    // reference and ADM's band images are not made (at 4K 16-bit, 33 and
+    // about 30 MB).
+    const VkDeviceSize prevUsed = v1 && (skip & 1) ? 0 : 1, bandsUsed = v1 && (skip & 4) ? 0 : 1;
+    Buffer *bandsRef = s.bandsRef, *bandsDis = s.bandsDis;
+    struct { Buffer *buffer; VkDeviceSize bytes; } sized[] = {
+        { s.picRef, direct ? 4 : planeBytes }, { s.picDis, direct ? 4 : planeBytes },
+        // Motion's blur, 16-bit: two pixels a word.
+        { &blur[0], (VkDeviceSize)(w + 1) / 2 * h * 4 * v0 + 4 }, { &blur[1], (VkDeviceSize)(w + 1) / 2 * h * 4 * v0 + 4 },
+        { &vifTmp, pixels * 4 * kVifTmpWords * v0 * twoPass + 4 },
+        // vif_fused keeps both pictures' samples in rdRef (a word each position).
+        { &rdRef[0], (VkDeviceSize)w1 * h1 * 4 * v0 + 4 }, { &rdDis[0], (VkDeviceSize)w1 * h1 * 4 * v0 * twoPass + 4 },
+        { &rdRef[1], (VkDeviceSize)rw1 * rh1 * 4 * v0 + 4 }, { &rdDis[1], (VkDeviceSize)rw1 * rh1 * 4 * v0 * twoPass + 4 },
+        // VMAF v1's previous reference, unless read from its slot (direct).
+        { s.picPrev, planeBytes * only1 * (direct ? 0 : 1) * prevUsed + 4 },
+        { s.picPrev ? s.picPrev + 1 : nullptr, planeBytes * only1 * (direct ? 0 : 1) * prevUsed + 4 },
+        { s.logTable, 16384 * 4 }, { s.divTable, 65536 * 4 },
+        // VMAF v0.6.1's: scales 0 and 2 two words a position at scale 0, 1 and 3
+        // three. VMAF v1's ADM (adm_fused.slang): scale 2's bands at [0], as
+        // wide as they are, and scale 1's or 3's at [1], four words a position.
+        // Both write only the positions their passes and the next scale read
+        // (vmaf_v1_features.cpp's adm_spans, vmaf_features.cpp's
+        // adm_dwt_boxes; small pictures: all): the rest holds what an earlier
+        // scale or frame left, and nothing may read the bands whole.
+        { &bandsRef[0], (v1 ? (VkDeviceSize)((w2 + 1) / 2) * ((h2 + 1) / 2) * 16 : (VkDeviceSize)w1 * h1 * 8) * bandsUsed + 4 },
+        { &bandsDis[0], (v1 ? (VkDeviceSize)((w2 + 1) / 2) * ((h2 + 1) / 2) * 16 : (VkDeviceSize)w1 * h1 * 8) * bandsUsed + 4 },
+        { &bandsRef[1], (VkDeviceSize)w2 * h2 * (v1 ? 16 : 12) * bandsUsed + 4 },
+        { &bandsDis[1], (VkDeviceSize)w2 * h2 * (v1 ? 16 : 12) * bandsUsed + 4 },
+        { &bandsARef[0], (VkDeviceSize)w1 * h1 * 4 * v0 + 4 }, { &bandsADis[0], (VkDeviceSize)w1 * h1 * 4 * v0 + 4 },
+        { &bandsARef[1], (VkDeviceSize)w2 * h2 * 4 * v0 + 4 }, { &bandsADis[1], (VkDeviceSize)w2 * h2 * 4 * v0 + 4 },
+        // VMAF v1 passes nothing between ADM's passes (adm_fused.slang).
+        { &admR, (VkDeviceSize)w1 * h1 * 16 * v0 * decoupled + 4 },
+        { &admA, (VkDeviceSize)w1 * h1 * 16 * v0 * decoupled + 4 },
+        { &admF, (VkDeviceSize)w1 * h1 * 16 * v0 * decoupled + 4 }, { s.acc, s.accBytes },
+        { &admRB, (VkDeviceSize)w1 * h1 * 16 * v0 * (admBoth ? 1 : 0) * decoupled + 4 },
+        { &admAB, (VkDeviceSize)w1 * h1 * 16 * v0 * (admBoth ? 1 : 0) * decoupled + 4 },
+        { &admFB, (VkDeviceSize)w1 * h1 * 16 * v0 * (admBoth ? 1 : 0) * decoupled + 4 },
+        // Six 64-bit sums a row of contrast masking at each scale: at most its
+        // band images' rows.
+        { &admRows[0], (VkDeviceSize)h1 * 6 * 8 * (admFused ? 1 : 0) + 4 },
+        { &admRows[1], (VkDeviceSize)h2 * 6 * 8 * (admFused ? 1 : 0) + 4 },
+        { &admRows[2], (VkDeviceSize)((h2 + 1) / 2) * 6 * 8 * (admFused ? 1 : 0) + 4 },
+        { &admRows[3], (VkDeviceSize)((h2 + 3) / 4) * 6 * 8 * (admFused ? 1 : 0) + 4 },
+    };
+    for (auto &entry : sized) {
+        if (!entry.buffer)
+            continue;
+        if (int error = gpu.create_buffer(*entry.buffer, entry.bytes, Memory::device))
+            return error;
+    }
+    return 0;
+}
+
+int VmafFeatures::clear(VulkanDevice &gpu, VkCommandBuffer cb, const Shared &s) const
+{
+    const DeviceApi &vk = gpu.vk;
+    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk.vkBeginCommandBuffer(cb, &begin);
+    const Buffer *const cleared[] = { &blur[0], &blur[1], &vifTmp, &rdRef[0], &rdDis[0], &rdRef[1], &rdDis[1],
+                                      &s.bandsRef[0], &s.bandsDis[0], &s.bandsRef[1], &s.bandsDis[1], &bandsARef[0],
+                                      &bandsADis[0], &bandsARef[1], &bandsADis[1], &admR, &admA, &admF, &admRB,
+                                      &admAB, &admFB, s.picPrev, s.picPrev ? s.picPrev + 1 : nullptr };
+    for (const Buffer *buffer : cleared)
+        if (buffer)
+            vk.vkCmdFillBuffer(cb, buffer->buffer, 0, VK_WHOLE_SIZE, 0);
+    vk.vkEndCommandBuffer(cb);
+    return gpu.run_now(cb) == VK_SUCCESS ? 0 : fail(-1, "clearing the GPU buffers failed");
+}
+
+int VmafFeatures::build(const BuildEnv &env, Buffer &logTable, uint32_t slotBase)
 {
     // What the passes are built from, by the names it had as the context's.
     const VulkanDevice &gpu = env.gpu;
@@ -219,7 +374,7 @@ int VmafFeatures::build(const BuildEnv &env)
 
     // Motion (integer_motion_cuda.c: calculate_motion_score).
     for (int parity = 0; parity < 2 && !error && !(skip & 1); ++parity) {
-        const int32_t constants[] = { w, h, strideWords, bpc, 1 << (bpc - 1), kSlotSad };
+        const int32_t constants[] = { w, h, strideWords, bpc, 1 << (bpc - 1), (int32_t)(slotBase + kSlotSad) };
         const int shader = gpu.subgroupSums ? (deep ? kShader_motion_16w : kShader_motion_8w)
                                         : (deep ? kShader_motion_16 : kShader_motion_8);
         error = builder.add(motion[parity], shader,
@@ -252,7 +407,7 @@ int VmafFeatures::build(const BuildEnv &env)
                 // memory (shaders/vif_fused.slang).
                 const uint32_t fused[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)sourceStride,
                                            shiftVP, addVP, shiftSq, addSq, (uint32_t)nextStride,
-                                           (uint32_t)(kSlotVif + scale * kVifSums),
+                                           slotBase + kSlotVif + scale * kVifSums,
                                            (uint32_t)epsilon, (uint32_t)(epsilon >> 32) };
                 // 16-bit samples read as such where the GPU can (samples16).
                 const int shader = scale == 0 ? (!deep ? (gpu.samples8 ? kShader_vif_fused_0_8s : kShader_vif_fused_0_8)
@@ -272,7 +427,7 @@ int VmafFeatures::build(const BuildEnv &env)
             if (error)
                 break;
             const uint32_t horizontal[] = { (uint32_t)sw, (uint32_t)sh, (uint32_t)nextStride,
-                                            (uint32_t)(kSlotVif + scale * kVifSums),
+                                            slotBase + kSlotVif + scale * kVifSums,
                                             (uint32_t)epsilon, (uint32_t)(epsilon >> 32) };
             const int horizontalShader = (gpu.nativeDouble ? kShader_vif_hori_native_0 : kShader_vif_hori_0) + scale;
             error = builder.add(scored, horizontalShader,
@@ -285,6 +440,8 @@ int VmafFeatures::build(const BuildEnv &env)
     // ADM (integer_adm_cuda.c: integer_compute_adm_cuda).
     uint32_t i_rfactor[12];
     adm_rfactors(i_rfactor);
+    DwtBox dwtBoxes[kScales];
+    adm_dwt_boxes(w, h, dwtBoxes);
     int inW = w, inH = h, inStride = strideWords;
     for (int scale = 0; scale < kScales && !error && !(skip & 4); ++scale) {
         const int set = scale % 2;
@@ -298,9 +455,10 @@ int VmafFeatures::build(const BuildEnv &env)
         {   // dwt2_8_device / adm_dwt2_16_device / adm_dwt2_s123_combined_device
             static const int kV[4][2] = { { 0, 0 }, { 0, 0 }, { 16, 32768 }, { 16, 32768 } };
             static const int kH[4][2] = { { 16, 32768 }, { 15, 16384 }, { 16, 32768 }, { 15, 16384 } };
+            const DwtBox &box = dwtBoxes[scale];  // the positions made (adm_dwt_boxes)
             const int32_t constants[] = { inW, inH, inStride, bandStride,
                                           scale == 0 ? bpc : kV[scale][0], scale == 0 ? 1 << (bpc - 1) : kV[scale][1],
-                                          kH[scale][0], kH[scale][1], aStride0 };
+                                          kH[scale][0], kH[scale][1], aStride0, box.left, box.top };
             // Scales 1-3: a shader each, with these shifts (kV, kH) built in. Scale 0
             // stores a as 16-bit values where the GPU can (samples16).
             const int shader = scale != 0 ? kShader_adm_dwt_1 + (scale - 1)
@@ -308,7 +466,8 @@ int VmafFeatures::build(const BuildEnv &env)
                                            : (deep ? kShader_adm_dwt_0_16 : kShader_adm_dwt_0_8);
             error = builder.add(scored, shader, { inRef, inDis, &bandsRef[set], &bandsDis[set], &bandsARef[set],
                                                   &bandsADis[set] }, constants,
-                                sizeof constants, groups(bw, 16), groups(bh, 8));
+                                sizeof constants, groups(box.right - box.left + 1, 16),
+                                groups(box.bottom - box.top + 1, 8));
             if (error)
                 break;
         }
@@ -333,12 +492,13 @@ int VmafFeatures::build(const BuildEnv &env)
             }
             const uint32_t constants[] = { (uint32_t)top, (uint32_t)left, (uint32_t)right, (uint32_t)bandStride,
                                            shiftSq, addSq, shiftCub, addCub, shiftAccum, addAccum,
-                                           (uint32_t)(kSlotCsfDen + scale * 3) };
+                                           slotBase + kSlotCsfDen + scale * 3 };
             error = builder.add(scored, scale == 0 ? kShader_adm_csf_den_0 : kShader_adm_csf_den,
                                 { &bandsRef[set], &acc }, constants, sizeof constants,
                                 groups(right - left, 1024), (uint32_t)(bottom - top));
             if (error)
                 break;
+            scored.back().pushed |= scale != 0;  // scales 1-3 share a pipeline
         }
         if (admFused) {  // adm_decouple and adm_cm below, in one pass, then the rows' rounding
             int left = bw * (float)(ADM_BORDER_FACTOR) - 0.5f;
@@ -382,8 +542,10 @@ int VmafFeatures::build(const BuildEnv &env)
             error = builder.add(scored, scale == 0 ? kShader_adm_dcm_0 : kShader_adm_dcm,
                                 { &bandsRef[set], &bandsDis[set], &divTable, &admRows[scale] }, &constants, sizeof constants,
                                 groups(constants.endCol - start_col, kDcmTile[0]), groups(rows, kDcmTile[1]));
+            if (!error)
+                scored.back().pushed |= scale != 0;  // scales 1-3 share a pipeline
             const uint32_t finish[] = { (uint32_t)rows, (uint32_t)ceil_log2(bh), 0,
-                                        (uint32_t)(kSlotCm + scale * 3), (uint32_t)(kScales * 3) };
+                                        slotBase + kSlotCm + scale * 3, (uint32_t)(kScales * 3) };
             if (!error)
                 error = builder.add(scored, kShader_adm_rows, { &admRows[scale], &acc }, finish, sizeof finish, 6, 1);
         }
@@ -466,7 +628,7 @@ int VmafFeatures::build(const BuildEnv &env)
                 }
                 constants.shiftInner = ceil_log2(bh);
                 constants.addInner = constants.shiftInner ? 1 << (constants.shiftInner - 1) : 0;
-                constants.slot = (uint32_t)(kSlotCm + limit * kScales * 3 + scale * 3);
+                constants.slot = slotBase + kSlotCm + limit * kScales * 3 + scale * 3;
                 const bool fromB = admBoth && !decoupleVariant && limit == 1;
                 error = builder.add(scored, scale == 0 ? kShader_adm_cm_0 : kShader_adm_cm,
                                     { fromB ? &admRB : &admR, fromB ? &admAB : &admA, fromB ? &admFB : &admF, &acc },
@@ -481,7 +643,7 @@ int VmafFeatures::build(const BuildEnv &env)
     return error;
 }
 
-void VmafFeatures::score(const uint64_t *sums, unsigned w, unsigned h, FrameRecord &frame)
+void VmafFeatures::score(const uint64_t *sums, unsigned w, unsigned h, VmafRecord &frame)
 {
     for (int limit = 0; limit < 2; ++limit) {
         double vif[kScales];
@@ -492,7 +654,8 @@ void VmafFeatures::score(const uint64_t *sums, unsigned w, unsigned h, FrameReco
     }
 }
 
-int VmafFeatures::features(const Blocks<FrameRecord> &records, unsigned index, unsigned w, unsigned h, double *out)
+template <typename Record>
+int VmafFeatures::features(const Blocks<Record> &records, unsigned index, unsigned w, unsigned h, double *out)
 {
     if (index >= records.size())
         return fail(-3, "no such frame");
@@ -513,7 +676,7 @@ int VmafFeatures::features(const Blocks<FrameRecord> &records, unsigned index, u
     } else {
         out[kMotion2] = own;
     }
-    const FrameRecord &frame = records[index];
+    const VmafRecord &frame = records[index];
     if (!frame.scored)
         return 0;
     for (int scale = 0; scale < kScales; ++scale) {
@@ -524,5 +687,7 @@ int VmafFeatures::features(const Blocks<FrameRecord> &records, unsigned index, u
     out[kAdm2Neg] = frame.adm[1];
     return 1;
 }
+template int VmafFeatures::features(const Blocks<FrameRecord> &, unsigned, unsigned, unsigned, double *);
+template int VmafFeatures::features(const Blocks<VmafRecord> &, unsigned, unsigned, unsigned, double *);
 
 } // namespace vv

@@ -28,6 +28,11 @@ int VulkanDevice::select(InstanceApi *instance, int index)
     api->vkGetPhysicalDeviceProperties(physical, &properties);
     deviceName = properties.deviceName;
     integratedGpu = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    // It shares the CPU's memory: VMAF v1 then takes 3 to 10 % less GPU time a pair on an M1 Pro, 13 % on the
+    // Core Ultra 9 285K's GPU (4K 15.78 -> 13.74 ms, 1080p 5.23 -> 4.55). Not yet AMD's (0x1002): a Radeon 780M read
+    // that memory more slowly than the copy cost. VV_FRAMES_IN_PLACE=1 times it there; this is the one place to turn
+    // it on.
+    framesInPlace = integratedGpu && properties.vendorID != 0x1002;
     api->vkGetPhysicalDeviceFeatures(physical, &features);
     if (!features.shaderInt64)
         return fail(-4, deviceName + " has no 64-bit integers in shaders");
@@ -40,7 +45,8 @@ int VulkanDevice::select(InstanceApi *instance, int index)
         api->vkGetPhysicalDeviceProperties2(physical, &query);
     const VkSubgroupFeatureFlags needed = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     subgroupSums = (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (subgroup.supportedOperations & needed) == needed;
-    appleLanes = subgroupSums && (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0
+    const VkSubgroupFeatureFlags lanesNeed = VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    appleLanes = subgroupSums && (subgroup.supportedOperations & lanesNeed) == lanesNeed
                  && subgroup.subgroupSize == 32 && properties.vendorID == 0x106B;
     return 0;
 }
@@ -254,7 +260,9 @@ int VulkanDevice::open(const DeviceRequest &request)
                                                                                         "vkImportSemaphoreWin32HandleKHR");
         createSemaphore = (PFN_vkCreateSemaphore)api->vkGetDeviceProcAddr(device, "vkCreateSemaphore");
         destroySemaphore = (PFN_vkDestroySemaphore)api->vkGetDeviceProcAddr(device, "vkDestroySemaphore");
-        waitSemaphores = (PFN_vkWaitSemaphores)api->vkGetDeviceProcAddr(device, "vkWaitSemaphores");
+        // (the extension's name, which it turns on: on a 1.1 instance a driver
+        // may answer NULL to the 1.2 core name, as AMD's does)
+        waitSemaphores = (PFN_vkWaitSemaphores)api->vkGetDeviceProcAddr(device, "vkWaitSemaphoresKHR");
         timelines = importSemaphore && createSemaphore && destroySemaphore && waitSemaphores;
     }
     vk.vkGetDeviceQueue(device, queueFamily, 0, &queue);
@@ -293,7 +301,7 @@ int VulkanDevice::allocate(Buffer &buffer, VkDeviceSize size, Memory memory)
 {
     const bool hostVisible = memory == Memory::readback || memory == Memory::upload;
     const bool exported = memory == Memory::exported;
-    buffer.size = (size + 3) & ~VkDeviceSize(3);
+    buffer.size = std::max<VkDeviceSize>((size + 3) & ~VkDeviceSize(3), 4);  // (Vulkan makes no empty buffer)
     VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     VkExternalMemoryBufferCreateInfo external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
     external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
@@ -411,6 +419,7 @@ VkResult VulkanDevice::submit(VkCommandBuffer commands, VkFence fence, VkSemapho
         submitInfo.pWaitDstStageMask = &afterStages;
     }
     std::lock_guard<std::mutex> lock(queueMutex);
+    ++submits;
     return vk.vkQueueSubmit(queue, 1, &submitInfo, fence);
 }
 
@@ -420,6 +429,7 @@ VkResult VulkanDevice::run_now(VkCommandBuffer commands)
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &commands;
     std::lock_guard<std::mutex> lock(queueMutex);
+    ++submits;
     const VkResult result = vk.vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
     return result == VK_SUCCESS ? vk.vkDeviceWaitIdle(device) : result;
 }

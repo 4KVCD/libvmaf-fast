@@ -6,7 +6,7 @@
 //
 // A frame's GPU work recorded into its slot's command buffer (commit), in
 // steps: the frames in, the sums cleared, the passes (VMAF v1's in turns,
-// VMAF v0.6.1's by level, or one after the other when profiling), VMAF v1's
+// VMAF v0.6.1's by level, or one after the other when each is timed), VMAF v1's
 // reference kept, the sums out.
 #include "context.h"
 
@@ -29,6 +29,9 @@ int vv_context::commit(bool score)
 
     const unsigned index = frames++;
     records.add();
+    for (VmafPlanes::Plane &plane : vmafPlanes.planes)
+        if (plane.w)
+            plane.records.add();
     if (index < kRawFrames)
         rawSums.emplace_back();
     slot.index = index;
@@ -41,8 +44,15 @@ int vv_context::commit(bool score)
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk.vkBeginCommandBuffer(r.cb, &begin);
     // Profiling (vv_profile, VV_GPU_TIME): a timestamp at the start, and one
-    // after each step, once the GPU is done with everything before it.
+    // after each step, or after the last alone (VV_GPU_TIME_PASSES=0).
     profiler.begin(r.cb, slotIndex);
+    // A frame waits for the one before, on every GPU: both are submitted to the
+    // device's one queue, in order, and a barrier also covers the stages it
+    // names of what was submitted before. This one lets the copies below wait
+    // for the earlier frames' passes and copies, the next one the passes for
+    // those copies, and so, through kTransfer in both, for the earlier frames'
+    // passes too. So what only the GPU writes and reads within a frame
+    // (MS-SSIM's scales, the conversion's buffers) exists once, not once a slot.
     barrier(vk, r.cb, kCompute | kTransfer, kTransfer);
     record_inputs(r);
     clear_sums(r);
@@ -65,10 +75,10 @@ int vv_context::commit(bool score)
                                                                     : &speedSlot->speedPasses)
                                                              : nullptr,
                                           score && ciede.on ? &ciede.slotPasses[slotIndex] : nullptr,
-                                          score && msSsim.planes ? &msSsim.slotParts[slotIndex].passes : nullptr };
+                                          score && msSsim.planes ? &msSsim.slotPasses[slotIndex] : nullptr };
     if (shared && speedSlot)
         speedSlot->chromaFromHost = false;  // the next frame's: from staging unless vv_chroma_staging says
-    const bool inTurns = !profiler.on() && !passLimit;
+    const bool inTurns = !profiler.one_at_a_time() && !passLimit;
     if (v1 && inTurns)
         record_turns(r, lists, moves);
     else if (inTurns)
@@ -98,21 +108,21 @@ void vv_context::record_inputs(const Recording &r)
     const DeviceApi &vk = r.vk;
     Slot &slot = r.slot;
     // (converting: the conversion writes them, after the barrier below)
-    if (!direct && !conversion.on && pictures_copied()) {
+    if (!direct && !conversion.on) {
         VkBufferCopy copy = { 0, 0, planeBytes };
-        if (reference_read())
+        const bool both = reference_read() && !luma_from_staging();
+        if (both)
             vk.vkCmdCopyBuffer(r.cb, slot.staging.buffer, picRef.buffer, 1, &copy);
-        if (r.score) {
+        if (r.score && (both || cambi.on)) {
             copy.srcOffset = disOffset;
             vk.vkCmdCopyBuffer(r.cb, dis_buffer(slot).buffer, picDis.buffer, 1, &copy);
         }
     } else if (shared && conversion.on) {
         // The source pictures the decoder wrote into the shared buffers
-        // (vv_convert_source), into the slot's part of convertSource.
+        // (vv_convert_source), into convertSource.
         for (int side = 0; side < (r.score ? 2 : 1); ++side) {
             const VkBufferCopy copy = { shared_source_offset(side),
-                                        r.slotIndex * conversion.convertSourceBytes
-                                            + conversion.convertSides[side].planeOffset[0],
+                                        conversion.convertSides[side].planeOffset[0],
                                         conversion.convert_side_bytes(side) };
             vk.vkCmdCopyBuffer(r.cb, (side ? dis_buffer(slot) : slot.staging).buffer, conversion.convertSource.buffer,
                                1, &copy);
@@ -129,15 +139,30 @@ void vv_context::record_inputs(const Recording &r)
         }
     }
     slot.planeFromHost[0] = slot.planeFromHost[1] = false;  // the next frame's: from the decoder unless it says
+    // VMAF on planes that a discrete GPU would read across PCIe: the reference's every frame (motion), the
+    // distorted's when scored.
+    for (VmafPlanes::Plane &plane : vmafPlanes.planes) {
+        if (!plane.w || plane.read != VmafPlanes::Plane::kCopied)
+            continue;
+        const std::pair<Bound, Bound> &from = plane.from[r.slotIndex];
+        VkBufferCopy copy = { from.first.offset, 0, plane.planeBytes };
+        vk.vkCmdCopyBuffer(r.cb, from.first.buffer->buffer, plane.picRef.buffer, 1, &copy);
+        if (r.score) {
+            copy.srcOffset = from.second.offset;
+            vk.vkCmdCopyBuffer(r.cb, from.second.buffer->buffer, plane.picDis.buffer, 1, &copy);
+        }
+    }
 }
 
-// The sums the passes add to (acc), and VMAF's fused ADM rows, zeroed.
+// The sums the passes add to (acc: those of the features on), and VMAF's fused ADM rows, zeroed.
 void vv_context::clear_sums(const Recording &r)
 {
-    r.vk.vkCmdFillBuffer(r.cb, acc.buffer, 0, VK_WHOLE_SIZE, 0);
-    if (vmaf.admFused && r.score) {
-        for (const Buffer &rows : vmaf.admRows)
-            r.vk.vkCmdFillBuffer(r.cb, rows.buffer, 0, VK_WHOLE_SIZE, 0);
+    r.vk.vkCmdFillBuffer(r.cb, acc.buffer, 0, (VkDeviceSize)vmafPlanes.sums * 8, 0);
+    for (const VmafFeatures *features : { &vmaf, &vmafPlanes.planes[0].vmaf, &vmafPlanes.planes[1].vmaf,
+                                          &vmafPlanes.planes[2].vmaf }) {
+        if (features->admFused && r.score && features->admRows[0].buffer)
+            for (const Buffer &rows : features->admRows)
+                r.vk.vkCmdFillBuffer(r.cb, rows.buffer, 0, VK_WHOLE_SIZE, 0);
     }
 }
 
@@ -189,12 +214,24 @@ void vv_context::record_turns(const Recording &r, const std::vector<Pass> *const
     for (int c = 3; c < 6; ++c)
         if (lists[c])
             for (const Pass &pass : *lists[c]) chains[(size_t)c].push_back(&pass);
-    size_t at[6] = {};
+    // VMAF on planes: a chain for each plane's motion (every frame) and one for its VIF and ADM.
+    for (const VmafPlanes::Plane &plane : vmafPlanes.planes) {
+        if (!plane.w)
+            continue;
+        chains.emplace_back();
+        for (const Pass &pass : plane.motion[r.index % 2]) chains.back().push_back(&pass);
+        if (r.score) {
+            chains.emplace_back();
+            for (const Pass &pass : plane.scored) chains.back().push_back(&pass);
+        }
+    }
+    std::vector<size_t> at(chains.size());
     // The stage each chain starts at: CIEDE2000's single pass and MS-SSIM's
     // first turn alone, then motion, ADM and CAMBI's first pass (FRONT)
     // together, SpEED with CAMBI's second (the best of the orders tried on a
     // Radeon 780M, by a few percent; CAMBI then started with a CLEAR pass at
     // stage 0, beside CIEDE2000 and MS-SSIM, since gone: the rest as tuned).
+    // VMAF on planes' with motion's.
     const int offsets[6] = { 1, 1, 1, 2, 0, 0 };
     int stage = 0;
     for (bool waiting = true; waiting; ++stage) {
@@ -202,7 +239,7 @@ void vv_context::record_turns(const Recording &r, const std::vector<Pass> *const
         bool recorded = false;
         for (size_t c = 0; c < chains.size(); ++c) {
             if (at[c] < chains[c].size()) waiting = true;
-            if (stage < offsets[c]) continue;
+            if (stage < (c < 6 ? offsets[c] : 1)) continue;
             while (at[c] < chains[c].size()) {  // the chain's next pass, with those it overlaps
                 const Pass &pass = *chains[c][at[c]++];
                 record_pass(r, pass);
@@ -235,12 +272,18 @@ void vv_context::record_levels(const Recording &r, const std::vector<Pass> *cons
     }
 }
 
-// Profiling and pass limits (the diagnosis): the passes in their order, each
+// Each pass timed, and pass limits (the diagnosis): the passes in their order, each
 // finished before the next (its timestamp, its buffers).
 void vv_context::record_serial(const Recording &r, const std::vector<Pass> *const lists[6])
 {
-    for (int l = 0; l < 6; ++l) {
-        const std::vector<Pass> *list = lists[l];
+    std::vector<const std::vector<Pass> *> all(lists, lists + 6);
+    for (const VmafPlanes::Plane &plane : vmafPlanes.planes) {  // VMAF on planes'
+        if (plane.w) {
+            all.push_back(&plane.motion[r.index % 2]);
+            all.push_back(r.score ? &plane.scored : nullptr);
+        }
+    }
+    for (const std::vector<Pass> *list : all) {
         if (!list)
             continue;
         int done = 0;
@@ -270,7 +313,7 @@ void vv_context::keep_previous_reference(const Recording &r)
 // fence is signalled.
 void vv_context::read_back(const Recording &r)
 {
-    VkBufferCopy back = { 0, 0, kSlots * 8 };
+    VkBufferCopy back = { 0, 0, (VkDeviceSize)vmafPlanes.sums * 8 };
     r.vk.vkCmdCopyBuffer(r.cb, acc.buffer, r.slot.result.buffer, 1, &back);
     profiler.stamp(r.cb, r.slotIndex, Profiler::kCopies);
     VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };

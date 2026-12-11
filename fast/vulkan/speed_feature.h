@@ -169,7 +169,7 @@ struct SpeedFeature {
     uint32_t chromaW = 0, chromaH = 0, chromaStrideBytes = 0, chromaPlaneBytes = 0;
     Buffer speedFilterTaps, speedOperating, speedScaling;
     struct SlotPart {
-        Buffer speedChroma;  // the pair's chroma planes (host-visible)
+        Buffer speedChroma;  // the pair's chroma planes (host-visible; `convertsShared`: the GPU's own, made for the first slot only)
         Buffer speedKeep;    // and the filtered planes est_params reads (host-visible)
         std::vector<Pass> speedPasses;
         // With frames from a decoder (shared): SpEED reads the chroma planes

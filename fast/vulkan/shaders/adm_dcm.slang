@@ -31,54 +31,35 @@ struct Params {
     uint rowSlot;                   // this scale's first row sum (words / 2) in rowSums
 };
 [[vk::push_constant]] Params pc;
-// The parameters as specialization constants (constant k: Params' word k):
-// the engine compiles the shader for its passes' (a pipeline for each set),
-// and the compiler folds what they decide.
-#if SCALE0
+#include "params.slang"
 [vk::constant_id(0)] const int kSpec_w = 0;
-#define P_w kSpec_w
+#define P_w PARAM(w)
 [vk::constant_id(1)] const int kSpec_h = 0;
-#define P_h kSpec_h
+#define P_h PARAM(h)
 [vk::constant_id(2)] const int kSpec_inStride = 0;
-#define P_inStride kSpec_inStride
+#define P_inStride PARAM(inStride)
 [vk::constant_id(3)] const int kSpec_startRow = 0;
-#define P_startRow kSpec_startRow
+#define P_startRow PARAM(startRow)
 [vk::constant_id(4)] const int kSpec_endRow = 0;
-#define P_endRow kSpec_endRow
+#define P_endRow PARAM(endRow)
 [vk::constant_id(5)] const int kSpec_startCol = 0;
-#define P_startCol kSpec_startCol
+#define P_startCol PARAM(startCol)
 [vk::constant_id(6)] const int kSpec_endCol = 0;
-#define P_endCol kSpec_endCol
+#define P_endCol PARAM(endCol)
 [vk::constant_id(7)] const uint kSpec_rfactor0 = 0;
-#define P_rfactor0 kSpec_rfactor0
+#define P_rfactor0 PARAM(rfactor0)
 [vk::constant_id(8)] const uint kSpec_rfactor1 = 0;
-#define P_rfactor1 kSpec_rfactor1
+#define P_rfactor1 PARAM(rfactor1)
 [vk::constant_id(9)] const uint kSpec_rfactor2 = 0;
-#define P_rfactor2 kSpec_rfactor2
+#define P_rfactor2 PARAM(rfactor2)
 [vk::constant_id(10)] const int kSpec_shiftCub0 = 0;
-#define P_shiftCub0 kSpec_shiftCub0
+#define P_shiftCub0 PARAM(shiftCub0)
 [vk::constant_id(11)] const int kSpec_shiftCub1 = 0;
-#define P_shiftCub1 kSpec_shiftCub1
+#define P_shiftCub1 PARAM(shiftCub1)
 [vk::constant_id(12)] const int kSpec_shiftCub2 = 0;
-#define P_shiftCub2 kSpec_shiftCub2
+#define P_shiftCub2 PARAM(shiftCub2)
 [vk::constant_id(13)] const uint kSpec_rowSlot = 0;
-#define P_rowSlot kSpec_rowSlot
-#else
-#define P_w pc.w
-#define P_h pc.h
-#define P_inStride pc.inStride
-#define P_startRow pc.startRow
-#define P_endRow pc.endRow
-#define P_startCol pc.startCol
-#define P_endCol pc.endCol
-#define P_rfactor0 pc.rfactor0
-#define P_rfactor1 pc.rfactor1
-#define P_rfactor2 pc.rfactor2
-#define P_shiftCub0 pc.shiftCub0
-#define P_shiftCub1 pc.shiftCub1
-#define P_shiftCub2 pc.shiftCub2
-#define P_rowSlot pc.rowSlot
-#endif
+#define P_rowSlot PARAM(rowSlot)
 [[vk::binding(0, 0)]] StructuredBuffer<uint> refBands;
 [[vk::binding(1, 0)]] StructuredBuffer<uint> disBands;
 [[vk::binding(2, 0)]] StructuredBuffer<uint> divTable;

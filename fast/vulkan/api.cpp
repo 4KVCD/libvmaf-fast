@@ -15,6 +15,8 @@ int vv_context::next_staging(uint8_t **reference, uint8_t **distorted, uint32_t 
         return fail(-3, "this context takes its frames from GPU memory");
     if (conversion.on)
         return fail(-3, "this context converts its pictures: they go in with vv_submit_v1");
+    if (chromaOnly)
+        return fail(-3, "this context takes no luma (flag bit 4): its frames go in with vv_submit_v1");
     return staging(reference, distorted);
 }
 
@@ -84,7 +86,7 @@ int vv_context::shared_device(uint8_t *deviceUuid, uint8_t *driverUuid, uint32_t
     return 0;
 }
 
-int vv_context::cambi_scores(double *out, unsigned frames)
+int vv_context::cambi_scores(int, double *out, unsigned frames)
 {
     if (!cambi.on)
         return fail(-3, "CAMBI is not calculated in this context");
@@ -110,10 +112,36 @@ int vv_context::test_fill_slot(int slot, const uint8_t *reference, const uint8_t
         return fail(-3, "no such shared buffer");
     if (pictures)  // (the staging buffers are then a few bytes)
         return fail(-3, "this context reads the pictures where a decoder left them (vv_pictures)");
+    if (chromaOnly)
+        return fail(-3, "this context takes no luma (flag bit 4)");
+    if (conversion.on) {  // each side's source picture, where convert_source says
+        for (int side = 0; side < 2; ++side) {
+            Slot &to = slots[(size_t)slot];
+            if (int error = upload(side ? dis_buffer(to) : to.staging, side ? distorted : reference,
+                                   conversion.convert_side_bytes(side), shared_source_offset(side)))
+                return error;
+        }
+        return 0;
+    }
     std::vector<uint8_t> planes((size_t)disOffset + planeBytes);
     memcpy(planes.data(), reference, planeBytes);
     memcpy(planes.data() + disOffset, distorted, planeBytes);
     return upload(slots[(size_t)slot].staging, planes.data(), planes.size());
+}
+
+int vv_context::test_fill_chroma(int slot, const uint8_t *chroma)
+{
+    if (int error = ended())
+        return error;
+    if (!chroma_in_staging())  // (all four planes in the slot's one staging buffer)
+        return fail(-3, "no chroma in the shared buffers");
+    uint64_t offset;
+    uint32_t spacing, stride;
+    if (int error = shared_chroma(&offset, &spacing, &stride))
+        return error;
+    if (slot < 0 || slot >= (int)slots.size())
+        return fail(-3, "no such shared buffer");
+    return upload(slots[(size_t)slot].staging, chroma, 4 * (size_t)spacing, offset);
 }
 
 int vv_context::convert_source(int side, int plane, uint64_t *offset, uint32_t *width, uint32_t *height)
@@ -137,6 +165,8 @@ int vv_context::chroma_staging(uint8_t **planes, uint32_t *stride)
         return fail(-3, "SpEED is not calculated in this context");
     if (!pending)
         return fail(-3, "no frame was started");
+    if (shared && vmafPlanes.reads_chroma())  // (its passes read the chroma in the shared buffers, every frame)
+        return fail(-3, "VMAF on Cb and Cr reads this context's chroma in the shared buffers (vv_shared_chroma)");
     if (pictures)
         return fail(-3, "this context reads the pictures where a decoder left them (vv_pictures)");
     if (conversion.on || convertsShared)
@@ -165,6 +195,8 @@ int vv_context::shared_host_plane(int which, uint8_t **plane, uint32_t *stride)
         return fail(-3, "this context reads the pictures where a decoder left them (vv_pictures)");
     if (conversion.on)
         return fail(-3, "this context converts its pictures: a decoder writes them (vv_convert_source)");
+    if (chromaOnly)
+        return fail(-3, "this context takes no luma (flag bit 4)");
     Slot &slot = *pending;
     if (!slot.hostPlane[which].mapped) {  // made at its first use: most pairs never need it
         if (int error = gpu.create_buffer(slot.hostPlane[which], planeBytes, Memory::upload))
@@ -187,7 +219,7 @@ int vv_context::shared_chroma(uint64_t *offset, uint32_t *spacing, uint32_t *str
     return 0;
 }
 
-int vv_context::speed_scores(double *out, unsigned frames)
+int vv_context::speed_scores(int, double *out, unsigned frames)
 {
     if (!speed.on)
         return fail(-3, "SpEED is not calculated in this context");
@@ -201,7 +233,7 @@ int vv_context::speed_scores(double *out, unsigned frames)
     return (int)count;
 }
 
-int vv_context::ciede_scores(double *out, unsigned frames)
+int vv_context::ciede_scores(int, double *out, unsigned frames)
 {
     if (!ciede.on)
         return fail(-3, "CIEDE2000 is not calculated in this context");
@@ -211,7 +243,7 @@ int vv_context::ciede_scores(double *out, unsigned frames)
     return (int)records.size();
 }
 
-int vv_context::ms_ssim_scores(double *out, unsigned frames, int plane)
+int vv_context::ms_ssim_scores(int plane, double *out, unsigned frames)
 {
     if (plane < 0 || plane >= msSsim.planes)
         return fail(-3, "MS-SSIM of this plane is not calculated in this context");
@@ -315,4 +347,21 @@ int vv_context::read_buffer(int which, void *out, uint64_t bytes)
 int vv_context::features_v1(double *out, unsigned frames)
 {
     return vmafV1.features(records, (unsigned)w, (unsigned)h, out, frames);
+}
+
+int vv_context::vmaf_features(int plane, unsigned index, double *out)
+{
+    if (plane < 0 || plane > 2 || !(vmafPlanes.mask & (1u << plane)))
+        return fail(-3, "VMAF of this plane is not calculated in this context (vv_v1_vmaf)");
+    const VmafPlanes::Plane &p = vmafPlanes.planes[plane];
+    return VmafFeatures::features(p.records, index, (unsigned)p.w, (unsigned)p.h, out);
+}
+
+int vv_context::vmaf_scores(int plane, double *out, unsigned frames)
+{
+    const VmafPlanes::Plane &p = vmafPlanes.planes[plane];
+    const unsigned n = (unsigned)std::min<size_t>(frames, p.records.size());
+    for (unsigned i = 0; i < n; ++i)
+        VmafFeatures::features(p.records, i, (unsigned)p.w, (unsigned)p.h, out + (size_t)i * kFeatures);
+    return (int)p.records.size();
 }
