@@ -87,7 +87,18 @@ struct Params {
 // loop over the pixels was kept a loop (below): 1.405 -> 1.293.
 // Rows share no vertical work; a wider tile computes fewer columns beyond its
 // pixels (16 of 176 here).
+// WIDE, for Apple's GPUs: one row of 480, a column's four words read and
+// written as one vector instead of one by one, and vertical adding a tap
+// pair's products before it splits them. M1 Pro, 4K 10-bit, scale 0: 8.40 ms,
+// 7.44 with the vector, 6.62 as one row of 480, 5.98 with the products added.
+#ifndef WIDE
+#define WIDE 0
+#endif
+#if WIDE
+#define TW 480
+#else
 #define TW 160
+#endif
 #ifndef TH
 #define TH 1
 #endif
@@ -100,9 +111,15 @@ struct Params {
 // bits a pixel) as its low and high 16 bits. 512 pixels' worth of each
 // fits in 32 bits.
 #define VALUES 10
-#define TILE_WORDS (VIF_TMP_WORDS * TH * TCOLS)
-// The vertical pass's results, word by word, row by row.
-groupshared uint gTile[TILE_WORDS];
+// The vertical pass's results, row by row.
+#if WIDE
+groupshared uint4 gTile[TH * TCOLS];
+groupshared uint gNext[TH * TCOLS];  // the fifth word: the next scale's samples
+#define NEXT(at) gNext[at]
+#else
+groupshared uint gTile[VIF_TMP_WORDS * TH * TCOLS];  // word by word
+#define NEXT(at) gTile[4 * plane + (at)]
+#endif
 // The group's sums, each subgroup's added in (the engine uses this shader
 // only where the GPU has subgroup arithmetic). Integer sums: the same in
 // any order.
@@ -194,6 +211,12 @@ void vertical(int x, int y, uint at)
         for (int k = 0; k < 3; ++k) {
 #if SMALL
             lo[k] += coefficient * (pa[k] + pb[k]);
+#elif WIDE
+            // The sum of the two products, 33 bits: its carry goes to hi.
+            // hi 2^16 + lo is the same as below.
+            const uint both = pa[k] + pb[k];
+            hi[k] += coefficient * ((both >> 16) + (both < pa[k] ? 65536u : 0u));
+            lo[k] += coefficient * (both & 0xFFFFu);
 #else
             hi[k] += coefficient * ((pa[k] >> 16) + (pb[k] >> 16));
             lo[k] += coefficient * ((pa[k] & 0xFFFFu) + (pb[k] & 0xFFFFu));
@@ -208,18 +231,27 @@ void vertical(int x, int y, uint at)
 #endif
     }
     const uint plane = TH * TCOLS;
-    gTile[at] = (((mu1 + kAddVP) >> kShiftVP) & 0xFFFFu) | ((((mu2 + kAddVP) >> kShiftVP) & 0xFFFFu) << 16);
+#if WIDE
+    uint4 results;
+#define WORD(k) results[k]
+#else
+#define WORD(k) gTile[(k) * plane + at]
+#endif
+    WORD(0) = (((mu1 + kAddVP) >> kShiftVP) & 0xFFFFu) | ((((mu2 + kAddVP) >> kShiftVP) & 0xFFFFu) << 16);
     for (int k = 0; k < 3; ++k) {
 #if SMALL
-        gTile[(k + 1) * plane + at] = lo[k];
+        WORD(k + 1) = lo[k];
 #else
-        gTile[(k + 1) * plane + at] = (hi[k] << (16 - kShiftSq)) + ((lo[k] + kAddSq) >> kShiftSq);
+        WORD(k + 1) = (hi[k] << (16 - kShiftSq)) + ((lo[k] + kAddSq) >> kShiftSq);
 #endif
     }
+#if WIDE
+    gTile[at] = results;
+#endif
 #if FW_RD > 0
     if (nextRow)
-        gTile[4 * plane + at] = (((refRdSum + kAddVP) >> kShiftVP) & 0xFFFFu)
-                                | ((((disRdSum + kAddVP) >> kShiftVP) & 0xFFFFu) << 16);
+        NEXT(at) = (((refRdSum + kAddVP) >> kShiftVP) & 0xFFFFu)
+                   | ((((disRdSum + kAddVP) >> kShiftVP) & 0xFFFFu) << 16);
 #endif
 }
 
@@ -250,6 +282,10 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         const int y = y0 + row;
         if (y >= kH)
             continue;
+#if WIDE
+        if (x0 + column >= kW + FW - 1)  // no pixel's: most of a narrow picture's last tile
+            continue;
+#endif
         int x = abs(x0 - FW / 2 + column);
         if (x >= kW)
             x = 2 * kW - x - 2;
@@ -261,7 +297,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     for (int i = 0; i < VALUES; ++i)
         totals[i] = 0;
     const uint plane = TH * TCOLS;
-    // Kept a loop: unrolled, its two turns are two copies of statistics()'s
+    // Kept a loop: unrolled, each of its turns is a copy of statistics()'s
     // long code, and the GPU's instruction cache takes the cost (Core Ultra 9
     // 285K's iGPU, scale 1 at two rows a tile, 4K: 1.88 ms against 1.29).
     [loop]
@@ -279,10 +315,18 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
             const uint a = base + uint(fj), b = base + uint(FW - 1 - fj);
             const uint coefficient = kVifFilter[SCALE][fj];
             const bool pair = fj < FW / 2;
+#if WIDE
+            const uint4 wordsA = gTile[a], wordsB = pair ? gTile[b] : uint4(0, 0, 0, 0);
+            uint meansA = wordsA.x, meansB = wordsB.x;
+            uint refSqA = wordsA.y, refSqB = wordsB.y;
+            uint disSqA = wordsA.z, disSqB = wordsB.z;
+            uint refDisA = wordsA.w, refDisB = wordsB.w;
+#else
             uint meansA = gTile[a], meansB = pair ? gTile[b] : 0u;
             uint refSqA = gTile[plane + a], refSqB = pair ? gTile[plane + b] : 0u;
             uint disSqA = gTile[2 * plane + a], disSqB = pair ? gTile[2 * plane + b] : 0u;
             uint refDisA = gTile[3 * plane + a], refDisB = pair ? gTile[3 * plane + b] : 0u;
+#endif
             mu1 += coefficient * ((meansA & 0xFFFFu) + (meansB & 0xFFFFu));
             mu2 += coefficient * ((meansA >> 16) + (meansB >> 16));
             refSqHigh += coefficient * ((refSqA >> 16) + (refSqB >> 16));
@@ -306,8 +350,8 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
             totals[i + 1] += sums[i];
     }
 #if FW_RD > 0
-    // The next scale's samples: even pixels of even rows, a thread each (all
-    // of a subgroup's lanes busy, where in the loop above half would wait).
+    // The next scale's samples: even pixels of even rows, a thread each (a
+    // subgroup's lanes busy, where in the loop above half would wait).
     for (uint o = local; o < uint(TW / 2 * TH); o += THREADS) {
         const int row = int(o / uint(TW / 2)), px = 2 * int(o % uint(TW / 2));
         const int x = x0 + px, y = y0 + row;
@@ -319,7 +363,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
             const uint a = base + uint(fj), b = base + uint(FW - 1 - fj);
             const bool pair = fj < FW / 2;
             const uint next = kVifFilter[SCALE + 1][fj - OFF];
-            const uint samplesA = gTile[4 * plane + a], samplesB = pair ? gTile[4 * plane + b] : 0u;
+            const uint samplesA = NEXT(a), samplesB = pair ? NEXT(b) : 0u;
             refRdSum += next * ((samplesA & 0xFFFFu) + (samplesB & 0xFFFFu));
             disRdSum += next * ((samplesA >> 16) + (samplesB >> 16));
         }

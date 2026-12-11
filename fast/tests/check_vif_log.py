@@ -8,9 +8,9 @@ the 3 ulp Vulkan requires (0.0059 here) is within 0.0069 of CUDA's: less than FA
 1/64, from halfway between two integers.
 
 With --gpu DEVICE, also the GPU's: VMAF_FAST_DIST names a build made for it -- vif_fused_0_8,
-_0_16 and _0_16s built with LOG_VERIFY=73 as well (sums VMAF v0.6.1 leaves alone: CAMBI's).
-Each VIF scale 0 pass then compares the fast log with the table for every entry (one thread) and
-for every pixel's logs, and sums 73 and 74 count the disagreements and the fast logs.
+_0_16 and _0_16s (on Apple's GPUs _0_8w and _0_16w) built with LOG_VERIFY=73 as well (sums VMAF v0.6.1
+leaves alone: CAMBI's). Each VIF scale 0 pass then compares the fast log with the table for every entry
+(one thread) and for every pixel's logs, and sums 73 and 74 count the disagreements and the fast logs.
     check_vif_log.py [--gpu DEVICE]"""
 import argparse
 import math

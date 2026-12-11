@@ -65,6 +65,12 @@ $shaders = [ordered]@{
     'vif_fused_1'       = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=1', 'FW=9', 'FW_RD=5', 'TH=2'
     'vif_fused_2'       = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=2', 'FW=5', 'FW_RD=3', 'TH=2'
     'vif_fused_3'       = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=3', 'FW=3', 'FW_RD=0', 'TH=2'
+    # For Apple's GPUs: a wider tile (scale 0 with 8- and 16-bit samples read as such only).
+    'vif_fused_0_8w'    = 'vif_fused', 'SRC_PICTURE=1', 'BPC16=0', 'SCALE=0', 'FW=17', 'FW_RD=9', 'WIDE=1', 'SAMPLES8=1', 'FAST_LOG=1'
+    'vif_fused_0_16w'   = 'vif_fused', 'SRC_PICTURE=1', 'BPC16=1', 'SCALE=0', 'FW=17', 'FW_RD=9', 'WIDE=1', 'SAMPLES16=1', 'FAST_LOG=1'
+    'vif_fused_1w'      = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=1', 'FW=9', 'FW_RD=5', 'WIDE=1'
+    'vif_fused_2w'      = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=2', 'FW=5', 'FW_RD=3', 'WIDE=1'
+    'vif_fused_3w'      = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=3', 'FW=3', 'FW_RD=0', 'WIDE=1'
     'adm_dcm_0'         = 'adm_dcm', 'SCALE0=1'
     'adm_dcm'           = 'adm_dcm', 'SCALE0=0'
     'adm_rows'          = 'adm_rows', 'ROWS=1'

@@ -16,8 +16,9 @@ and a case that calls a function an older base does not have; the last line coun
     python fast/tests/ab_vmaf_vulkan.py --base DIST --new DIST [--device NAME] [--only REGEX] [--list] [--base-older]
 
 --base-older: the base is an engine before CIEDE2000's fix at odd sizes; what differs for that (meant) is said to be
-expected and counted apart, not as a failure. The profile's cases print CAMBI's shaders: on Apple's GPUs they must be
-the lanes forms (cambi_front_lanes_*, cambi_cvalues_lanes_*), as a silent fall back to the others gives the same scores.
+expected and counted apart, not as a failure. Apple's GPUs have VIF and CAMBI shaders of their own (vif_fused_*w,
+cambi_front_lanes_*, cambi_cvalues_lanes_*): the cases that list the shaders fail where an Apple GPU ran the others' or
+another GPU ran Apple's, as the scores are the same.
 """
 import argparse
 import ctypes
@@ -72,6 +73,10 @@ CASES = [
     case("v0_320x192_8", w=320, h=192, read_buffers=True),
     case("v0_641x361_10", bits=10),
     case("v0_1080p_8", w=1920, h=1080, frames=5),
+    # (VIF's tiles, 160 or 480 pixels wide: a picture narrower than one, and a last tile of 1 or 2 pixels)
+    case("v0_33x35_8", w=33, h=35),
+    case("v0_481x271_16", w=481, h=271, bits=16),
+    case("v0_962x540_12", w=962, h=540, bits=12),
     case("v0_4k_10", w=3840, h=2160, bits=10, frames=4),
     case("v0_staging_10", bits=10, route="staging"),
     case("v0_step2", step=2),
@@ -660,7 +665,9 @@ def evidence(lib, device, c):
 def run_build(dist, names, out, device_name):
     lib = load(dist)
     device = device_index(lib, device_name)
-    results = {}
+    name = ctypes.create_string_buffer(256)
+    lib.vv_device(device, name, 256, None, None, None)
+    results = {"device": np.array(name.value.decode())}
     for c in CASES:
         if c["name"] not in names:
             continue
@@ -767,10 +774,18 @@ def matches(c, base, new, key):
 def expected(c, base, new, key):
     """Whether a result that differs is meant to, from an engine before 2026-12-10's (--base-older): CIEDE2000 at an odd
     width or height (libvmaf's since then: its score, and its slot of the raw sums), the shaders' names in the
-    profile, and buffer 0 (ADM's decoupled image then, contrast masking's row sums since)."""
+    profile, buffer 0 (ADM's decoupled image then, contrast masking's row sums since), and in the knobs' evidence the
+    names of VIF's tile for Apple's GPUs (wrong_forms: where they may run)."""
     if key.endswith(("/profile", "/buffer_0")):
         return True
-    if not c["ciede"] or (c["w"] | c["h"]) % 2 == 0 or key not in base or key not in new:
+    if key not in base or key not in new:
+        return False
+    if key.endswith("/evidence"):
+        names = "\n".join(new[key].tolist())
+        names = re.sub(r"(vif_fused_0_\d+)w ", r"\1s ", names)
+        names = re.sub(r"(vif_fused_[123])w ", r"\1 ", names)
+        return sorted(names.split("\n")) == sorted(base[key].tolist())
+    if not c["ciede"] or (c["w"] | c["h"]) % 2 == 0:
         return False
     if key.endswith("/sums"):
         sums = base[key].copy()
@@ -779,9 +794,14 @@ def expected(c, base, new, key):
     return key.endswith("/ciede")
 
 
-def cambi_shaders(profile):
-    """CAMBI's first pass and c-values passes in a profile: which of their forms the GPU runs."""
-    return sorted({line.split()[1] for line in profile if re.match(r"gpu cambi_(front|cvalues)", line)})
+def wrong_forms(c, results):
+    """The shaders a case lists that are not for its GPU: on Apple's the forms the others run, on the others Apple's."""
+    apples = r"vif_fused_\w+w$|cambi_(front|cvalues)_lanes"
+    others = r"vif_fused_(0_\d+s|[123])$|cambi_(front|cvalues)(?!_lanes)"
+    wrong = others if "Apple" in str(results["device"]) else apples
+    names = [line.split()[1] for key in (f"{c['name']}/profile", f"{c['name']}/evidence") if key in results
+             for line in results[key].tolist()]
+    return [name for name in names if re.match(wrong, name)]
 
 
 def check(c, results):
@@ -883,20 +903,20 @@ def main():
                 wanted = [k for k in different if args.base_older and expected(c, base, new, prefix + k)]
                 different = [k for k in different if k not in wanted]
                 empty = check(c, base) or check(c, new)
+                wrong = wrong_forms(c, new)
                 info = [f"{k[len(prefix) + 5:]} {new[k].tolist()}" for k in keys if "/info_" in k and k in new]
                 values = sum(base[k].size for k in keys if k in base)
                 compared += values
-                failures += bool(different or empty)
+                failures += bool(different or empty or wrong)
                 meant += bool(wanted)
                 status = ("DIFFERENT: " + ", ".join(different) if different else "EMPTY: " + empty if empty else
+                          "NOT THIS GPU'S SHADERS: " + " ".join(wrong) if wrong else
                           "same but, as expected, " + ", ".join(wanted) if wanted else "same")
                 print(f"{c['name']:32} {status} ({values} values)")
                 for line in info:
                     print("    " + line)
-                if c["profile"] and c["cambi"] is not None and prefix + "profile" in new:
-                    print("    CAMBI's shaders: " + " ".join(cambi_shaders(new[prefix + "profile"].tolist())))
                 if c["evidence"]:
-                    print("    shaders: " + " ".join(line.split()[1] for line in base[prefix + "evidence"]))
+                    print("    shaders: " + " ".join(line.split()[1] for line in new[prefix + "evidence"]))
     print(f"{len(chosen)} cases, {compared} values compared, {failures} failing"
           + (f", {meant} with expected differences" if meant else "") + (f", {skipped} skipped" if skipped else ""))
     return 1 if failures else 0
