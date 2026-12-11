@@ -337,6 +337,10 @@ int vv_context::read_buffer(int which, void *out, uint64_t bytes)
     barrier(vk, cb, kCompute | kTransfer, kTransfer);
     VkBufferCopy region = { 0, 0, bytes };
     vk.vkCmdCopyBuffer(cb, source->buffer, readback.buffer.buffer, 1, &region);
+    VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vk.vkCmdPipelineBarrier(cb, kTransfer, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
     vk.vkEndCommandBuffer(cb);
     const VkResult result = gpu.run_now(cb);
     if (result == VK_SUCCESS)
