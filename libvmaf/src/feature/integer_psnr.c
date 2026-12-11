@@ -131,6 +131,8 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     s->sse_line_8 = sse_line_8_c;
     s->sse_line_16 = sse_line_16_c;
 #if ARCH_X86
+    /* Not AVX-512: PSNR waits for the memory, and its rows in AVX-512 took 0 to
+     * 6 % less time at 1080p 8 bit and none less at 4K 10 bit (Zen 4). */
     if (vmaf_get_cpu_flags() & VMAF_X86_CPU_FLAG_AVX2) {
         s->sse_line_8 = psnr_sse_line_8_avx2;
         /* differences of samples of up to 12 bits fit pmaddwd's 16 bits */
