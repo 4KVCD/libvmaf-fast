@@ -5,9 +5,9 @@
 // LICENSE at the root of this repository.
 //
 // ADM's contrast masking sums of a scale, after adm_dcm.slang: each row's sum
-// rounded once, (sum + 2^(shiftInner-1)) >> shiftInner, as adm_cm.slang
-// rounds it, and the rows added up -- a group for each of the two limits'
-// three bands.
+// rounded once, (sum + 2^(shiftInner-1)) >> shiftInner, as
+// adm_cm_reduce_line_kernel (adm_cm.cu) rounds it, and the rows added up -- a
+// group for each of the two limits' three bands.
 #include "common.slang"
 
 struct Params {

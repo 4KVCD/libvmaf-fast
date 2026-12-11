@@ -38,7 +38,6 @@ enum class Memory {
 // What a context asks of the device it makes.
 struct DeviceRequest {
     bool shared = false;        // its frames from a decoder on this GPU (vv_create's flag bit 19)
-    bool nativeDouble = false;  // the GPU's double where it has one (flag bit 0)
     // The knobs (Tuning) of the device's choices: a compute queue without graphics, 16- and 8-bit samples and
     // 64-bit subgroup sums in the shaders where the GPU has them, and VV_PIPELINE_STATS' file.
     bool computeOnlyQueue = true, samples16 = true, samples8 = true, subgroupSum64 = true;
@@ -127,8 +126,6 @@ struct VulkanDevice {
     // Its subgroup sums take 64-bit integers (VK_KHR_shader_subgroup_extended_types): ADM's fused passes and
     // CIEDE2000's use them (passes.cpp's with_sum64). VV_SUBGROUP_SUM64=0 not to.
     bool subgroupSum64 = false;
-    // The shaders' double (request.nativeDouble, where the GPU has it).
-    bool nativeDouble = false;
     // Experiments (VV_PIPELINE_STATS=<file>): the device made to report what the driver's compiler made of each
     // shader, which is appended to the file as its pipeline is made.
     std::string statsFile;

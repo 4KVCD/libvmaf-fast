@@ -87,12 +87,10 @@ vv::Tuning vv::Tuning::read()
         if (const char *text = getenv(name))
             knob = strcmp(text, "0") != 0;
     };
-    on("VV_ADM_FUSED", t.admFused);
     on("VV_DIRECT_FRAMES", t.directFrames);
     on("VV_FRAMES_IN_PLACE", t.framesInPlace);
     on("VV_BAR_FRAMES", t.barFrames);
     on("VV_VIF_FUSED", t.vifFused);
-    on("VV_ADM_BOTH", t.admBoth);
     on("VV_COMPUTE_QUEUE", t.computeOnlyQueue);
     on("VV_SAMPLES16", t.samples16);
     on("VV_SAMPLES8", t.samples8);
@@ -143,7 +141,6 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
                         "motion, no ADM), and neither converts its pictures nor reads a decoder's textures");
     DeviceRequest request;
     request.shared = shared;
-    request.nativeDouble = f.nativeDouble;
     request.computeOnlyQueue = tuning.computeOnlyQueue;
     request.samples16 = tuning.samples16;
     request.samples8 = tuning.samples8;
@@ -328,9 +325,9 @@ void vv_context::choose_routes(const CreateFlags &f, const Tuning &tuning)
     cambi.bytesAlone = gpu.properties.vendorID == 0x8086 || tuning.cambiBytes;
     // vif_fused adds up its group's sums with subgroup arithmetic (Vulkan
     // 1.1's, optional): without it, VIF's two passes.
-    vmaf.choose_routes(tuning, gpu.subgroupSums, f.decoupleVariant, passLimit, v1);
+    vmaf.choose_routes(tuning, gpu.subgroupSums);
     for (VmafPlanes::Plane &plane : vmafPlanes.planes)  // (VMAF on planes: VMAF v0.6.1's, in a VMAF v1 context)
-        plane.vmaf.choose_routes(tuning, gpu.subgroupSums, f.decoupleVariant, passLimit, false);
+        plane.vmaf.choose_routes(tuning, gpu.subgroupSums);
 
     // The pictures from a decoder's textures: VMAF v1 at 8 or 10 bits (NV12,
     // P010), motion against the frame before (not the five-frame window).
@@ -669,8 +666,7 @@ VV_EXPORT int vv_device(int index, char *name, int nameBytes, uint32_t *vendor, 
     return (int)devices.size();
 }
 
-// `flags`: 1 = use the GPU's double where it has one (the scores are the
-// same; see shaders/vif_hori.slang); bits 8-15 = frames in flight (0: 3).
+// `flags`: bits 8-15 = frames in flight (0: 3).
 // Bits 16-18 leave out motion, VIF or ADM, and bits 20-27 all but the first
 // N passes of VIF and ADM, to time the others. Bit 19: the frames come from
 // GPU memory a decoder shares (vv_shared_next, vv_export); with it, bit 2:
@@ -682,8 +678,7 @@ VV_EXPORT int vv_device(int index, char *name, int nameBytes, uint32_t *vendor, 
 // 18, not with the conversion or a decoder's textures): metrics of the chroma
 // alone (VMAF on Cb and Cr, SpEED): the luma has no room on the GPU or in the
 // slots, and is not given: vv_submit, vv_staging and vv_shared_host_plane are
-// refused, and a decoder writes vv_shared_chroma's planes only. Bits 28-30: the scale-0 decouple
-// shader's VARIANT, for the diagnosis.
+// refused, and a decoder writes vv_shared_chroma's planes only.
 // A context made by `init`, or nullptr and its error.
 template <typename Init> static int make_context(vv_context **out, Init init)
 {
@@ -1145,9 +1140,11 @@ VV_EXPORT int vv_sums(vv_context *context, unsigned index, uint64_t *out, int co
 VV_EXPORT const char *vv_device_name(vv_context *context) { return context->device_name(); }
 
 // A device buffer's first `bytes` bytes, after vv_flush; for tests. `which`:
-// 0 admR, 1 admA, 2 admF, 3 bandsRef[0], 4 bandsDis[0], 5 bandsRef[1], 6 bandsDis[1], 7 vifTmp,
-// 8 the division table, 9 the logarithm table (two entries a word), 10 admRB, 11 admAB, 12 admFB (VMAF NEG's, BOTH),
-// 13 bandsARef[0], 14 bandsADis[0], 15 bandsARef[1], 16 bandsADis[1]. 3-6 hold h, v, d (adm_hvd).
+// 0-2 admRows[0] to [2] and 10 admRows[3] (contrast masking's row sums, adm_dcm.slang's rowSums: cleared as a scored
+// frame starts, so undefined before the first one, and always in a VMAF v1 context, which does not use them),
+// 3 bandsRef[0], 4 bandsDis[0], 5 bandsRef[1], 6 bandsDis[1], 7 vifTmp, 8 the division table, 9 the logarithm table
+// (two entries a word), 11 and 12 none, 13 bandsARef[0], 14 bandsADis[0], 15 bandsARef[1], 16 bandsADis[1]. 3-6 hold
+// h, v, d (adm_hvd).
 // 17-21: CAMBI's c-values of scale 0-4 (the last frame's, float bits), with vv_v1_cambi.
 VV_EXPORT int vv_read_buffer(vv_context *context, int which, void *out, uint64_t bytes)
 {

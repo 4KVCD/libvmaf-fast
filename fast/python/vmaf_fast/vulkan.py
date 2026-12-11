@@ -62,7 +62,6 @@ class VulkanDevice:
     kind: int
     #: Has what the shaders need (64-bit integers).
     usable: bool
-    has_double: bool
 
 
 _library: ctypes.CDLL | None = None
@@ -112,7 +111,7 @@ def devices() -> list[VulkanDevice]:
     for index in range(count):
         lib.vv_device(index, name, len(name), ctypes.byref(vendor), ctypes.byref(kind), ctypes.byref(flags))
         found.append(VulkanDevice(index, name.value.decode(errors="replace"), vendor.value, kind.value,
-                                  bool(flags.value & 1), bool(flags.value & 2)))
+                                  bool(flags.value & 1)))
     return found
 
 
@@ -202,8 +201,7 @@ class VulkanScorer:
     memory instead (add_shared), from the decoder `shared` is."""
 
     def __init__(self, width: int, height: int, bit_depth: int, models: dict[str, str], n_subsample: int = 1,
-                 device: int | None = None, native_double: bool = False, in_flight: int = 3, skip: int = 0, pass_limit: int = 0,
-                 decouple_variant: int = 0, shared=None):
+                 device: int | None = None, in_flight: int = 3, skip: int = 0, pass_limit: int = 0, shared=None):
         self._shared: SharedLumas | None = None
         self._lib = lib = _load()
         self._vmaf = vmaf_cuda._load()
@@ -216,8 +214,7 @@ class VulkanScorer:
             if chosen is None:
                 raise VmafVulkanError("no GPU that Vulkan can calculate VMAF on")
             device = chosen.index
-        flags = ((1 if native_double else 0) | (max(1, min(16, in_flight)) << 8) | ((skip & 7) << 16)
-                 | ((pass_limit & 0xFF) << 20) | ((decouple_variant & 7) << 28))
+        flags = (max(1, min(16, in_flight)) << 8) | ((skip & 7) << 16) | ((pass_limit & 0xFF) << 20)
         if shared is not None:
             flags |= SHARED_FLAG
         _check(lib, lib.vv_create(ctypes.byref(self._context), device, width, height, bit_depth, flags),

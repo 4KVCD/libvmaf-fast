@@ -3,7 +3,7 @@ with libvmaf's CUDA ones (vmaf_fast.libvmaf) on the same frames, frame
 by frame and bit by bit, and times both.
 
     python fast/tests/compare_vmaf_vulkan.py REFERENCE DISTORTED [--frames 48]
-        [--start 60] [--size 1920x1080] [--bits 8] [--device 0] [--native]
+        [--start 60] [--size 1920x1080] [--bits 8] [--device 0]
     python fast/tests/compare_vmaf_vulkan.py --synthetic 640x360 [--bits 10]
     python fast/tests/compare_vmaf_vulkan.py --matrix [--device 1]
 
@@ -147,8 +147,8 @@ def cuda_run(width, height, bits, reference, distorted, step):
         scorer.close()
 
 
-def vulkan_run(width, height, bits, reference, distorted, step, device, native):
-    scorer = vmaf_vulkan.VulkanScorer(width, height, bits, MODELS, step, device=device, native_double=native)
+def vulkan_run(width, height, bits, reference, distorted, step, device):
+    scorer = vmaf_vulkan.VulkanScorer(width, height, bits, MODELS, step, device=device)
     try:
         started = time.perf_counter()
         for ref, dis in zip(reference, distorted, strict=True):
@@ -161,11 +161,11 @@ def vulkan_run(width, height, bits, reference, distorted, step, device, native):
         scorer.close()
 
 
-def compare(label, width, height, bits, reference, distorted, step=1, device=None, native=False) -> bool:
+def compare(label, width, height, bits, reference, distorted, step=1, device=None) -> bool:
     count = min(len(reference), len(distorted))
     reference, distorted = reference[:count], distorted[:count]
     c_frames, c_rows, c_scores, c_time = cuda_run(width, height, bits, reference, distorted, step)
-    v_frames, v_rows, v_scores, v_time = vulkan_run(width, height, bits, reference, distorted, step, device, native)
+    v_frames, v_rows, v_scores, v_time = vulkan_run(width, height, bits, reference, distorted, step, device)
     identical = np.array_equal(c_frames, v_frames)
     lines = []
     for name, column in sorted(FEATURES.items(), key=lambda item: item[1]):
@@ -224,7 +224,6 @@ def main() -> int:
     parser.add_argument("--bits", type=int, default=8)
     parser.add_argument("--step", type=int, default=1)
     parser.add_argument("--device", type=int)
-    parser.add_argument("--native", action="store_true", help="use the GPU's double")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--matrix", action="store_true")
     arguments = parser.parse_args()
@@ -242,8 +241,7 @@ def main() -> int:
         distorted, _, _ = decode(arguments.distorted, arguments.start, arguments.frames, (width, height),
                                    arguments.bits)
         label = Path(arguments.distorted).name
-    same = compare(label, width, height, arguments.bits, reference, distorted, arguments.step, arguments.device,
-                   arguments.native)
+    same = compare(label, width, height, arguments.bits, reference, distorted, arguments.step, arguments.device)
     return 0 if same else 1
 
 

@@ -74,12 +74,10 @@ CASES = [
     case("v0_1080p_8", w=1920, h=1080, frames=5),
     case("v0_4k_10", w=3840, h=2160, bits=10, frames=4),
     case("v0_staging_10", bits=10, route="staging"),
-    case("v0_native_double", flags=1),
     case("v0_step2", step=2),
     case("v0_step5", step=5, frames=11),
     *[case(f"v0_skip_{bit}", flags=1 << bit) for bit in (16, 17, 18)],
     case("v0_pass_limit_5", flags=5 << 20),
-    *[case(f"v0_decouple_variant_{v}", w=320, h=192, flags=v << 28) for v in range(1, 8)],
     case("v0_slots_5", flags=5 << 8, frames=9),
     case("v0_shared_10", bits=10, route="shared", flags=SHARED),
     case("v0_shared_host_plane", route="host_plane", flags=SHARED),
@@ -181,8 +179,8 @@ CASES = [
     case("fail_cambi_sample", v1=True, bits=10, frames=3, flags=ALONE, cambi=0, expect_fail=True),
 ]
 # Each knob off, the cases of a knob in a process of their own (the environment the DLL was loaded with)
-for knob in ("VV_VIF_FUSED", "VV_ADM_FUSED", "VV_ADM_BOTH", "VV_SAMPLES16", "VV_SAMPLES8", "VV_DIRECT_FRAMES",
-             "VV_BAR_FRAMES", "VV_COMPUTE_QUEUE", "VV_SUBGROUP_SUM64"):
+for knob in ("VV_VIF_FUSED", "VV_SAMPLES16", "VV_SAMPLES8", "VV_DIRECT_FRAMES", "VV_BAR_FRAMES", "VV_COMPUTE_QUEUE",
+             "VV_SUBGROUP_SUM64"):
     CASES.append(case(f"knob_{knob}_0", bits=10, env={knob: "0"}, evidence=True))
     CASES.append(case(f"knob_{knob}_0_v1", v1=True, cambi=0, speed=True, env={knob: "0"},
                       ciede=knob == "VV_SUBGROUP_SUM64"))
@@ -768,9 +766,9 @@ def matches(c, base, new, key):
 
 def expected(c, base, new, key):
     """Whether a result that differs is meant to, from an engine before 2026-12-10's (--base-older): CIEDE2000 at an odd
-    width or height (libvmaf's since then: its score, and its slot of the raw sums), and the shaders' names in the
-    profile."""
-    if key.endswith("/profile"):
+    width or height (libvmaf's since then: its score, and its slot of the raw sums), the shaders' names in the
+    profile, and buffer 0 (ADM's decoupled image then, contrast masking's row sums since)."""
+    if key.endswith(("/profile", "/buffer_0")):
         return True
     if not c["ciede"] or (c["w"] | c["h"]) % 2 == 0 or key not in base or key not in new:
         return False

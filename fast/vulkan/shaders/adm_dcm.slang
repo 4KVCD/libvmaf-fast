@@ -4,21 +4,27 @@
 // (https://opensource.org/licenses/BSDplusPatent); see
 // LICENSE at the root of this repository.
 //
-// ADM's decouple and contrast masking of both gain limits (VMAF's and VMAF
-// NEG's) in one pass: adm_decouple.slang's BOTH (VARIANT 0) and adm_cm.slang
-// for a tile of TX x TY of contrast masking's positions. Contrast masking
-// reads a position's restored and csfA images and the csfF image of its 3 x 3
-// neighbourhood, all within the decouple step's region: a group decouples
-// its tile and the positions around it, keeps their csfF in group memory and
-// its own positions' restored and csfA in registers, and masks. The six
-// images are never written to memory or read back: on an integrated GPU,
-// which shares the memory's bandwidth with everything else, most of the two
-// passes' time.
+// ADM's decouple, contrast sensitivity and contrast masking of both gain
+// limits (VMAF's and VMAF NEG's) in one pass, for a tile of TX x TY of
+// contrast masking's positions: at scale 0 the CUDA code's
+// adm_decouple_kernel, adm_csf_kernel and adm_cm_line_kernel, at the others
+// adm_decouple_s123_kernel, i4_adm_csf_kernel and i4_adm_cm_line_kernel
+// (adm_decouple.cu, adm_csf.cu, adm_cm.cu). The gain limits are integers
+// here; the CUDA code multiplies by them as doubles and converts back,
+// saturating.
 //
-// Contrast masking rounds each row's sum once (adm_cm.slang: a group a row).
+// Contrast masking reads a position's restored and csfA images and the csfF
+// image of its 3 x 3 neighbourhood, all within the decouple step's region: a
+// group decouples its tile and the positions around it, keeps their csfF in
+// group memory and its own positions' restored and csfA in registers, and
+// masks. The six images the CUDA code keeps in memory between its kernels are
+// never written or read back: on an integrated GPU, which shares the memory's
+// bandwidth with everything else, that was most of the time.
+//
+// Contrast masking rounds each row's sum once (adm_cm_reduce_line_kernel).
 // Here a row's positions are in several tiles: each tile adds its part of
 // each row's sums to rowSums (64-bit, exact in any order) and adm_rows.slang
-// rounds the rows and adds them up. The integers are the two shaders'.
+// rounds the rows and adds them up. The integers are the CUDA kernels'.
 import glsl;  // umulExtended, imulExtended
 #include "common.slang"
 
@@ -26,7 +32,7 @@ struct Params {
     int w, h;                       // the band images' size
     int inStride;                   // positions per band row
     int startRow, endRow, startCol, endCol;  // contrast masking's region
-    uint rfactor0, rfactor1, rfactor2;
+    uint rfactor0, rfactor1, rfactor2;  // scalars: Intel's driver reads an array here as zeros
     int shiftCub0, shiftCub1, shiftCub2;
     uint rowSlot;                   // this scale's first row sum (words / 2) in rowSums
 };
@@ -176,8 +182,10 @@ groupshared uint gF[HX * HY * F_WORDS];
 groupshared uint gRows[TY * 12 * ROW_COPIES];
 #endif
 
-// adm_decouple.slang's main (BOTH, VARIANT 0) for the position at `from`:
-// both limits' restored, csfA and csfF of its three bands.
+// The decouple step and the contrast sensitivity filter for the position at
+// `from`: both limits' restored, csfA and csfF of its three bands. The two
+// differ only in the gain limit, which changes nothing but where the vectors
+// are within one degree (aligned).
 void decouple(int from, out int restored[LIMITS][3], out int csfA[LIMITS][3], out int csfF[LIMITS][3])
 {
     int o[3], t[3];
@@ -195,6 +203,13 @@ void decouple(int from, out int restored[LIMITS][3], out int csfA[LIMITS][3], ou
     const uint rfactor[3] = RFACTORS;
     for (int b = 0; b < 3; ++b) {
 #if SCALE0
+        // k = clamp((quotient * t + 16384) >> 15, 0, 32768) and
+        // rest = ((k * o + 16384) >> 15) * limit, in 32-bit steps, which give
+        // what the CUDA kernel's 64-bit expressions give. With
+        // quotient = high * 2^15 + low, low in 0..32767:
+        //   (quotient * t + 16384) >> 15 = high * t + ((low * t + 16384) >> 15)
+        // exactly, and neither term passes 2^30: the bands are 16-bit here.
+        // rest is at most 32768 * 100, so nothing saturates.
         int k = 32768;
         int quotient = reciprocal(o[b]);
         if (o[b] != 0)
@@ -333,7 +348,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // adm_cm.slang's masking of the thread's position, both limits.
+    // Contrast masking of the thread's position, both limits.
     int64_t sums[LIMITS][3] = { { 0, 0, 0 }, { 0, 0, 0 } };
     if (i < P_endRow && j < P_endCol) {
         const int rows[3] = { min(abs(i - 1), P_h - 1), i, min(i + 1, P_h - 1) };

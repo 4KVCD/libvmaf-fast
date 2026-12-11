@@ -84,13 +84,6 @@ uint best16(uint64_t v, out int x)
 // g = gm * 2^ge, gm in [2^52, 2^53). sigma12 > 0, sigma1_sq >= 2^17.
 void gain(int sigma12, int sigma1, out uint64_t gm, out int ge)
 {
-#if NATIVE_F64
-    double g = double(sigma12) / (double(uint(sigma1)) + asdouble(pc.epsLo, pc.epsHi));
-    uint lo, hi;
-    asuint(g, lo, hi);
-    gm = (uint64_t(hi & 0xFFFFFu) << 32) | uint64_t(lo) | (1ull << 52);
-    ge = int((hi >> 20) & 0x7FFu) - 1075;
-#else
     // The divisor: sigma1_sq + eps, eps = 0x1B7CDFD9D7BDBB * 2^-70, rounded.
     int p = msb32(uint(sigma1));
     int r = 18 + p;
@@ -141,7 +134,6 @@ void gain(int sigma12, int sigma1, out uint64_t gm, out int ge)
     }
     gm = quotient;
     ge = e;
-#endif
 }
 
 // max((int32_t)fma(-g, sigma12, sigma2_sq), 0): the exact difference rounded
@@ -197,10 +189,6 @@ int64_t gain_term(uint64_t gm, int ge, int sigma1, uint limit)
 {
     if (above(gm, ge, limit))
         return int64_t(uint64_t(limit) * limit * uint64_t(sigma1));
-#if NATIVE_F64
-    double g = asdouble(uint(gm), (uint(gm >> 32) & 0xFFFFFu) | (uint(ge + 1075) << 20));
-    return int64_t(g * g * double(uint(sigma1)));
-#else
     uint64_t fm, hm;
     int fe, he;
     round53(mul64(gm, gm), fm, fe);
@@ -211,12 +199,7 @@ int64_t gain_term(uint64_t gm, int ge, int sigma1, uint limit)
     if (e <= -64)
         return 0;
     return int64_t(hm >> (-e));
-#endif
 }
-
-#ifndef VIF_FAST
-#define VIF_FAST 1
-#endif
 
 // The fast path to what gain(), residual(), above() and gain_term() give
 // a pixel with sigma12 > 0, sigma2 > 0 and sigma1 >= 2^17: the residual sv
@@ -330,10 +313,8 @@ void statistics(uint mu1, uint mu2, uint xx, uint yy, uint xy, inout int sums[SU
     int sv = sigma2;
     int64_t terms[2] = { 0, 0 };
     bool fast = false;
-#if VIF_FAST && !NATIVE_F64
     if (gained)
         fast = fast_gain(sigma12, sigma1, sigma2, sv, terms);
-#endif
     if (gained && !fast) {
         uint64_t gm = 0;
         int ge = 0;

@@ -53,7 +53,6 @@ int VulkanDevice::select(InstanceApi *instance, int index)
 
 int VulkanDevice::open(const DeviceRequest &request)
 {
-    nativeDouble = request.nativeDouble && features.shaderFloat64;
     uint32_t listedCount = 0;
     api->vkEnumerateDeviceExtensionProperties(physical, nullptr, &listedCount, nullptr);
     std::vector<VkExtensionProperties> listed(listedCount);
@@ -173,7 +172,6 @@ int VulkanDevice::open(const DeviceRequest &request)
     storage16 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
     storage16.storageBuffer16BitAccess = samples16 ? VK_TRUE : VK_FALSE;
     storage16.uniformAndStorageBuffer16BitAccess = samples16 ? VK_TRUE : VK_FALSE;
-    enabled.shaderFloat64 = nativeDouble ? VK_TRUE : VK_FALSE;
     VkPhysicalDevice8BitStorageFeaturesKHR storage8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR };
     VkPhysicalDeviceShaderFloat16Int8FeaturesKHR int8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR };
     if (has(VK_KHR_8BIT_STORAGE_EXTENSION_NAME) && has(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)

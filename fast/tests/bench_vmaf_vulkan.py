@@ -47,7 +47,6 @@ def main() -> int:
     parser.add_argument("--frames", type=int, default=120)
     parser.add_argument("--start", type=float, default=300.0)
     parser.add_argument("--parts", action="store_true")
-    parser.add_argument("--native", action="store_true")
     parser.add_argument("--no-cuda", action="store_true")
     arguments = parser.parse_args()
     width, height = (int(part) for part in arguments.size.split("x"))
@@ -63,7 +62,7 @@ def main() -> int:
 
         def scorer(skip=0, device=device):
             return vmaf_vulkan.VulkanScorer(width, height, arguments.bits, compare.MODELS, device=device.index,
-                                            native_double=arguments.native and device.has_double, skip=skip)
+                                            skip=skip)
 
         line = f"  Vulkan, {device.name}: {timed(scorer(), reference, distorted, arguments.frames):.1f} fps"
         if arguments.parts:

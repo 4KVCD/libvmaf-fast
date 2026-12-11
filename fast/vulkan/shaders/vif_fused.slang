@@ -21,7 +21,7 @@ struct Params {
     uint shiftSq, addSq;
     int rdStride;        // samples per row of the next scale's images
     uint slot;           // this scale's first sum
-    uint epsLo, epsHi;   // the kernel's eps as a double (unused: no NATIVE_F64)
+    uint epsLo, epsHi;   // the kernel's eps as a double (not read: vif_stats.slang's kEps)
 };
 [[vk::push_constant]] Params pc;
 #include "params.slang"
@@ -73,7 +73,6 @@ struct Params {
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint> acc;
 [[vk::binding(5, 0)]] StructuredBuffer<uint> logTable;  // log_generate(32768 + i)
 
-#define NATIVE_F64 0
 #define OFF ((FW - FW_RD) / 2)
 #define SMALL (SRC_PICTURE && !BPC16)
 #define SUMS 9

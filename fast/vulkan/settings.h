@@ -18,7 +18,6 @@ namespace vv {
 // vv_create's flags, decoded (vv_create describes them). Only what the bits say: what a context makes of them (its
 // routes) depends on the GPU too, and is the context's (vv_context::choose_routes).
 struct CreateFlags {
-    bool nativeDouble = false;  // bit 0: the GPU's double where it has one
     bool convert = false;       // bit 1: VMAF v1's pictures are to be converted (vv_v1_convert)
     bool pictures = false;      // bit 2, with shared: VMAF v1's pictures read where a decoder left them
     bool split = false;         // bit 3, with shared: each slot's planes in two buffers
@@ -27,12 +26,10 @@ struct CreateFlags {
     int skip = 0;               // bits 16-18: no motion (1), no VIF (2), no ADM (4)
     bool shared = false;        // bit 19: the frames from GPU memory a decoder shares
     int passLimit = 0;          // bits 20-27: only the first N scored passes (timing tests)
-    int decoupleVariant = 0;    // bits 28-30: adm_decouple_0's VARIANT (diagnosis)
 
     static CreateFlags decode(int flags)
     {
         CreateFlags f;
-        f.nativeDouble = flags & 1;
         f.convert = (flags >> 1) & 1;
         f.pictures = (flags >> 2) & 1;
         f.split = (flags >> 3) & 1;
@@ -41,7 +38,6 @@ struct CreateFlags {
         f.skip = (flags >> 16) & 7;
         f.shared = (flags >> 19) & 1;
         f.passLimit = (flags >> 20) & 0xFF;
-        f.decoupleVariant = (flags >> 28) & 7;
         return f;
     }
     // The frames in flight: as asked, 1 to 16, else 3 (VMAF v1's motion reading the frames in their slots adds a slot
@@ -52,12 +48,10 @@ struct CreateFlags {
 // The VV_* environment knobs, for experiments and comparisons: most turn a route off ("0") to compare it with the
 // other. Read once, when a context is made (Tuning::read); each is applied where its route is chosen.
 struct Tuning {
-    bool admFused = true;          // VV_ADM_FUSED=0: ADM's decouple and masking as separate passes
     bool directFrames = true;      // VV_DIRECT_FRAMES=0: the frames copied into picRef and picDis
     bool framesInPlace = false;    // VV_FRAMES_IN_PLACE=1: VMAF v1 reads them in the CPU's memory on every integrated GPU
     bool barFrames = true;         // VV_BAR_FRAMES=0: the staging buffers in system memory (no Resizable BAR)
     bool vifFused = true;          // VV_VIF_FUSED=0: VIF's two passes
-    bool admBoth = true;           // VV_ADM_BOTH=0: a decouple pass for each gain limit
     bool computeOnlyQueue = true;  // VV_COMPUTE_QUEUE=0: the first queue with compute
     bool samples16 = true;         // VV_SAMPLES16=0: no 16-bit samples in the shaders
     bool samples8 = true;          // VV_SAMPLES8=0: no 8-bit samples in the shaders

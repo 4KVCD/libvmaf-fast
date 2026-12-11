@@ -154,13 +154,17 @@ void vv_context::record_inputs(const Recording &r)
     }
 }
 
-// The sums the passes add to (acc: those of the features on), and VMAF's fused ADM rows, zeroed.
+// The sums the passes add to (acc: those of the features on), and a scored frame's of VMAF's contrast masking by
+// rows (admRows), zeroed.
 void vv_context::clear_sums(const Recording &r)
 {
     r.vk.vkCmdFillBuffer(r.cb, acc.buffer, 0, (VkDeviceSize)vmafPlanes.sums * 8, 0);
-    for (const VmafFeatures *features : { &vmaf, &vmafPlanes.planes[0].vmaf, &vmafPlanes.planes[1].vmaf,
+    if (!r.score)
+        return;
+    // (VMAF v1's context has none of its own, only the planes' it calculates VMAF of)
+    for (const VmafFeatures *features : { v1 ? nullptr : &vmaf, &vmafPlanes.planes[0].vmaf, &vmafPlanes.planes[1].vmaf,
                                           &vmafPlanes.planes[2].vmaf }) {
-        if (features->admFused && r.score && features->admRows[0].buffer)
+        if (features && features->admRows[0].buffer)
             for (const Buffer &rows : features->admRows)
                 r.vk.vkCmdFillBuffer(r.cb, rows.buffer, 0, VK_WHOLE_SIZE, 0);
     }

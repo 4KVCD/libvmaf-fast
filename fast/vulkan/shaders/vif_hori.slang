@@ -18,9 +18,7 @@
 //                                           compiled kernel (DFMA)
 //     g*g*sigma1_sq                         two multiplications
 // Here they are integer arithmetic with the same rounding (round53 for each
-// double operation), or, with NATIVE_F64, the GPU's own division and
-// multiplications; the fused step is integer in both, as a driver may or may
-// not fuse fma().
+// double operation; the fused step's one).
 #include "common.slang"
 #include "vif_filter.slang"
 
@@ -28,7 +26,7 @@ struct Params {
     int w, h;
     int rdStride;      // samples per row of the next scale's images
     uint slot;         // this scale's first sum
-    uint epsLo, epsHi; // the kernel's eps as a double (NATIVE_F64)
+    uint epsLo, epsHi; // the kernel's eps as a double (not read: vif_stats.slang's kEps)
 };
 [[vk::push_constant]] Params pc;
 [[vk::binding(0, 0)]] StructuredBuffer<uint> tmp;

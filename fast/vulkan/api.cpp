@@ -314,12 +314,12 @@ int vv_context::read_buffer(int which, void *out, uint64_t bytes)
     if (int error = ended())
         return error;
     VmafFeatures &m = vmaf;
-    Buffer *all[] = { &m.admR, &m.admA, &m.admF, &bandsRef[0], &bandsDis[0],
+    Buffer *all[] = { &m.admRows[0], &m.admRows[1], &m.admRows[2], &bandsRef[0], &bandsDis[0],
                       &bandsRef[1], &bandsDis[1], &m.vifTmp, &divTable,
-                      &m.logTable, &m.admRB, &m.admAB, &m.admFB,
+                      &m.logTable, &m.admRows[3], nullptr, nullptr,
                       &m.bandsARef[0], &m.bandsADis[0], &m.bandsARef[1], &m.bandsADis[1],
                       &cambi.cambiC[0], &cambi.cambiC[1], &cambi.cambiC[2], &cambi.cambiC[3], &cambi.cambiC[4] };
-    if (which < 0 || which >= (int)(sizeof all / sizeof all[0]) || !all[which]->buffer)
+    if (which < 0 || which >= (int)(sizeof all / sizeof all[0]) || !all[which] || !all[which]->buffer)
         return fail(-3, "no such buffer");
     if (int error = collect(slots[0]))  // slot 0's command buffer: not while its frame is in flight
         return error;

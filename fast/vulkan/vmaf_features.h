@@ -49,34 +49,17 @@ struct VmafFeatures {
     // a word, vif_stats.slang's log_generate).
     Buffer blur[2], vifTmp, rdRef[2], rdDis[2], logTable;
     // ADM's band images a by scale parity (h, v and d are the context's
-    // bandsRef and bandsDis, as common.slang's adm_hvd describes), and the
-    // decoupled images of the separate decouple and masking passes.
-    Buffer bandsARef[2], bandsADis[2], admR, admA, admF;
-    // VMAF NEG's decoupled images, made beside VMAF's by one pass (adm_decouple's
-    // BOTH); VV_ADM_BOTH=0 for a pass each, to compare.
-    Buffer admRB, admAB, admFB;
-    bool admBoth = true;
-    // ADM's decouple and both limits' contrast masking as one pass a scale
-    // (shaders/adm_dcm.slang), each row's masking sums in admRows until
-    // adm_rows.slang rounds them: all but VMAF v1, the decouple variants and
-    // pass-limited (diagnosis) runs. VV_ADM_FUSED=0 for the separate passes.
-    // A buffer a scale: a scale's masking need not wait for the scale
-    // before's rounding.
+    // bandsRef and bandsDis, as common.slang's adm_hvd describes).
+    Buffer bandsARef[2], bandsADis[2];
+    // Each row's sums of contrast masking (shaders/adm_dcm.slang) until
+    // adm_rows.slang rounds them. A buffer a scale: a scale's masking need
+    // not wait for the scale before's rounding.
     Buffer admRows[kScales];
-    bool admFused = true;
     // VIF's two passes as one (vif_fused, where the GPU has subgroup arithmetic); VV_VIF_FUSED=0 for the two, to
     // compare.
     bool vifFused = true;
-    int decoupleVariant = 0;  // adm_decouple_0's VARIANT (shaders/adm_decouple.slang)
-    // The routes above, for VMAF v0.6.1's passes (a VMAF context's, VMAF on planes'): the one place they are chosen.
-    // admFused also off for VMAF v1's context (`v1`), whose ADM is VmafV1Features'.
-    void choose_routes(const Tuning &tuning, bool subgroupSums, int variant, bool passLimit, bool v1)
-    {
-        vifFused = tuning.vifFused && subgroupSums;
-        admBoth = tuning.admBoth;
-        decoupleVariant = variant;
-        admFused = tuning.admFused && admBoth && !v1 && !decoupleVariant && !passLimit;
-    }
+    // The one place it is chosen, for VMAF v0.6.1's passes (a VMAF context's, VMAF on planes').
+    void choose_routes(const Tuning &tuning, bool subgroupSums) { vifFused = tuning.vifFused && subgroupSums; }
 
     // The buffers VMAF's features share with others: the context's (vv_context::vmaf_shared), or a plane's
     // (VmafPlanes). Null: made elsewhere (a plane's acc and tables are the context's), or none (picPrev: VMAF v1's

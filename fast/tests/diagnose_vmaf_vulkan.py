@@ -12,20 +12,12 @@ Scores the probe's frames (vmaf_vulkan.probe_frames) at 8 and 10 bits:
    that goes wrong; its differing 256-word blocks are counted and the first
    of them printed, to look up against the reference where it was made.
    Each pass is named as the engine's profile names it (vv_profile), the
-   shader that ran once more than with one pass less. Stopping part-way,
-   the engine runs ADM's contrast masking as passes of their own
-   (adm_csf_den, adm_decouple, adm_cm): the one shader it otherwise does
-   them in (adm_dcm, with adm_rows) runs in section 1 only, so a fault in it
-   shows there alone.
-3. The scale-0 decouple shader (where a Radeon 780M first differed) as it
-   was until 2026-10 (VARIANT in shaders/adm_decouple.slang): reading the
-   division table at o + 32768 and calculating in 64 bits as the CUDA kernel
-   does -- the sums of that -- and with one step of it written out in place
-   of the result, and the table as the GPU's memory holds it. On the Radeon
-   780M (driver 32.0.21028.21) these differ and the table is right: its
-   driver reads the table as 0 for a negative o. The shader the app uses
-   reads it at |o| + 32768, so they differing there is expected; sections 1
-   and 2 are what must match.
+   shader that ran once more than with one pass less. They are the passes
+   the app runs, here one after the other; side by side they run in section
+   1 only.
+3. ADM's division table as the GPU's memory holds it. (A Radeon 780M's
+   driver read it as 0 at some places though it was right in memory:
+   reciprocal in shaders/adm_decouple_common.slang.)
 
 The reference (fast/tests/vmaf_vulkan_reference.json) is written with
 --write-reference on a GPU that passes the probe. It prints a report to
@@ -52,10 +44,12 @@ BLOCK_WORDS = 256
 WIDTH, HEIGHT = vmaf_vulkan._PROBE_SIZE
 #: vv_read_buffer's buffers: their index and size in bytes for a WIDTH x HEIGHT picture. The
 #: band images hold h, v, d (two words a position at scales 0 and 2, three at 1 and 3) and a
-#: (bandsA*, one word; scale 0's 16-bit, two a word), as common.slang's adm_hvd describes.
+#: (bandsA*, one word; scale 0's 16-bit, two a word), as common.slang's adm_hvd describes;
+#: admRows* contrast masking's six 64-bit sums a row of each scale (adm_dcm.slang's rowSums).
 _W1, _H1 = (WIDTH + 1) // 2, (HEIGHT + 1) // 2
 _W2, _H2 = (_W1 + 1) // 2, (_H1 + 1) // 2
-BUFFERS = {"admR": (0, _W1 * _H1 * 16), "admA": (1, _W1 * _H1 * 16), "admF": (2, _W1 * _H1 * 16),
+BUFFERS = {"admRows0": (0, _H1 * 48), "admRows1": (1, _H2 * 48), "admRows2": (2, (_H2 + 1) // 2 * 48),
+           "admRows3": (10, (_H2 + 3) // 4 * 48),
            "bandsRef0": (3, _W1 * _H1 * 8), "bandsDis0": (4, _W1 * _H1 * 8),
            "bandsRef1": (5, _W2 * _H2 * 12), "bandsDis1": (6, _W2 * _H2 * 12), "vifTmp": (7, WIDTH * HEIGHT * 20),
            "bandsARef0": (13, _W1 * _H1 * 4), "bandsADis0": (14, _W1 * _H1 * 4),
@@ -65,12 +59,6 @@ SUMS = vmaf_vulkan._PROBE_SLOTS
 MAX_PASSES = 64  # more than VMAF v0.6.1 has
 _VIF = ("x", "num_x", "den_log", "num_non_log", "den_non_log", "x2 (limit 100)", "num_log (limit 100)",
         "x2 (limit 1)", "num_log (limit 1)")
-
-
-#: adm_decouple_0's variants: 1 is the 64-bit way to the same result, the
-#: rest show a step of that calculation.
-VARIANTS = {2: "the division table's entry (quotient)", 3: "k", 4: "(quotient * t + 16384) >> 15",
-            5: "quotient * t + 16384, low word", 6: "quotient * t + 16384, high word", 7: "k * o"}
 
 
 def slot_name(slot: int) -> str:
@@ -86,7 +74,7 @@ def slot_name(slot: int) -> str:
 
 def shader_kind(shader: str) -> str:
     """A shader's name without its scale and build ("adm_dwt_0_16a": "adm_dwt")."""
-    return re.sub(r"_(\d|v\d|both).*$", "", shader)
+    return re.sub(r"_\d.*$", "", shader)
 
 
 def added_shader(counts: dict[str, int], before: dict[str, int]) -> str:
@@ -101,7 +89,6 @@ class PassNames:
     def __init__(self) -> None:
         self._before: dict[str, int] = {}
         self._scales: dict[str, int] = {}  # by kind: its last pass's scale
-        self._given: list[str] = []
 
     def add(self, counts: dict[str, int]) -> str:
         """The pass this run has and the one before had not: its shader and scale, "" if it has none more."""
@@ -116,11 +103,7 @@ class PassNames:
             scale = self._scales[kind]
         else:
             scale = self._scales.get("adm_dwt", 0)
-        name = f"{shader}, scale {scale}"
-        if kind == "adm_cm":  # run for each gain limit
-            name += f", gain limit {1 if f'{name}, gain limit 100' in self._given else 100}"
-        self._given.append(name)
-        return name
+        return f"{shader}, scale {scale}"
 
 
 def profile_counts(scorer) -> dict[str, int]:
@@ -152,9 +135,9 @@ def blocks(words: np.ndarray) -> list[str]:
             for start in range(0, len(words), BLOCK_WORDS)]
 
 
-def full_sums(device: int, bits: int, variant: int = 0) -> list[list[int]]:
+def full_sums(device: int, bits: int) -> list[list[int]]:
     reference, distorted = vmaf_vulkan.probe_frames(bits)
-    scorer = vmaf_vulkan.VulkanScorer(WIDTH, HEIGHT, bits, {}, device=device, decouple_variant=variant)
+    scorer = vmaf_vulkan.VulkanScorer(WIDTH, HEIGHT, bits, {}, device=device)
     try:
         for ref, dis in zip(reference, distorted, strict=True):
             scorer.add(ref, dis)
@@ -181,13 +164,11 @@ def table_check(device: int, bits: int) -> str:
     return "right" if not wrong else f"{wrong} of 65536 entries differ"
 
 
-def after_passes(device: int, bits: int, count: int, variant: int = 0,
-                 ) -> tuple[list[int], dict[str, np.ndarray], dict[str, int]]:
+def after_passes(device: int, bits: int, count: int) -> tuple[list[int], dict[str, np.ndarray], dict[str, int]]:
     """The first frame's sums and the working buffers after `count` scored passes, and how many times each shader ran
     (nothing on a GPU whose queue has no timestamps)."""
     reference, distorted = vmaf_vulkan.probe_frames(bits, 1)
-    scorer = vmaf_vulkan.VulkanScorer(WIDTH, HEIGHT, bits, {}, device=device, pass_limit=count,
-                                      decouple_variant=variant)
+    scorer = vmaf_vulkan.VulkanScorer(WIDTH, HEIGHT, bits, {}, device=device, pass_limit=count)
     try:
         scorer._lib.vv_profile.argtypes = [ctypes.c_void_p]
         profiled = scorer._lib.vv_profile(scorer._context) == 0
@@ -198,21 +179,6 @@ def after_passes(device: int, bits: int, count: int, variant: int = 0,
         return sums, buffers, profile_counts(scorer) if profiled else {}
     finally:
         scorer.close()
-
-
-def decouple_pass(device: int, bits: int, variant: int) -> int:
-    """After how many scored passes admR holds the scale-0 decouple shader's result for gain limit 100: its first
-    pass, in a context of this variant (which runs it once for each gain limit). 0 on a GPU that names no passes."""
-    before: dict[str, int] = {}
-    for count in range(1, MAX_PASSES):
-        counts = after_passes(device, bits, count, variant)[2]
-        shader = added_shader(counts, before)
-        if not shader:
-            return 0
-        if shader_kind(shader) == "adm_decouple":
-            return count
-        before = counts
-    return 0
 
 
 def write_reference(device: int) -> None:
@@ -233,15 +199,9 @@ def write_reference(device: int) -> None:
                     changed[name] = {"sha256": digest, "blocks": blocks(words)}
                     previous[name] = digest
             steps.append({"name": name_of_pass, "sums": sums, "buffers": changed})
-        shown = {}
-        decoupled = decouple_pass(device, bits, next(iter(VARIANTS)))
-        if not steps or not decoupled:
+        if not steps:
             sys.exit("this GPU's queue has no timestamps: the reference needs them, for its passes' names")
-        for variant in VARIANTS:
-            words = after_passes(device, bits, decoupled, variant)[1]["admR"]
-            shown[str(variant)] = {"sha256": hashlib.sha256(words.tobytes()).hexdigest(), "blocks": blocks(words)}
-        document[str(bits)] = {"frames": full_sums(device, bits), "passes": steps, "variants": shown,
-                               "variants_after": decoupled}
+        document[str(bits)] = {"frames": full_sums(device, bits), "passes": steps}
     REFERENCE.write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
     print(f"reference written: {REFERENCE} ({REFERENCE.stat().st_size // 1024} KB)")
 
@@ -311,29 +271,9 @@ def diagnose(device: int, name: str) -> bool:
                 break
         all_compared &= passes_compare
         if differing and passes_compare and first_bad is None:
-            print("   => every pass is right on its own: the fault is in what only section 1 runs, ADM's contrast "
-                  "masking in one shader (adm_dcm, adm_rows) or the passes side by side")
-        print("3. the scale-0 decouple shader built other ways")
-        other = full_sums(device, bits, 1)
-        wrong = sum(other[frame][slot] != want["frames"][frame][slot]
-                    for frame in range(len(other)) for slot in range(len(other[frame])))
-        print(f"   the table read at o + 32768, as it was (variant 1): "
-              f"{'ALL SUMS MATCH' if not wrong else f'{wrong} sums differ'}")
-        print(f"   the division table in the GPU's memory: {table_check(device, bits)}")
-        decoupled = decouple_pass(device, bits, next(iter(VARIANTS))) or want["variants_after"]
-        for variant, what in VARIANTS.items():
-            words = after_passes(device, bits, decoupled, variant)[1]["admR"]
-            entry = want["variants"][str(variant)]
-            if hashlib.sha256(words.tobytes()).hexdigest() == entry["sha256"]:
-                print(f"   variant {variant}, {what}: same")
-                continue
-            mine = blocks(words)
-            bad = [index for index in range(len(mine)) if mine[index] != entry["blocks"][index]]
-            start = bad[0] * BLOCK_WORDS
-            print(f"   variant {variant}, {what}: DIFFERENT in {len(bad)} of {len(mine)} blocks; "
-                  f"words {start}..{start + BLOCK_WORDS - 1} as this GPU wrote them (hex):")
-            for row in range(0, BLOCK_WORDS, 16):
-                print("        " + " ".join(f"{int(word):08x}" for word in words[start + row:start + row + 16]))
+            print("   => every pass is right on its own: the fault is in what only section 1 does, the passes side by "
+                  "side")
+        print(f"3. the division table in the GPU's memory: {table_check(device, bits)}")
     print("RESULT: " + ("this GPU differs: see above" if not all_same
                         else "every sum and buffer is the reference's" if all_compared
                         else "every sum is the reference's; the passes were not compared"))

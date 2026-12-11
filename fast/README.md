@@ -93,8 +93,8 @@ python fast\tests\check_validation.py --dist DIST --layer FOLDER [--spirv-val EX
 - `compare_vmaf_v1.py --matrix`: VMAF v1 with the GPU against libvmaf on the
   CPU, 73 cases, on any GPU.
 - `diagnose_vmaf_vulkan.py`: on a GPU whose self-test fails, finds the first
-  pass whose sums differ from the reference (`vmaf_vulkan_reference.json`) and,
-  for ADM's scale-0 decouple, which step.
+  pass whose sums or buffers differ from the reference
+  (`vmaf_vulkan_reference.json`).
 - Each prints IDENTICAL per case; `--matrix` ends with ALL IDENTICAL or SOME
   DIFFER. Run all three on every GPU (`--device`, Vulkan's GPU number, which
   the scripts list) after any change to the engine.
