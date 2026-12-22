@@ -267,6 +267,21 @@ static void decimate_row_simd(const SsimWorkspace *ws, int wide, float *out)
     int inside_hi = (ws->w + uc - scale) / scale + 1;
     if (inside_hi > sw) inside_hi = sw;
     if (inside_hi < inside_lo) inside_hi = inside_lo;
+#if ARCH_X86
+    if (wide && ws->bpc <= 12 && (scale == 4 || scale == 8) && inside_hi >= 9) {
+        ssim_boxes_avx2_16(ws->rows16, scale, inside_hi, (float)ws->unit, out);
+        /* No column buffer on this path. Sum mirrored boxes directly. */
+        for (int x = 0; x < sw; x = x ? x + 1 : inside_hi) {
+            const int *c = ws->columns + x * scale;
+            uint32_t sum = 0;
+            for (int v = 0; v < scale; ++v)
+                for (int u = 0; u < scale; ++u)
+                    sum += ws->rows16[v][c[u]];
+            out[x] = (float)((double)sum * ws->unit);
+        }
+        return;
+    }
+#endif
     if (ws->table) {
         if (wide)
             ssim_column_table_sums_simd_16(ws->rows16, scale, ws->w, SSIM_TABLE_SUMS_ARG(ws),

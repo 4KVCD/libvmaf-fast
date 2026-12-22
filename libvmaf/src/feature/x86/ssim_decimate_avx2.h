@@ -21,6 +21,9 @@
 
 #include <stdint.h>
 
+/* Interior boxes [1, end), end >= 9, scale 4 or 8, at most 12 bits. */
+void ssim_boxes_avx2_16(const uint16_t *const *rows, int scale, int end, float unit, float *out);
+
 /* col[x] = rows[0][x] + ... + rows[scale - 1][x] for x < w */
 void ssim_column_sums_avx2_8(const uint8_t *const *rows, int scale, int w, uint32_t *col);
 void ssim_column_sums_avx2_16(const uint16_t *const *rows, int scale, int w, uint32_t *col);

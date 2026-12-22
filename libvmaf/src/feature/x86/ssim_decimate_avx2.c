@@ -44,6 +44,37 @@
 
 #include "ssim_decimate_avx2.h"
 
+/* At most 8 rows of 12-bit samples sum to 32760. Signed madd sums
+ * adjacent columns and widens without an intermediate column buffer. */
+static inline __m256i sum_pairs(const uint16_t *const *rows, int x, int scale)
+{
+    __m256i sum = _mm256_loadu_si256((const __m256i *)(rows[0] + x));
+    for (int i = 1; i < scale; ++i)
+        sum = _mm256_add_epi16(sum, _mm256_loadu_si256((const __m256i *)(rows[i] + x)));
+    return _mm256_madd_epi16(sum, _mm256_set1_epi16(1));
+}
+
+void ssim_boxes_avx2_16(const uint16_t *const *rows, int scale, int end, float unit, float *out)
+{
+    for (int i = 1; i < end; i += 8) {
+        /* Overlap the final group to keep every load inside the image. */
+        const int j = i > end - 8 ? end - 8 : i;
+        const int x = j * scale - scale / 2;
+        __m256i boxes;
+        if (scale == 8) {
+            const __m256i a = _mm256_hadd_epi32(sum_pairs(rows, x, 8), sum_pairs(rows, x + 16, 8));
+            const __m256i b = _mm256_hadd_epi32(sum_pairs(rows, x + 32, 8), sum_pairs(rows, x + 48, 8));
+            /* Each half holds alternate boxes after the lane-local adds. */
+            boxes = _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(a, b),
+                                                 _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+        } else {
+            const __m256i a = _mm256_hadd_epi32(sum_pairs(rows, x, 4), sum_pairs(rows, x + 16, 4));
+            boxes = _mm256_permute4x64_epi64(a, 0xd8);
+        }
+        _mm256_storeu_ps(out + j, _mm256_mul_ps(_mm256_cvtepi32_ps(boxes), _mm256_set1_ps(unit)));
+    }
+}
+
 void ssim_column_sums_avx2_8(const uint8_t *const *rows, int scale, int w, uint32_t *col)
 {
     int x = 0;
