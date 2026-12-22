@@ -212,7 +212,7 @@ def not_in_build(name):
 
 
 def load(dist: pathlib.Path):
-    lib = ctypes.CDLL(str(dist / "vmaf_vulkan" / "vmaf_vulkan.dll"))
+    lib = ctypes.CDLL(str(dist / "vmaf_vulkan" / ("vmaf_vulkan.dylib" if sys.platform == "darwin" else "vmaf_vulkan.dll")))
     p, i, u32, u64, d = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_double
     P = ctypes.POINTER
     signatures = {
@@ -322,7 +322,7 @@ class NoPlan(Exception):
 def conversion_plans(dist, c):
     """vv_v1_convert's two plans, from libvmaf: the case's source (960x540 10-bit unless set) PQ BT.2020 to the
     context's size at 16 bits, ICtCp."""
-    libvmaf = ctypes.CDLL(str(dist / "libvmaf" / "libvmaf.dll"))
+    libvmaf = ctypes.CDLL(str(dist / "libvmaf" / ("libvmaf.dylib" if sys.platform == "darwin" else "libvmaf.dll")))
 
     class Colour(ctypes.Structure):
         _fields_ = [("range", ctypes.c_int), ("primaries", ctypes.c_int), ("trc", ctypes.c_int), ("matrix", ctypes.c_int)]
@@ -391,6 +391,9 @@ class Run:
         else:
             created = lib.vv_create(ctypes.byref(self.context), self.device, c["w"], c["h"], c["bits"], c["flags"])
         if self.call("create", created) < 0:
+            if (sys.platform == "darwin" and c["flags"] & SHARED and created == -4
+                    and "cannot share its memory with a decoder" in self.calls[-1]):
+                self.out["unsupported_sharing"] = np.array(True)
             return
         try:
             self.enable()
@@ -886,6 +889,10 @@ def main():
                 print(f"  VV_GPU_TIME's report: {status} ({len(base['gpu_time'])} lines)")
             for c in members:
                 prefix = c["name"] + "/"
+                if prefix + "unsupported_sharing" in base and prefix + "unsupported_sharing" in new:
+                    skipped += 1
+                    print(f"{c['name']:32} skipped (decoder memory sharing unsupported on both builds)")
+                    continue
                 if prefix + "skipped" in base and prefix + "skipped" in new:  # (in one build only: DIFFERENT)
                     skipped += 1
                     print(f"{c['name']:32} skipped (libvmaf makes no conversion plan here: -ENOTSUP)")
