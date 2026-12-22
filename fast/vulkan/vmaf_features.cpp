@@ -403,8 +403,12 @@ int VmafFeatures::build(const BuildEnv &env, Buffer &logTable, uint32_t slotBase
                 // 8- and 16-bit samples read as such where the GPU can.
                 const bool samples = deep ? gpu.samples16 : gpu.samples8;
                 const bool wide = gpu.appleLanes && (scale > 0 || samples);
+                // The carry path reduces scale-zero work on Radeon. Keep the
+                // original split on Intel and NVIDIA and at other depths.
+                const bool carry = gpu.properties.vendorID == 0x1002 && bpc == 10;
                 const int shader = scale > 0 ? (wide ? kShader_vif_fused_1w : kShader_vif_fused_1) + (scale - 1)
                                    : wide    ? (deep ? kShader_vif_fused_0_16w : kShader_vif_fused_0_8w)
+                                   : carry   ? (samples ? kShader_vif_fused_0_16sa : kShader_vif_fused_0_16a)
                                    : samples ? (deep ? kShader_vif_fused_0_16s : kShader_vif_fused_0_8s)
                                              : (deep ? kShader_vif_fused_0_16 : kShader_vif_fused_0_8);
                 const int *tile = wide ? kVifTileWide : kVifTile;

@@ -211,7 +211,7 @@ void vertical(int x, int y, uint at)
         for (int k = 0; k < 3; ++k) {
 #if SMALL
             lo[k] += coefficient * (pa[k] + pb[k]);
-#elif WIDE
+#elif WIDE || defined(AMD_CARRY)
             // The sum of the two products, 33 bits: its carry goes to hi.
             // hi 2^16 + lo is the same as below.
             const uint both = pa[k] + pb[k];
