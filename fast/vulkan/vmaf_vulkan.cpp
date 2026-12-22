@@ -641,6 +641,27 @@ int vv_context::enable_vmaf(unsigned planes, const double *)
 
 // --------------------------------------------------------------------- API
 
+// Windows adapter identity for the same ordinal used by vv_device and vv_create.
+// Zero means the loader or driver could not provide a usable adapter LUID.
+VV_EXPORT uint64_t vv_device_luid(int index)
+{
+    InstanceApi *api = instance_api();
+    if (!api || !api->vkGetPhysicalDeviceProperties2 || index < 0)
+        return 0;
+    const auto devices = physical_devices(api);
+    if ((size_t)index >= devices.size())
+        return 0;
+    VkPhysicalDeviceIDProperties ids = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+    VkPhysicalDeviceProperties2 properties = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+    properties.pNext = &ids;
+    api->vkGetPhysicalDeviceProperties2(devices[(size_t)index], &properties);
+    uint64_t luid = 0;
+    static_assert(sizeof(luid) == VK_LUID_SIZE, "unexpected adapter ID size");
+    if (ids.deviceLUIDValid)
+        memcpy(&luid, ids.deviceLUID, sizeof(luid));
+    return luid;
+}
+
 // The GPUs Vulkan lists; the index is what vv_create takes. Returns how many
 // there are, or a negative error. `flags`: 1 = usable (64-bit integers),
 // 2 = has double.
