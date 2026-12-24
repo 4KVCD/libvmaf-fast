@@ -41,6 +41,7 @@
 #include "cpu.h"
 #if ARCH_X86
 #include "../x86/convolve_avx2.h"
+#include "../x86/convolve_zen3_avx2.h"
 #if HAVE_AVX512
 #include "../x86/convolve_avx512icl.h"
 #endif
@@ -120,6 +121,16 @@ void _iqa_convolve_ws(float *img, int w, int h, const struct _kernel *k, float *
         return;
     }
 #endif
+    /* libvmaf-fast: with AVX2 as AMD's Zen 3 does it faster (Zen 4 too, without
+     * AVX-512). Both flags: a cpumask that leaves out AVX2 clears only its own. */
+    const unsigned zen3_avx2 = VMAF_X86_CPU_FLAG_ZEN3 | VMAF_X86_CPU_FLAG_AVX2;
+    if ((vmaf_get_cpu_flags() & zen3_avx2) == zen3_avx2 && cache && k->normalized &&
+        k->kernel_h && k->w <= CONVOLVE_ZEN3_MAX_TAPS && k->kernel_v && k->h <= CONVOLVE_ZEN3_MAX_TAPS) {
+        iqa_convolve_zen3_avx2(img, w, h, k->kernel_h, k->kernel_v, k->w, k->h, cache, result ? result : img);
+        if (rw) *rw = w - k->w + 1;
+        if (rh) *rh = h - k->h + 1;
+        return;
+    }
     /* libvmaf-fast: VMAFx's AVX2 copy of the 1D filter below
      * (x86/convolve_avx2.c): the same float products added in double in the
      * same order, so the same result. It needs scale 1 (a normalized

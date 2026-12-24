@@ -36,6 +36,7 @@
 
 #if ARCH_X86
 #include "feature/x86/convolve_avx2.h"
+#include "feature/x86/convolve_zen3_avx2.h"
 #if HAVE_AVX512
 #include "feature/x86/convolve_avx512icl.h"
 #endif
@@ -85,6 +86,12 @@ static void convolve_avx2(const float *img, int w, int h, const float *window_h,
     int out_w, out_h;
     iqa_convolve_avx2((float *)img, w, h, window_h, window_v, TAPS, TAPS, 1, cache, out, &out_w, &out_h);
 }
+
+static void convolve_zen3_avx2(const float *img, int w, int h, const float *window_h,
+                               const float *window_v, float *cache, float *out)
+{
+    iqa_convolve_zen3_avx2(img, w, h, window_h, window_v, TAPS, TAPS, cache, out);
+}
 #elif ARCH_AARCH64
 static void convolve_neon(const float *img, int w, int h, const float *window_h,
                           const float *window_v, float *cache, float *out)
@@ -111,6 +118,16 @@ static convolve_fn get_convolve(unsigned cpu_flags)
     return fn;
 }
 
+/* The AVX2 filter for AMD's Zen 3, checked on every processor with AVX2 */
+static convolve_fn get_convolve_zen3(unsigned cpu_flags)
+{
+#if ARCH_X86
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
+        return convolve_zen3_avx2;
+#endif
+    return convolve_c;
+}
+
 static float random_fraction(void)
 {
     return (float)(checkasm_rand() & 0xFFFF) / 65536.0f;
@@ -133,7 +150,7 @@ static void fill(float *img, int with_large)
     }
 }
 
-static void check_convolve(void)
+static void check_convolve(convolve_fn fn, const char *name)
 {
     static CHECKASM_ALIGN(float img[INPUTS]);
     static CHECKASM_ALIGN(float cache[INPUTS]);
@@ -143,7 +160,7 @@ static void check_convolve(void)
 
     checkasm_declare(void, const float *, int, int, const float *, const float *, float *, float *);
 
-    if (!checkasm_check_func(get_convolve(checkasm_get_cpu_flags()), "iqa_convolve_11"))
+    if (!checkasm_check_func(fn, "%s", name))
         return;
     for (int width = 1; width <= MAX_WIDTH; width++) {
         const int height = 1 + checkasm_rand() % MAX_HEIGHT;
@@ -167,6 +184,7 @@ static void check_convolve(void)
 
 void checkasm_check_ssim(void)
 {
-    check_convolve();
+    check_convolve(get_convolve(checkasm_get_cpu_flags()), "iqa_convolve_11");
+    check_convolve(get_convolve_zen3(checkasm_get_cpu_flags()), "iqa_convolve_11_zen3");
     checkasm_report("iqa_convolve");
 }

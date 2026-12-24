@@ -26,6 +26,9 @@ enum VmafCpuFlags {
     VMAF_X86_CPU_FLAG_AVX2 = 1 << 3,
     VMAF_X86_CPU_FLAG_AVX512 = 1 << 4,
     VMAF_X86_CPU_FLAG_AVX512ICL = 1 << 5,
+    /* libvmaf-fast: no instruction set, but AMD's Zen 3 or Zen 4 with AVX2: some
+     * AVX2 code is faster there in another form */
+    VMAF_X86_CPU_FLAG_ZEN3 = 1 << 6,
 };
 
 unsigned vmaf_get_cpu_flags_x86(void);

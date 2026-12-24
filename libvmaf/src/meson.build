@@ -371,6 +371,7 @@ if is_asm_enabled
           feature_src_dir + 'x86/cambi_avx2.c',
           feature_src_dir + 'x86/speed_avx2.c',
           feature_src_dir + 'x86/convolve_avx2.c',
+          feature_src_dir + 'x86/convolve_zen3_avx2.c',
           feature_src_dir + 'x86/ssim_avx2.c',
           feature_src_dir + 'x86/ssim_decimate_avx2.c',
           feature_src_dir + 'x86/xpsnr_any_avx2.c',

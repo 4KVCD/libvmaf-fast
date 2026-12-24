@@ -40,14 +40,25 @@ uint64_t vmaf_cpu_xgetbv(unsigned xcr);
 
 #define X(reg, mask) (((reg) & (mask)) == (mask))
 
+/* libvmaf-fast: AMD's family 19h, Zen 3 and Zen 4, from cpuid's leaves 0 and 1 */
+static int is_zen3_or_4(const CpuidRegisters *maker, const CpuidRegisters *version)
+{
+    const int amd = maker->ebx == 0x68747541 && maker->edx == 0x69746e65 &&
+                    maker->ecx == 0x444d4163; /* "AuthenticAMD" */
+    const unsigned family = (version->eax >> 8 & 0xf) + (version->eax >> 20 & 0xff);
+    return amd && family == 0x19;
+}
+
 unsigned vmaf_get_cpu_flags_x86(void) {
     CpuidRegisters r = { 0 };
     vmaf_cpu_cpuid(&r, 0, 0);
+    const CpuidRegisters maker = r;
     const unsigned max_leaf = r.eax;
     unsigned flags = 0;
 
     if (max_leaf >= 1) {
         vmaf_cpu_cpuid(&r, 1, 0);
+        const int zen3 = is_zen3_or_4(&maker, &r);
         if (X(r.edx, 0x06008000)) /* CMOV/SSE/SSE2 */ {
             flags |= VMAF_X86_CPU_FLAG_SSE2;
             if (X(r.ecx, 0x00000201)) /* SSE3/SSSE3 */ {
@@ -65,6 +76,8 @@ unsigned vmaf_get_cpu_flags_x86(void) {
                     vmaf_cpu_cpuid(&r, 7, 0);
                     if (X(r.ebx, 0x00000128)) /* BMI1/BMI2/AVX2 */ {
                         flags |= VMAF_X86_CPU_FLAG_AVX2;
+                        if (zen3)
+                            flags |= VMAF_X86_CPU_FLAG_ZEN3;
                         if (X(xcr0, 0x000000e0)) /* ZMM/OPMASK */ {
                             if (X(r.ebx, 0xd0030000))
                                 flags |= VMAF_X86_CPU_FLAG_AVX512;
