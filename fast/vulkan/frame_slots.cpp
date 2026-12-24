@@ -103,6 +103,20 @@ void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlotsMax], u
         frame.ciede = 45.0 - 20.0 * log10((double)sums[kSlotCiede] * (1.0 / 1048576.0) / ((double)w * h));
     for (int plane = 0; plane < msSsim.planes; ++plane)
         frame.msSsim[plane] = ms_ssim_score(sums, plane, msSsim.msSsimSize[plane]);
+    if (psnr.planes) {
+        const int n = (psnr.planes & 6u) ? 3 : 1;
+        for (int plane = 0; plane < n; ++plane)
+            frame.psnr[plane] = psnr.score(sums, plane, bpc);
+    }
+    if (ssim.planes) {
+        const int n = (ssim.planes & 6u) ? 3 : 1;
+        for (int plane = 0; plane < n; ++plane)
+            frame.ssim[plane] = ssim.score(sums, plane);
+    }
+    if (xpsnr.on)
+        frame.xpsnr = xpsnr.score((size_t)(&slot - slots.data()));
+    if (psnrHvs.on)
+        psnrHvs.score(sums, bpc, frame.psnrHvs);
 }
 
 // The next frame pair's two luma planes in the memory the GPU reads them
@@ -232,7 +246,7 @@ int vv_context::submit(const uint8_t *ref, ptrdiff_t refStride, const uint8_t *d
     job.count = 0;
     if (reference_read())
         job.planes[job.count++] = { targets[0], strideBytes, ref, refStride, rowBytes, (uint32_t)h };
-    if (score && distorted_read())
+    if ((score || (xpsnr.on && xpsnr.weightsFromDist)) && distorted_read())
         job.planes[job.count++] = { targets[1], strideBytes, dis, disStride, rowBytes, (uint32_t)h };
     copier.run();
     profiler.cpu_add(Profiler::kCpuCopy, copyBegun);
@@ -249,7 +263,7 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
 {
     if (shared)
         return fail(-3, "this context takes its frames from GPU memory");
-    const bool copied[2] = { reference_read(), score && distorted_read() };
+    const bool copied[2] = { reference_read(), (score || (xpsnr.on && xpsnr.weightsFromDist)) && distorted_read() };
     if ((copied[0] && !planes[0]) || (copied[1] && !planes[3]))
         return fail(-3, "a frame needs its reference picture, a scored one its distorted one too");
     for (int plane : kChromaPlanes) {

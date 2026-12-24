@@ -253,6 +253,55 @@ int vv_context::ms_ssim_scores(int plane, double *out, unsigned frames)
     return (int)records.size();
 }
 
+int vv_context::psnr_scores(int plane, double *out, unsigned frames)
+{
+    const int planes = (psnr.planes & 6u) ? 3 : (psnr.planes ? 1 : 0);
+    if (plane < 0 || plane >= planes)
+        return fail(-3, "PSNR of this plane is not calculated in this context");
+    const unsigned n = (unsigned)std::min<size_t>(frames, records.size());
+    for (unsigned i = 0; i < n; ++i)
+        out[i] = records[i].scored ? records[i].psnr[plane] : NAN;
+    return (int)records.size();
+}
+
+int vv_context::ssim_scores(int plane, double *out, unsigned frames)
+{
+    const int planes = (ssim.planes & 6u) ? 3 : (ssim.planes ? 1 : 0);
+    if (plane < 0 || plane >= planes)
+        return fail(-3, "SSIM of this plane is not calculated in this context");
+    const unsigned n = (unsigned)std::min<size_t>(frames, records.size());
+    for (unsigned i = 0; i < n; ++i)
+        out[i] = records[i].scored ? records[i].ssim[plane] : NAN;
+    return (int)records.size();
+}
+
+int vv_context::xpsnr_scores(int, double *out, unsigned frames)
+{
+    if (!xpsnr.on)
+        return fail(-3, "XPSNR is not calculated in this context");
+    const unsigned n = (unsigned)std::min<size_t>(frames, records.size());
+    for (unsigned i = 0; i < n; ++i)
+        out[i] = records[i].scored ? records[i].xpsnr : NAN;
+    return (int)records.size();
+}
+
+int vv_context::psnr_hvs_scores(int, double *out, unsigned frames)
+{
+    if (!psnrHvs.on)
+        return fail(-3, "PSNR-HVS-M is not calculated in this context");
+    const unsigned n = (unsigned)std::min<size_t>(frames, records.size());
+    for (unsigned i = 0; i < n; ++i) {
+        if (records[i].scored) {
+            for (int k = 0; k < 4; ++k)
+                out[(size_t)i * 4 + k] = records[i].psnrHvs[k];
+        } else {
+            for (int k = 0; k < 4; ++k)
+                out[(size_t)i * 4 + k] = NAN;
+        }
+    }
+    return (int)records.size();
+}
+
 int vv_context::start_profile()
 {
     return profiler.enable(frames, slots.size());

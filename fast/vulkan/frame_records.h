@@ -39,7 +39,12 @@ enum {
     // CAMBI's, per scale: its c-values in units of 2^-24 added up by position
     // (8 lanes), as cambi.c's spatial_pooling_sparse adds them
     kSlotCambiLanes = kSlotMsSsim + 3 * 5 * 3,
-    kSlots = kSlotCambiLanes + V1_CAMBI_SCALES * 8
+    // PSNR (Y, Cb, Cr) exact integer SSE; SSIM (Y, Cb, Cr) 2^-32 units;
+    // PSNR-HVS-M (Y, Cb, Cr) each as (floor, round(frac * 2^24)).
+    kSlotPsnr = kSlotCambiLanes + V1_CAMBI_SCALES * 8,
+    kSlotSsim = kSlotPsnr + 3,
+    kSlotPsnrHvs = kSlotSsim + 3,
+    kSlots = kSlotPsnrHvs + 6
 };
 // VMAF v0.6.1's and NEG's sums (motion's SAD, VIF's, ADM's) are the first kVmafSlots. VMAF on a picture's planes
 // (vv_v1_vmaf: VmafPlanes) adds a block of them a plane after kSlots, laid out alike: at most kSlotsMax in all.
@@ -76,6 +81,10 @@ struct FrameRecord : VmafRecord {
     double cambi = 0.0;          // VMAF v1's CAMBI
     double ciede = 0.0;          // CIEDE2000 (vv_v1_ciede)
     double msSsim[3] = {};       // MS-SSIM of Y, Cb, Cr (vv_v1_ms_ssim)
+    double psnr[3] = {};         // PSNR of Y, Cb, Cr ("psnr")
+    double ssim[3] = {};         // SSIM of Y, Cb, Cr ("ssim")
+    double xpsnr = 0.0;          // XPSNR ("xpsnr")
+    double psnrHvs[4] = {};      // PSNR-HVS-M: Y, Cb, Cr, 8:1:1 ("psnr_hvs")
     int8_t cambiError = 0;       // -5 or -6: vv_v1_cambi_scores fails at this frame
 };
 enum { kRawFrames = 256 };

@@ -33,6 +33,10 @@ constexpr Metric kMetrics[] = {
     { "ciede2000", "CIEDE2000", on(7), 0, 1, false, &vv_context::enable_ciede, &vv_context::ciede_scores },
     { "ms_ssim", "MS-SSIM", on(1) | on(7), 0, 1, true, &vv_context::enable_ms_ssim, &vv_context::ms_ssim_scores },
     { "vmaf", "VMAF on planes", 0xFE, 0, kFeatures, true, &vv_context::enable_vmaf, &vv_context::vmaf_scores },
+    { "psnr", "PSNR", on(1) | on(7), 0, 1, true, &vv_context::enable_psnr, &vv_context::psnr_scores },
+    { "ssim", "SSIM", on(1) | on(7), 0, 1, true, &vv_context::enable_ssim, &vv_context::ssim_scores },
+    { "xpsnr", "XPSNR", on(1), 2, 1, false, &vv_context::enable_xpsnr, &vv_context::xpsnr_scores },
+    { "psnr_hvs", "PSNR-HVS-M", on(7), 0, 4, false, &vv_context::enable_psnr_hvs, &vv_context::psnr_hvs_scores },
 };
 constexpr int kCount = (int)std::size(kMetrics);
 

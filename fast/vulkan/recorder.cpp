@@ -70,6 +70,16 @@ int vv_context::commit(bool score)
         record_turns(r, lists);
     if (v1 && !direct && !(skip & 1))  // read from its slot otherwise (staging()); only motion reads it
         keep_previous_reference(r);
+    if (xpsnr.on) {
+        barrier(vk, r.cb, kCompute, kTransfer);
+        const bool fromSlot = direct || luma_from_staging();
+        const VkBuffer srcBuf = xpsnr.weightsFromDist
+            ? (fromSlot ? dis_buffer(r.slot).buffer : picDis.buffer)
+            : (fromSlot ? r.slot.staging.buffer : picRef.buffer);
+        const VkDeviceSize srcOff = (xpsnr.weightsFromDist && fromSlot && !distorted_apart()) ? disOffset : 0;
+        VkBufferCopy keep = { srcOff, 0, planeBytes };
+        vk.vkCmdCopyBuffer(r.cb, srcBuf, xpsnr.prev[r.index % 2].buffer, 1, &keep);
+    }
     if (pictures)
         pictureImport.barriers(r.cb, slot, false);
     read_back(r);
@@ -96,7 +106,7 @@ void vv_context::record_inputs(const Recording &r)
         const bool both = reference_read() && !luma_from_staging();
         if (both)
             vk.vkCmdCopyBuffer(r.cb, slot.staging.buffer, picRef.buffer, 1, &copy);
-        if (r.score && (both || cambi.on)) {
+        if ((r.score || (xpsnr.on && xpsnr.weightsFromDist)) && (both || cambi.on)) {
             copy.srcOffset = disOffset;
             vk.vkCmdCopyBuffer(r.cb, dis_buffer(slot).buffer, picDis.buffer, 1, &copy);
         }
@@ -170,6 +180,12 @@ inline void vv_context::record_pass(const Recording &r, const Pass &pass)
         memcpy(pushed + kPushBytes / 4 - 6, r.slot.places, sizeof r.slot.places);
         vk.vkCmdBindDescriptorSets(r.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
         vk.vkCmdPushConstants(r.cb, pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushBytes, pushed);
+    } else if (pass.shader == kShader_xpsnr_8 || pass.shader == kShader_xpsnr_16) {
+        uint32_t pushed[32];
+        memcpy(pushed, pass.constants, pass.constantBytes);
+        pushed[6] = (xpsnr.secondOrder ? 1u : 0u) | (r.index >= 1 ? 2u : 0u) | (r.index >= 2 ? 4u : 0u);
+        vk.vkCmdBindDescriptorSets(r.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
+        vk.vkCmdPushConstants(r.cb, pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pass.constantBytes, pushed);
     } else {
         vk.vkCmdBindDescriptorSets(r.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
         vk.vkCmdPushConstants(r.cb, pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pass.constantBytes,
@@ -225,6 +241,15 @@ void vv_context::list_passes()
         add(ciede.slotPasses[i], PassList::kCiede, 0, false, -1, (int)i);
     for (size_t i = 0; i < msSsim.slotPasses.size(); ++i)
         add(msSsim.slotPasses[i], PassList::kMsSsim, 0, false, -1, (int)i);
+    for (size_t i = 0; i < psnr.slotPasses.size(); ++i)
+        add(psnr.slotPasses[i], PassList::kPsnr, 0, false, -1, (int)i);
+    for (size_t i = 0; i < ssim.slotPasses.size(); ++i)
+        add(ssim.slotPasses[i], PassList::kSsim, 0, false, -1, (int)i);
+    for (int parity = 0; parity < 2; ++parity)
+        for (size_t i = 0; i < xpsnr.slotPasses[parity].size(); ++i)
+            add(xpsnr.slotPasses[parity][i], PassList::kXpsnr, 0, false, parity, (int)i);
+    for (size_t i = 0; i < psnrHvs.slotPasses.size(); ++i)
+        add(psnrHvs.slotPasses[i], PassList::kPsnrHvs, 0, false, -1, (int)i);
     for (int p = 0; p < 3; ++p) {
         VmafPlanes::Plane &plane = vmafPlanes.planes[p];
         for (int parity = 0; parity < 2; ++parity)
@@ -313,6 +338,10 @@ void vv_context::read_back(const Recording &r)
 {
     VkBufferCopy back = { 0, 0, (VkDeviceSize)vmafPlanes.sums * 8 };
     r.vk.vkCmdCopyBuffer(r.cb, acc.buffer, r.slot.result.buffer, 1, &back);
+    if (xpsnr.on && r.score) {
+        VkBufferCopy blk = { 0, 0, xpsnr.blocksDev.size };
+        r.vk.vkCmdCopyBuffer(r.cb, xpsnr.blocksDev.buffer, xpsnr.slotBlocks[r.slotIndex].buffer, 1, &blk);
+    }
     profiler.stamp(r.cb, r.slotIndex, Profiler::kCopies);
     barrier(r.vk, r.cb, kCompute | kTransfer, kHost);
 }

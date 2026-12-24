@@ -1,0 +1,66 @@
+// GPU PSNR, SSIM, XPSNR, and PSNR-HVS-M features for the Vulkan YUV context.
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "ciede_ms_ssim.h"
+
+namespace vv {
+
+// PSNR / PSNR YUV (vv_v1_start "psnr", planes 1 or 7): exact 64-bit integer SSE per plane.
+struct PsnrFeature {
+    unsigned planes = 0;  // 0: off, 1: Y, 7: Y + Cb + Cr
+    uint32_t size[3][2] = {};
+    std::vector<std::vector<Pass>> slotPasses;
+
+    int enable(const BuildEnv &env, unsigned planes, const ChromaCopies &chroma, bool fromSlot,
+               const ChromaPlanes &chromaPlanes);
+    double score(const uint64_t *sums, int plane, int bpc) const;
+};
+
+// SSIM / SSIM YUV (vv_v1_start "ssim", planes 1 or 7): exact float_ssim with auto-decimation.
+struct SsimFeature {
+    unsigned planes = 0;  // 0: off, 1: Y, 7: Y + Cb + Cr
+    int scale[3] = {};
+    uint32_t sw[3] = {}, sh[3] = {};
+    Buffer decimated;
+    std::vector<std::vector<Pass>> slotPasses;
+
+    int enable(const BuildEnv &env, unsigned planes, const ChromaCopies &chroma, bool fromSlot,
+               const ChromaPlanes &chromaPlanes);
+    double score(const uint64_t *sums, int plane) const;
+};
+
+// XPSNR (vv_v1_start "xpsnr", plane 1, options [frame_rate, weights_from_dist]).
+// Keeps its own 2 device-local previous luma buffers copied on every frame (including unscored).
+struct XpsnrFeature {
+    bool on = false;
+    bool weightsFromDist = false;
+    bool secondOrder = false;
+    int w = 0, h = 0, bpc = 8;
+    uint32_t b = 0, wBlk = 0, hBlk = 0;
+    int bVal = 1;
+    double avgAct = 0.0;
+    uint64_t num64 = 0;
+    Buffer prev[2];
+    Buffer blocksDev;
+    std::vector<Buffer> slotBlocks;  // host-cached readback, one per slot
+    // Per-slot, per-parity (index % 2) pass list.
+    std::vector<std::vector<Pass>> slotPasses[2];
+
+    int enable(const BuildEnv &env, int frameRate, bool weightsFromDist, bool fromSlot);
+    double score(size_t slotIndex) const;
+};
+
+// PSNR-HVS-M (vv_v1_start "psnr_hvs", planes 7): exact Daala 8x8 DCT + contrast masking on Y, Cb, Cr.
+struct PsnrHvsFeature {
+    bool on = false;
+    uint32_t nbx[3] = {}, nby[3] = {};
+    std::vector<std::vector<Pass>> slotPasses;
+
+    int enable(const BuildEnv &env, const ChromaCopies &chroma, bool fromSlot, const ChromaPlanes &chromaPlanes);
+    void score(const uint64_t *sums, int bpc, double out[4]) const;
+};
+
+} // namespace vv

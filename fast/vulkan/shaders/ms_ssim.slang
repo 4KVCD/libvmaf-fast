@@ -200,18 +200,29 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
             const float sigmaDis = max(0.0, maps[3] - muDis * muDis);
             const float sigmaBoth = maps[4] - muRef * muDis;
             const float rootProduct = sqrt(sigmaRef * sigmaDis);
-            if (pc[13] != 0) {
+            if (pc[13] == 2) {
+                // Single-scale float_ssim: accumulate l * c * s in slot 0 only.
                 const float l = (2.0 * muRef * muDis + C1) / (muRef * muRef + muDis * muDis + C1);
-                units(l, placeHigh[0], placeLow[0]);
-            }
-            const float c = (2.0 * rootProduct + C2) / (sigmaRef + sigmaDis + C2);
-            const float clamped = (sigmaBoth < 0.0 && rootProduct <= 0.0) ? 0.0 : sigmaBoth;
-            const float s = (clamped + C3) / (rootProduct + C3);
-            units(c, placeHigh[1], placeLow[1]);
-            units(s, placeHigh[2], placeLow[2]);
-            for (uint t = 0; t < 3; ++t) {
-                high[t] += placeHigh[t];
-                low[t] += placeLow[t];
+                const float c = (2.0 * rootProduct + C2) / (sigmaRef + sigmaDis + C2);
+                const float clamped = (sigmaBoth < 0.0 && rootProduct <= 0.0) ? 0.0 : sigmaBoth;
+                const float s = (clamped + C3) / (rootProduct + C3);
+                units(l * c * s, placeHigh[0], placeLow[0]);
+                high[0] += placeHigh[0];
+                low[0] += placeLow[0];
+            } else {
+                if (pc[13] != 0) {
+                    const float l = (2.0 * muRef * muDis + C1) / (muRef * muRef + muDis * muDis + C1);
+                    units(l, placeHigh[0], placeLow[0]);
+                }
+                const float c = (2.0 * rootProduct + C2) / (sigmaRef + sigmaDis + C2);
+                const float clamped = (sigmaBoth < 0.0 && rootProduct <= 0.0) ? 0.0 : sigmaBoth;
+                const float s = (clamped + C3) / (rootProduct + C3);
+                units(c, placeHigh[1], placeLow[1]);
+                units(s, placeHigh[2], placeLow[2]);
+                for (uint t = 0; t < 3; ++t) {
+                    high[t] += placeHigh[t];
+                    low[t] += placeLow[t];
+                }
             }
         }
     }
@@ -223,18 +234,20 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
     // arrays, and this pass take twice as long there (the same GPU: 16.9 -> 37.1
     // ms a 3840x1608 pair). [unroll] is a hint Slang does not follow.
     [ForceUnroll] for (uint t = 0; t < 3; ++t) {
-        if (t != 0 || pc[13] != 0) {
+        if ((pc[13] == 2 && t == 0) || (pc[13] != 2 && (t != 0 || pc[13] != 0))) {
             InterlockedAdd(gSums[t], low[t]);
             InterlockedAdd(gSums[3 + t], uint(high[t]));
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (local == 0)
-        for (uint t = 0; t < 3; ++t) {
+    if (local == 0) {
+        const uint count = pc[13] == 2 ? 1u : 3u;
+        for (uint t = 0; t < count; ++t) {
             const int64_t total = int64_t(int(gSums[3 + t])) * 65536 + int64_t(gSums[t]);
             if (total != 0)
                 acc_add64(acc, pc[9] + t, uint64_t(total));
         }
+    }
 }
 
 #else  // STAGE 2: the next scale

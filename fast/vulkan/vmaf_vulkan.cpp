@@ -585,6 +585,51 @@ int vv_context::enable_ms_ssim(unsigned mask, const double *)
                          [this](Slot &slot) { return chroma_planes(slot); });
 }
 
+int vv_context::enable_psnr(unsigned mask, const double *)
+{
+    const bool chromaRead = (mask & 6u) != 0;
+    if (conversion.on || pictures || (shared && chromaRead && !chroma_in_staging()))
+        return fail(-4, "PSNR on the GPU requires non-converted buffer frames");
+    if (chromaRead) {
+        if (int error = make_chroma_copies())
+            return error;
+    }
+    return psnr.enable(build_env(), mask, chroma, direct || luma_from_staging(),
+                       [this](Slot &slot) { return chroma_planes(slot); });
+}
+
+int vv_context::enable_ssim(unsigned mask, const double *)
+{
+    const bool chromaRead = (mask & 6u) != 0;
+    if (conversion.on || pictures || (shared && chromaRead && !chroma_in_staging()))
+        return fail(-4, "SSIM on the GPU requires non-converted buffer frames");
+    if (chromaRead) {
+        if (int error = make_chroma_copies())
+            return error;
+    }
+    return ssim.enable(build_env(), mask, chroma, direct || luma_from_staging(),
+                       [this](Slot &slot) { return chroma_planes(slot); });
+}
+
+int vv_context::enable_xpsnr(unsigned, const double *options)
+{
+    if (conversion.on || pictures)
+        return fail(-4, "XPSNR on the GPU requires non-converted buffer frames");
+    const int frameRate = (int)options[0];
+    const bool fromDist = options[1] != 0.0;
+    return xpsnr.enable(build_env(), frameRate, fromDist, direct || luma_from_staging());
+}
+
+int vv_context::enable_psnr_hvs(unsigned, const double *)
+{
+    if (conversion.on || pictures || (shared && !chroma_in_staging()))
+        return fail(-4, "PSNR-HVS-M on the GPU requires non-converted buffer frames");
+    if (int error = make_chroma_copies())
+        return error;
+    return psnrHvs.enable(build_env(), chroma, direct || luma_from_staging(),
+                          [this](Slot &slot) { return chroma_planes(slot); });
+}
+
 int vv_context::enable_vmaf(unsigned planes, const double *)
 {
     const bool chromaRead = (planes & 6) != 0;

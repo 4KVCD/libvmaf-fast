@@ -81,7 +81,7 @@ struct PassList {
     // The lists of one chain run one after the other, each pass waiting for
     // the one before it but those of its turn; the chains are independent of
     // each other. kPlanes and on: VMAF on planes', two a plane.
-    enum Chain { kMotion, kScored, kCambi, kSpeed, kCiede, kMsSsim, kPlanes };
+    enum Chain { kMotion, kScored, kCambi, kSpeed, kCiede, kMsSsim, kPsnr, kSsim, kXpsnr, kPsnrHvs, kPlanes };
     std::vector<Pass> *passes;
     int chain;
     size_t firstTurn;  // the turn its chain starts in (vv_context::record_turns)

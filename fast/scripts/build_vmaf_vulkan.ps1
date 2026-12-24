@@ -155,6 +155,15 @@ $shaders = [ordered]@{
     'ms_ssim_tall_16'   = 'ms_ssim', 'STAGE=1', 'BPC16=1', 'PLACES=2', 'NO_CONTRACTION=1'
     'ms_ssim_next_8'    = 'ms_ssim', 'STAGE=2', 'BPC16=0', 'NO_CONTRACTION=1'
     'ms_ssim_next_16'   = 'ms_ssim', 'STAGE=2', 'BPC16=1', 'NO_CONTRACTION=1'
+    # PSNR, SSIM decimation, XPSNR, and PSNR-HVS-M.
+    'psnr_8'            = 'psnr', 'BPC16=0'
+    'psnr_16'           = 'psnr', 'BPC16=1'
+    'ssim_decimate_8'   = 'ssim_decimate', 'BPC16=0', 'NO_CONTRACTION=1'
+    'ssim_decimate_16'  = 'ssim_decimate', 'BPC16=1', 'NO_CONTRACTION=1'
+    'xpsnr_8'           = 'xpsnr', 'BPC16=0'
+    'xpsnr_16'          = 'xpsnr', 'BPC16=1'
+    'psnr_hvs_8'        = 'psnr_hvs', 'BPC16=0', 'NO_CONTRACTION=1'
+    'psnr_hvs_16'       = 'psnr_hvs', 'BPC16=1', 'NO_CONTRACTION=1'
 }
 
 function Invoke-Checked([string]$what, [scriptblock]$command) {

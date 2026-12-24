@@ -20,6 +20,7 @@
 #include "speed_feature.h"
 #include "cambi_feature.h"
 #include "ciede_ms_ssim.h"
+#include "extra_metrics.h"
 #include "conversion.h"
 #include "pictures.h"
 #include "settings.h"
@@ -111,10 +112,14 @@ struct vv_context {
     ChromaCopies chroma;
     CiedeFeature ciede;
     MsSsimFeature msSsim;
+    PsnrFeature psnr;
+    SsimFeature ssim;
+    XpsnrFeature xpsnr;
+    PsnrHvsFeature psnrHvs;
     VmafPlanes vmafPlanes;  // VMAF v0.6.1's and NEG's features of Y, Cb, Cr (vv_v1_vmaf)
     // The metrics' table (yuv_metrics.cpp): a metric started by name on its planes (vv_v1_start, and the exports
     // above), its starts' common checks there, then its own (enable_*); its scores read by name (vv_scores).
-    static constexpr int kMetricsMax = 8;
+    static constexpr int kMetricsMax = 12;
     unsigned started[kMetricsMax] = {};  // a metric's planes once started (its line's place), else 0
     int start_metric(const char *name, unsigned planes, const double *options, int count);
     int metric_scores(const char *name, int plane, double *out, unsigned frames);  // vv_scores
@@ -123,10 +128,22 @@ struct vv_context {
     int enable_ciede(unsigned planes, const double *options);
     int enable_ms_ssim(unsigned planes, const double *options);
     int enable_vmaf(unsigned planes, const double *options);
+    int enable_psnr(unsigned planes, const double *options);
+    int enable_ssim(unsigned planes, const double *options);
+    int enable_xpsnr(unsigned planes, const double *options);
+    int enable_psnr_hvs(unsigned planes, const double *options);
+    int psnr_scores(int plane, double *out, unsigned frames);
+    int ssim_scores(int plane, double *out, unsigned frames);
+    int xpsnr_scores(int plane, double *out, unsigned frames);
+    int psnr_hvs_scores(int plane, double *out, unsigned frames);
     int make_chroma_copies();
     uint64_t fenceWaits = 0;  // the frames' fences waited for (vv_counts)
     // The pair's chroma copied into `chroma` (a scored pair's; VMAF on Cb or Cr: the reference's every frame)
-    bool chroma_copied() const { return ciede.on || msSsim.planes == 3 || vmafPlanes.reads_chroma(); }
+    bool chroma_copied() const
+    {
+        return ciede.on || msSsim.planes == 3 || psnr.planes == 7 || ssim.planes == 7 || psnrHvs.on
+               || vmafPlanes.reads_chroma();
+    }
     // A shared context whose staging holds all four chroma planes where
     // CIEDE2000 and MS-SSIM YUV read them (sharedChroma): not split (two
     // buffers), not pictures (no staging), not converting (the conversion
@@ -148,7 +165,8 @@ struct vv_context {
     // picRef and picDis.
     bool reference_read() const
     {
-        return !v1 || (skip & 5) != 5 || conversion.on || ciede.on || msSsim.planes || (vmafPlanes.mask & 1);
+        return !v1 || (skip & 5) != 5 || conversion.on || ciede.on || msSsim.planes || psnr.planes || ssim.planes
+               || xpsnr.on || psnrHvs.on || (vmafPlanes.mask & 1);
     }
     bool distorted_read() const { return reference_read() || cambi.on; }
     // The passes of CIEDE2000, MS-SSIM and VMAF on Y read the luma from the slots' staging where that is the GPU's
