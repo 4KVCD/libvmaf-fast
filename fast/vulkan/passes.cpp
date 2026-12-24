@@ -442,27 +442,19 @@ bool PassBuilder::shares(const Pass &a, const Pass &b) const
 // and of its slots' lists.
 int vv_context::compile_pipelines()
 {
+    list_passes();
     std::vector<Pass *> passes;
-    for (std::vector<Pass> *list : { &motion[0], &motion[1], &scored, &conversion.convertSides[0].passes,
-                                     &conversion.convertSides[1].passes })
-        for (Pass &pass : *list)
+    auto add = [&](std::vector<Pass> &list) {
+        for (Pass &pass : list)
             passes.push_back(&pass);
-    for (VmafPlanes::Plane &plane : vmafPlanes.planes)  // VMAF on planes' (none until vv_v1_vmaf)
-        for (std::vector<Pass> *list : { &plane.motion[0], &plane.motion[1], &plane.scored })
-            for (Pass &pass : *list)
-                passes.push_back(&pass);
-    // VMAF v1's per slot (CAMBI's kept c-values, SpEED, CIEDE2000, MS-SSIM),
-    // slot by slot; a feature's lists exist once it is started.
-    for (size_t i = 0; i < slots.size(); ++i) {
-        std::vector<Pass> *lists[] = { i < cambi.slotParts.size() ? &cambi.slotParts[i].keepPasses : nullptr,
-                                       i < speed.slotParts.size() ? &speed.slotParts[i].speedPasses : nullptr,
-                                       i < speed.slotParts.size() ? &speed.slotParts[i].speedPassesHost : nullptr,
-                                       i < ciede.slotPasses.size() ? &ciede.slotPasses[i] : nullptr,
-                                       i < msSsim.slotPasses.size() ? &msSsim.slotPasses[i] : nullptr };
-        for (std::vector<Pass> *list : lists)
-            if (list)
-                for (Pass &pass : *list)
-                    passes.push_back(&pass);
+    };
+    for (int slot = -1; slot < (int)slots.size(); ++slot) {  // those of every slot, then slot by slot
+        for (const PassList &list : passLists)
+            if (list.slot == slot)
+                add(*list.passes);
+        if (slot < 0)
+            for (Conversion::ConvertSide &side : conversion.convertSides)  // (recorded on their own: Conversion::record)
+                add(side.passes);
     }
     return pipelines.compile(passes);
 }

@@ -334,19 +334,16 @@ int VmafFeatures::create_buffers(VulkanDevice &gpu, const Shared &s, int w, int 
 
 int VmafFeatures::clear(VulkanDevice &gpu, VkCommandBuffer cb, const Shared &s) const
 {
-    const DeviceApi &vk = gpu.vk;
-    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk.vkBeginCommandBuffer(cb, &begin);
     const Buffer *const cleared[] = { &blur[0], &blur[1], &vifTmp, &rdRef[0], &rdDis[0], &rdRef[1], &rdDis[1],
                                       &s.bandsRef[0], &s.bandsDis[0], &s.bandsRef[1], &s.bandsDis[1], &bandsARef[0],
                                       &bandsADis[0], &bandsARef[1], &bandsADis[1], s.picPrev,
                                       s.picPrev ? s.picPrev + 1 : nullptr };
-    for (const Buffer *buffer : cleared)
-        if (buffer)
-            vk.vkCmdFillBuffer(cb, buffer->buffer, 0, VK_WHOLE_SIZE, 0);
-    vk.vkEndCommandBuffer(cb);
-    return gpu.run_now(cb) == VK_SUCCESS ? 0 : fail(-1, "clearing the GPU buffers failed");
+    const VkResult result = gpu.run_now(cb, [&] {
+        for (const Buffer *buffer : cleared)
+            if (buffer)
+                gpu.vk.vkCmdFillBuffer(cb, buffer->buffer, 0, VK_WHOLE_SIZE, 0);
+    });
+    return result == VK_SUCCESS ? 0 : fail(-1, "clearing the GPU buffers failed");
 }
 
 int VmafFeatures::build(const BuildEnv &env, Buffer &logTable, uint32_t slotBase)

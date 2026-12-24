@@ -25,7 +25,7 @@ struct CreateFlags {
     int slotsWanted = 0;        // bits 8-15: frames in flight (0: the default)
     int skip = 0;               // bits 16-18: no motion (1), no VIF (2), no ADM (4)
     bool shared = false;        // bit 19: the frames from GPU memory a decoder shares
-    int passLimit = 0;          // bits 20-27: only the first N scored passes (timing tests)
+    int passLimit = 0;          // bits 20-27: only the first N of VMAF's own passes (timing tests)
 
     static CreateFlags decode(int flags)
     {

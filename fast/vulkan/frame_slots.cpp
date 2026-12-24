@@ -95,7 +95,7 @@ void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlotsMax], u
         return;
     // (the options all of this reads are fixed before the first frame)
     vmaf.score(sums, (unsigned)w, (unsigned)h, frame);  // (every context's: VMAF v1's are not read)
-    if (!(v1 && (skip & 4)))  // (VMAF v1 without ADM: no ADM passes, v1AdmEnd 0)
+    if (!(v1 && (skip & 4)))  // (VMAF v1 without ADM: no ADM passes)
         vmafV1.adm(sums, w, h, frame.v1Adm);
     if (cambi.on && !cambiPooledScales)
         frame.cambiError = (int8_t)cambi.score(sums, nullptr, 0, frame.cambi);
@@ -239,6 +239,9 @@ int vv_context::submit(const uint8_t *ref, ptrdiff_t refStride, const uint8_t *d
     return commit(score);
 }
 
+// The chroma among submit_v1's six planes: ref U, ref V, dis U, dis V, the order the passes read them in.
+static constexpr int kChromaPlanes[4] = { 1, 2, 4, 5 };
+
 // VMAF v1's way in with the chroma planes: planes and strides of the
 // reference's Y, U and V and the distorted's. A plane no metric reads is not
 // looked at.
@@ -249,7 +252,7 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
     const bool copied[2] = { reference_read(), score && distorted_read() };
     if ((copied[0] && !planes[0]) || (copied[1] && !planes[3]))
         return fail(-3, "a frame needs its reference picture, a scored one its distorted one too");
-    for (int plane : { 1, 2, 4, 5 }) {
+    for (int plane : kChromaPlanes) {
         // (VMAF on Cb or Cr: the reference's every frame, its motion)
         const bool needed = (score && (speed.on || chroma_copied())) || (plane < 3 && vmafPlanes.reads_chroma());
         if (needed && !planes[plane])
@@ -260,7 +263,7 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
                                                          : "MS-SSIM YUV needs the chroma planes");
     }
     if (conversion.on) {
-        for (int plane : { 1, 2, 4, 5 }) {
+        for (int plane : kChromaPlanes) {
             if (!planes[plane] && (plane < 3 || score))
                 return fail(-3, "the conversion needs the chroma planes");
         }
@@ -297,18 +300,16 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
     if (speed.on && score && !conversion.on) {
         const SpeedFeature &s = speed;
         uint8_t *chroma = (uint8_t *)s.slotParts[pendingIndex].speedChroma.mapped;
-        const int order[4] = { 1, 2, 4, 5 };  // ref U, ref V, dis U, dis V
         for (int i = 0; i < 4; ++i)
             job.planes[job.count++] = { chroma + (size_t)i * s.chromaPlaneBytes, s.chromaStrideBytes,
-                                        planes[order[i]], strides[order[i]], s.chromaW * sampleBytes, s.chromaH };
+                                        planes[kChromaPlanes[i]], strides[kChromaPlanes[i]], s.chromaW * sampleBytes, s.chromaH };
     }
     if (chroma_copied() && (score || vmafPlanes.reads_chroma())) {  // (unscored: the reference's, for VMAF's motion)
         const ChromaCopies &c = this->chroma;
         uint8_t *chroma = (uint8_t *)c.ciedeChroma[pendingIndex].mapped;
-        const int order[4] = { 1, 2, 4, 5 };  // ref U, ref V, dis U, dis V
         for (int i = 0; i < (score ? 4 : 2); ++i)
             job.planes[job.count++] = { chroma + (size_t)i * c.ciedePlaneBytes, c.ciedeStrideBytes,
-                                        planes[order[i]], strides[order[i]], c.ciedeW * sampleBytes, c.ciedeH };
+                                        planes[kChromaPlanes[i]], strides[kChromaPlanes[i]], c.ciedeW * sampleBytes, c.ciedeH };
     }
     copier.run();
     profiler.cpu_add(Profiler::kCpuCopy, copyStart);
@@ -343,14 +344,10 @@ int vv_context::upload(Buffer &target, const void *data, size_t bytes, VkDeviceS
     if (int error = staging.create(bytes, Memory::readback))
         return error;
     memcpy(staging.buffer.mapped, data, bytes);
-    const DeviceApi &vk = gpu.vk;
     VkCommandBuffer commands = slots[0].commands;
-    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk.vkBeginCommandBuffer(commands, &begin);
-    VkBufferCopy region = { 0, at, bytes };
-    vk.vkCmdCopyBuffer(commands, staging.buffer.buffer, target.buffer, 1, &region);
-    vk.vkEndCommandBuffer(commands);
-    const VkResult result = gpu.run_now(commands);
+    const VkBufferCopy region = { 0, at, bytes };
+    const VkResult result = gpu.run_now(commands, [&] {
+        gpu.vk.vkCmdCopyBuffer(commands, staging.buffer.buffer, target.buffer, 1, &region);
+    });
     return result == VK_SUCCESS ? 0 : fail(-1, "uploading a table to the GPU failed");
 }

@@ -450,9 +450,7 @@ int vv_context::build_passes()
 {
     if (!v1)
         return vmaf.build(build_env(), vmaf.logTable, 0);
-    const int error = vmafV1.build(build_env());
-    v1AdmEnd = scored.size();  // (scored holds VMAF v1's ADM passes only, until CAMBI's: vv_v1_cambi)
-    return error;
+    return vmafV1.build(build_env());
 }
 
 // The YUV context's metrics' starts (yuv_metrics.cpp's lines, after its checks common to all): each its own checks,
@@ -524,27 +522,21 @@ int vv_context::test_convert(int side, const uint16_t *const planes[3], const pt
     if (int error = back.create((VkDeviceSize)planeBytes + 2ull * chromaPlane, Memory::readback))
         return error;
     VkCommandBuffer cb = slots[0].commands;
-    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk.vkBeginCommandBuffer(cb, &begin);
-    if (upload.buffer.mapped) {
-        const VkBufferCopy whole = { 0, 0, conversion.convertSourceBytes };
-        vk.vkCmdCopyBuffer(cb, upload.buffer.buffer, conversion.convertSource.buffer, 1, &whole);
-        barrier(vk, cb, kTransfer, kCompute);
-    }
-    conversion.record(vk, pipelines, cb, 0, 1u << side, [](int) {});
-    barrier(vk, cb, kCompute, kTransfer);
-    const VkBufferCopy luma = { 0, 0, planeBytes };
-    vk.vkCmdCopyBuffer(cb, (side ? picDis : picRef).buffer, back.buffer.buffer, 1, &luma);
-    const VkBufferCopy chroma = { (VkDeviceSize)side * 2 * chromaPlane, planeBytes, 2ull * chromaPlane };
-    const Buffer &chromaTarget = speed.on ? speed.slotParts[0].speedChroma : conversion.convertChroma;
-    vk.vkCmdCopyBuffer(cb, chromaTarget.buffer, back.buffer.buffer, 1, &chroma);
-    VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vk.vkCmdPipelineBarrier(cb, kTransfer, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
-    vk.vkEndCommandBuffer(cb);
-    const VkResult result = gpu.run_now(cb);
+    const VkResult result = gpu.run_now(cb, [&] {
+        if (upload.buffer.mapped) {
+            const VkBufferCopy whole = { 0, 0, conversion.convertSourceBytes };
+            vk.vkCmdCopyBuffer(cb, upload.buffer.buffer, conversion.convertSource.buffer, 1, &whole);
+            barrier(vk, cb, kTransfer, kCompute);
+        }
+        conversion.record(vk, pipelines, cb, 0, 1u << side, [](int) {});
+        barrier(vk, cb, kCompute, kTransfer);
+        const VkBufferCopy luma = { 0, 0, planeBytes };
+        vk.vkCmdCopyBuffer(cb, (side ? picDis : picRef).buffer, back.buffer.buffer, 1, &luma);
+        const VkBufferCopy chroma = { (VkDeviceSize)side * 2 * chromaPlane, planeBytes, 2ull * chromaPlane };
+        const Buffer &chromaTarget = speed.on ? speed.slotParts[0].speedChroma : conversion.convertChroma;
+        vk.vkCmdCopyBuffer(cb, chromaTarget.buffer, back.buffer.buffer, 1, &chroma);
+        barrier(vk, cb, kTransfer, kHost);
+    });
     if (result == VK_SUCCESS) {
         const uint8_t *from = (const uint8_t *)back.buffer.mapped;
         for (int p = 0; p < 3; ++p) {

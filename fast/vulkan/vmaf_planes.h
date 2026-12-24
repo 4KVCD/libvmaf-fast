@@ -31,7 +31,7 @@ struct VmafPlanes {
         std::vector<std::pair<Bound, Bound>> from;  // a slot each: the reference's plane, the distorted's
         VmafFeatures vmaf;
         Buffer picRef, picDis, bandsRef[2], bandsDis[2];
-        // Its passes, a turn a level (overlapNext): motion's (every frame, by its parity), the scored frames'.
+        // Its passes: motion's (every frame, by its parity), the scored frames'.
         std::vector<Pass> motion[2], scored;
         Blocks<VmafRecord> records;
     };

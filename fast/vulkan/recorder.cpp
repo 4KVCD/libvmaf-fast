@@ -5,9 +5,8 @@
 // LICENSE at the root of this repository.
 //
 // A frame's GPU work recorded into its slot's command buffer (commit), in
-// steps: the frames in, the sums cleared, the passes (VMAF v1's in turns,
-// VMAF v0.6.1's by level, or one after the other when each is timed), VMAF v1's
-// reference kept, the sums out.
+// steps: the frames in, the sums cleared, the passes (in turns, or one after
+// the other when each is timed), VMAF v1's reference kept, the sums out.
 #include "context.h"
 
 int vv_context::commit(bool score)
@@ -64,27 +63,11 @@ int vv_context::commit(bool score)
     if (conversion.on)  // the frame's pictures converted on the GPU, ending with a barrier
         conversion.record(vk, pipelines, r.cb, slotIndex, score ? 3u : 1u,
                           [&](int label) { profiler.stamp(r.cb, slotIndex, label); });
-    const bool moves = !v1 || index >= vmafV1.motion_lag();
-    SpeedFeature::SlotPart *speedSlot = speed.on ? &speed.slotParts[slotIndex] : nullptr;
-    const std::vector<Pass> *lists[6] = { moves ? &motion[index % 2] : nullptr, score ? &scored : nullptr,
-                                          score && cambi.on ? &cambi.slotParts[slotIndex].keepPasses : nullptr,
-                                          // (shared and converting: from speedChroma, which the conversion
-                                          // writes; without shared, speedPasses read it)
-                                          score && speedSlot ? (speedSlot->chromaFromHost || (shared && conversion.on)
-                                                                    ? &speedSlot->speedPassesHost
-                                                                    : &speedSlot->speedPasses)
-                                                             : nullptr,
-                                          score && ciede.on ? &ciede.slotPasses[slotIndex] : nullptr,
-                                          score && msSsim.planes ? &msSsim.slotPasses[slotIndex] : nullptr };
-    if (shared && speedSlot)
-        speedSlot->chromaFromHost = false;  // the next frame's: from staging unless vv_chroma_staging says
-    const bool inTurns = !profiler.one_at_a_time() && !passLimit;
-    if (v1 && inTurns)
-        record_turns(r, lists, moves);
-    else if (inTurns)
-        record_levels(r, lists);
-    else
+    const std::vector<const PassList *> lists = frame_lists(r);
+    if (profiler.one_at_a_time() || passLimit)
         record_serial(r, lists);
+    else
+        record_turns(r, lists);
     if (v1 && !direct && !(skip & 1))  // read from its slot otherwise (staging()); only motion reads it
         keep_previous_reference(r);
     if (pictures)
@@ -198,101 +181,112 @@ inline void vv_context::record_pass(const Recording &r, const Pass &pass)
         vk.vkCmdDispatch(r.cb, pass.groups[0], pass.groups[1], pass.groups[2]);
 }
 
-// VMAF v1's features, independent of each other -- motion, ADM, CAMBI (and
-// its kept c-values), SpEED, CIEDE2000, MS-SSIM -- each a chain of passes that
-// wait for the one before, recorded in turns: a pass (or passes that overlap)
-// of each chain, then one barrier, so that each waits for its own chain's and
-// the others' passes run beside it (the small ones left the GPU idle between
-// barriers, at 1080p most).
-void vv_context::record_turns(const Recording &r, const std::vector<Pass> *const lists[6], bool moves)
+// The context's lists of passes, chain by chain, each with its place in a
+// frame: called once a feature's passes are in (compile_pipelines).
+//
+// The turn a chain of VMAF v1's context starts in: CIEDE2000's single pass
+// and MS-SSIM's first turn alone, then motion, ADM and CAMBI's first pass
+// (FRONT) together, SpEED with CAMBI's second (the best of the orders tried
+// on a Radeon 780M, by a few percent; CAMBI then started with a CLEAR pass at
+// turn 0, beside CIEDE2000 and MS-SSIM, since gone: the rest as tuned). VMAF
+// on planes' with motion's.
+void vv_context::list_passes()
 {
-    std::vector<std::vector<const Pass *>> chains(6);
-    if (moves)
-        for (const Pass &pass : motion[r.index % 2]) chains[0].push_back(&pass);
-    if (r.score) {
-        for (size_t i = 0; i < v1AdmEnd && i < scored.size(); ++i) chains[1].push_back(&scored[i]);
-        for (size_t i = v1AdmEnd; i < scored.size(); ++i) chains[2].push_back(&scored[i]);
-        if (cambi.on)
-            for (const Pass &pass : cambi.slotParts[r.slotIndex].keepPasses) chains[2].push_back(&pass);
-    }
-    for (int c = 3; c < 6; ++c)
-        if (lists[c])
-            for (const Pass &pass : *lists[c]) chains[(size_t)c].push_back(&pass);
-    // VMAF on planes: a chain for each plane's motion (every frame) and one for its VIF and ADM.
-    for (const VmafPlanes::Plane &plane : vmafPlanes.planes) {
-        if (!plane.w)
-            continue;
-        chains.emplace_back();
-        for (const Pass &pass : plane.motion[r.index % 2]) chains.back().push_back(&pass);
-        if (r.score) {
-            chains.emplace_back();
-            for (const Pass &pass : plane.scored) chains.back().push_back(&pass);
+    passLists.clear();
+    auto add = [&](std::vector<Pass> &passes, int chain, size_t firstTurn, bool everyFrame = false, int parity = -1,
+                   int slot = -1) {
+        if (passes.empty())
+            return;
+        PassList list = { &passes, chain, firstTurn, everyFrame, parity, slot, {} };
+        const bool byLevel = !v1 || chain >= PassList::kPlanes;  // (VmafFeatures' lists)
+        bool overlaps = false;  // the pass before, the one at hand
+        for (const Pass &pass : passes) {
+            if (byLevel)
+                list.turns.resize(std::max<size_t>(list.turns.size(), pass.level + 1));
+            else if (!overlaps)
+                list.turns.emplace_back();
+            (byLevel ? list.turns[pass.level] : list.turns.back()).push_back(&pass);
+            overlaps = pass.overlapNext;
         }
+        passLists.push_back(std::move(list));
+    };
+    const size_t first = v1 ? 1 : 0;
+    for (int parity = 0; parity < 2; ++parity)
+        add(motion[parity], PassList::kMotion, first, true, parity);
+    add(scored, PassList::kScored, first);
+    add(cambi.passes, PassList::kCambi, 1);
+    for (size_t i = 0; i < cambi.slotParts.size(); ++i)
+        add(cambi.slotParts[i].keepPasses, PassList::kCambi, 1, false, -1, (int)i);
+    for (size_t i = 0; i < speed.slotParts.size(); ++i) {  // (a frame takes one of the two: frame_lists)
+        add(speed.slotParts[i].speedPasses, PassList::kSpeed, 2, false, -1, (int)i);
+        add(speed.slotParts[i].speedPassesHost, PassList::kSpeed, 2, false, -1, (int)i);
     }
-    std::vector<size_t> at(chains.size());
-    // The stage each chain starts at: CIEDE2000's single pass and MS-SSIM's
-    // first turn alone, then motion, ADM and CAMBI's first pass (FRONT)
-    // together, SpEED with CAMBI's second (the best of the orders tried on a
-    // Radeon 780M, by a few percent; CAMBI then started with a CLEAR pass at
-    // stage 0, beside CIEDE2000 and MS-SSIM, since gone: the rest as tuned).
-    // VMAF on planes' with motion's.
-    const int offsets[6] = { 1, 1, 1, 2, 0, 0 };
-    int stage = 0;
-    for (bool waiting = true; waiting; ++stage) {
-        waiting = false;
-        bool recorded = false;
-        for (size_t c = 0; c < chains.size(); ++c) {
-            if (at[c] < chains[c].size()) waiting = true;
-            if (stage < (c < 6 ? offsets[c] : 1)) continue;
-            while (at[c] < chains[c].size()) {  // the chain's next pass, with those it overlaps
-                const Pass &pass = *chains[c][at[c]++];
-                record_pass(r, pass);
-                recorded = true;
-                if (!pass.overlapNext)
-                    break;
-            }
-        }
-        if (recorded)
-            barrier(r.vk, r.cb, kCompute, kCompute | kTransfer | kIndirect);
+    for (size_t i = 0; i < ciede.slotPasses.size(); ++i)
+        add(ciede.slotPasses[i], PassList::kCiede, 0, false, -1, (int)i);
+    for (size_t i = 0; i < msSsim.slotPasses.size(); ++i)
+        add(msSsim.slotPasses[i], PassList::kMsSsim, 0, false, -1, (int)i);
+    for (int p = 0; p < 3; ++p) {
+        VmafPlanes::Plane &plane = vmafPlanes.planes[p];
+        for (int parity = 0; parity < 2; ++parity)
+            add(plane.motion[parity], PassList::kPlanes + 2 * p, 1, true, parity);
+        add(plane.scored, PassList::kPlanes + 2 * p + 1, 1);
     }
 }
 
-// VMAF v0.6.1 and NEG level by level, a barrier after each: the passes that
-// depend on no other of the level (motion, VIF's and ADM's chains) overlap,
-// and the GPU is not drained between every two. The motion and scored lists
-// share no buffer (Pass::level is within a list): their levels run together.
-void vv_context::record_levels(const Recording &r, const std::vector<Pass> *const lists[6])
+// The lists a frame runs, chain by chain.
+std::vector<const PassList *> vv_context::frame_lists(const Recording &r)
 {
-    uint32_t levels = 0;
-    for (int l = 0; l < 6; ++l)
-        for (size_t i = 0; lists[l] && i < lists[l]->size(); ++i)
-            levels = std::max(levels, (*lists[l])[i].level + 1);
-    for (uint32_t level = 0; level < levels; ++level) {
-        for (int l = 0; l < 6; ++l)
-            for (size_t i = 0; lists[l] && i < lists[l]->size(); ++i)
-                if ((*lists[l])[i].level == level)
-                    record_pass(r, (*lists[l])[i]);
-        barrier(r.vk, r.cb, kCompute, kCompute | kTransfer);
+    const std::vector<Pass> *notTaken = nullptr;  // of SpEED's two lists
+    if (speed.on) {
+        SpeedFeature::SlotPart &part = speed.slotParts[r.slotIndex];
+        // (shared and converting: from speedChroma, which the conversion writes; without shared, speedPasses read it)
+        notTaken = part.chromaFromHost || (shared && conversion.on) ? &part.speedPasses : &part.speedPassesHost;
+        part.chromaFromHost = false;  // the next frame's: from staging unless vv_chroma_staging says
+    }
+    std::vector<const PassList *> lists;
+    for (const PassList &list : passLists) {
+        if ((r.score || list.everyFrame) && (list.parity < 0 || list.parity == (int)(r.index % 2))
+            && (list.slot < 0 || list.slot == (int)r.slotIndex) && list.passes != notTaken
+            && !(v1 && list.chain == PassList::kMotion && r.index < vmafV1.motion_lag()))
+            lists.push_back(&list);
+    }
+    return lists;
+}
+
+// A frame's passes in turns: a turn of each chain, then one barrier, so that
+// each waits for its own chain's and the others' passes run beside it (the
+// small ones left the GPU idle between barriers, at 1080p most).
+void vv_context::record_turns(const Recording &r, const std::vector<const PassList *> &lists)
+{
+    std::vector<size_t> starts;  // the turn each list starts in: its chain's first, or after the chain's list before
+    size_t turns = 0;
+    for (size_t i = 0; i < lists.size(); ++i) {
+        const bool follows = i > 0 && lists[i - 1]->chain == lists[i]->chain;
+        starts.push_back(follows ? starts[i - 1] + lists[i - 1]->turns.size() : lists[i]->firstTurn);
+        turns = std::max(turns, starts[i] + lists[i]->turns.size());
+    }
+    for (size_t turn = 0; turn < turns; ++turn) {
+        bool recorded = false;
+        for (size_t i = 0; i < lists.size(); ++i) {
+            if (turn < starts[i] || turn - starts[i] >= lists[i]->turns.size())
+                continue;
+            for (const Pass *pass : lists[i]->turns[turn - starts[i]])
+                record_pass(r, *pass);
+            recorded = true;
+        }
+        if (recorded)  // (kIndirect: CAMBI's kept c-values, in a VMAF v1 context)
+            barrier(r.vk, r.cb, kCompute, kCompute | kTransfer | (v1 ? kIndirect : 0));
     }
 }
 
 // Each pass timed, and pass limits (the diagnosis): the passes in their order, each
 // finished before the next (its timestamp, its buffers).
-void vv_context::record_serial(const Recording &r, const std::vector<Pass> *const lists[6])
+void vv_context::record_serial(const Recording &r, const std::vector<const PassList *> &lists)
 {
-    std::vector<const std::vector<Pass> *> all(lists, lists + 6);
-    for (const VmafPlanes::Plane &plane : vmafPlanes.planes) {  // VMAF on planes'
-        if (plane.w) {
-            all.push_back(&plane.motion[r.index % 2]);
-            all.push_back(r.score ? &plane.scored : nullptr);
-        }
-    }
-    for (const std::vector<Pass> *list : all) {
-        if (!list)
-            continue;
+    for (const PassList *list : lists) {
         int done = 0;
-        for (const Pass &pass : *list) {
-            if (list == &scored && passLimit && done++ >= passLimit)
+        for (const Pass &pass : *list->passes) {
+            if (list->chain == PassList::kScored && passLimit && done++ >= passLimit)
                 break;
             if (!pass.groups[0] || !pass.groups[1])
                 continue;
@@ -320,9 +314,5 @@ void vv_context::read_back(const Recording &r)
     VkBufferCopy back = { 0, 0, (VkDeviceSize)vmafPlanes.sums * 8 };
     r.vk.vkCmdCopyBuffer(r.cb, acc.buffer, r.slot.result.buffer, 1, &back);
     profiler.stamp(r.cb, r.slotIndex, Profiler::kCopies);
-    VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    r.vk.vkCmdPipelineBarrier(r.cb, kCompute | kTransfer, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0,
-                              nullptr);
+    barrier(r.vk, r.cb, kCompute | kTransfer, kHost);
 }

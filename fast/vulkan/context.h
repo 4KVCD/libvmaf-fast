@@ -54,7 +54,7 @@ struct vv_context {
     VmafFeatures vmaf;
     VmafV1Features vmafV1;
     int skip = 0;  // timing tests: 1 = no motion, 2 = no VIF, 4 = no ADM
-    int passLimit = 0;  // timing tests: only the first N scored passes
+    int passLimit = 0;  // timing tests: only the first N of VMAF's own passes (CAMBI's all run)
     uint32_t strideBytes = 0, planeBytes = 0;
     // The first passes read each pair's frames where they were written (the
     // frame slot's staging buffers: the reference's in staging, the
@@ -96,8 +96,8 @@ struct vv_context {
     Buffer picRef, picDis, divTable, bandsRef[2], bandsDis[2], acc;
 
     std::vector<Pass> motion[2];  // by frame parity
-    std::vector<Pass> scored;     // VIF and ADM (and VMAF v1's CAMBI)
-    size_t v1AdmEnd = 0;          // VMAF v1: scored's ADM passes, before CAMBI's
+    std::vector<Pass> scored;     // VIF and ADM
+    std::vector<PassList> passLists;  // these and the features' own, with their places in a frame (list_passes)
 
     // VMAF v1's CAMBI (vv_v1_cambi), SpEED chroma (vv_v1_speed), CIEDE2000
     // (vv_v1_ciede) and MS-SSIM (vv_v1_ms_ssim) on the GPU, each started
@@ -301,9 +301,10 @@ struct vv_context {
     void record_inputs(const Recording &r);
     void clear_sums(const Recording &r);
     void record_pass(const Recording &r, const Pass &pass);
-    void record_turns(const Recording &r, const std::vector<Pass> *const lists[6], bool moves);
-    void record_levels(const Recording &r, const std::vector<Pass> *const lists[6]);
-    void record_serial(const Recording &r, const std::vector<Pass> *const lists[6]);
+    void list_passes();
+    std::vector<const PassList *> frame_lists(const Recording &r);
+    void record_turns(const Recording &r, const std::vector<const PassList *> &lists);
+    void record_serial(const Recording &r, const std::vector<const PassList *> &lists);
     void keep_previous_reference(const Recording &r);
     void read_back(const Recording &r);
     Slot *pending = nullptr;

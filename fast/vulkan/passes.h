@@ -52,7 +52,7 @@ struct Pass {
     uint32_t groups[3];
     // Its buffers, and its dependency level in its list: one more than the
     // highest of the earlier passes it shares a buffer with (PassBuilder::
-    // shares). The passes of a level run with no barrier between them.
+    // shares). VMAF v0.6.1's lists run a level a turn (PassList::turns).
     const Buffer *bound[9];  // kMaxBindings
     uint32_t boundCount;
     uint32_t level;
@@ -61,9 +61,9 @@ struct Pass {
     // Per slot, where the pass reads the slot's own staging buffer (VMAF v1's
     // passes that read the pictures): the set for each slot, in place of `set`.
     std::vector<VkDescriptorSet> slotSets;
-    // Independent of the pass after it (neither writes what the other reads
-    // or writes): no barrier between them, so that the GPU runs them together
-    // (but when profiling times each pass).
+    // VMAF v1's and the other metrics' lists: independent of the pass after
+    // it (neither writes what the other reads or writes), so in one turn with
+    // it (PassList::turns).
     bool overlapNext = false;
     // vv_pictures: which of VMAF v1's passes that read the pictures it is,
     // their textures bound and places pushed each frame (PictureRole).
@@ -74,6 +74,22 @@ struct Pass {
 // ADM's scale 0 (both pictures' luma), CAMBI's FRONT (the distorted luma) and
 // SpEED's DEC (both pictures' chroma).
 enum PictureRole { kPictureNone, kPictureMotion, kPictureAdm, kPictureCambi, kPictureSpeed };
+
+// One of the context's lists of passes: which frames run it, and where in a
+// frame (vv_context::list_passes, the one place that names a feature's lists).
+struct PassList {
+    // The lists of one chain run one after the other, each pass waiting for
+    // the one before it but those of its turn; the chains are independent of
+    // each other. kPlanes and on: VMAF on planes', two a plane.
+    enum Chain { kMotion, kScored, kCambi, kSpeed, kCiede, kMsSsim, kPlanes };
+    std::vector<Pass> *passes;
+    int chain;
+    size_t firstTurn;  // the turn its chain starts in (vv_context::record_turns)
+    bool everyFrame;   // not only the scored frames
+    int parity, slot;  // only the frames of this parity, in this slot (-1: any)
+    // The passes in turns: those of a turn run with no barrier between them.
+    std::vector<std::vector<const Pass *>> turns;
+};
 
 // A buffer a pass binds, or part of one (at a multiple of the storage
 // buffers' offset alignment).
@@ -174,6 +190,7 @@ template <typename Slots, typename F> int PassBuilder::per_slot(std::vector<Pass
 const VkPipelineStageFlags kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 const VkPipelineStageFlags kTransfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
 const VkPipelineStageFlags kIndirect = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;  // (a dispatch's arguments too)
+const VkPipelineStageFlags kHost = VK_PIPELINE_STAGE_HOST_BIT;  // (the CPU reading mapped memory, once the GPU is done)
 
 // What the stages before the barrier wrote, for every access of the stages
 // after it: only accesses those stages can make, as Vulkan allows no others.
@@ -190,6 +207,8 @@ inline void barrier(const DeviceApi &vk, VkCommandBuffer commands, VkPipelineSta
         memory.dstAccessMask |= VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     if (to & kIndirect)
         memory.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    if (to & kHost)
+        memory.dstAccessMask |= VK_ACCESS_HOST_READ_BIT;
     vk.vkCmdPipelineBarrier(commands, from, to, 0, 1, &memory, 0, nullptr, 0, nullptr);
 }
 

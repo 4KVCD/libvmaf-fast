@@ -8,22 +8,7 @@
 // a plane.
 #include "vmaf_planes.h"
 
-#include <algorithm>
-
 namespace vv {
-
-namespace {
-
-// A list's passes level by level, those of a level overlapping (Pass::overlapNext): the turns record_turns records
-// them in (its chains are VMAF v1's, whose passes say which overlap; VmafFeatures' say their level).
-void turns_by_level(std::vector<Pass> &list)
-{
-    std::stable_sort(list.begin(), list.end(), [](const Pass &a, const Pass &b) { return a.level < b.level; });
-    for (size_t i = 0; i < list.size(); ++i)
-        list[i].overlapNext = i + 1 < list.size() && list[i + 1].level == list[i].level;
-}
-
-} // namespace
 
 int VmafPlanes::enable(const BuildEnv &env, Buffer &logTable)
 {
@@ -75,8 +60,6 @@ int VmafPlanes::enable(const BuildEnv &env, Buffer &logTable)
         builder.pushed = false;
         if (error)
             return error;
-        for (std::vector<Pass> *list : { &plane.motion[0], &plane.motion[1], &plane.scored })
-            turns_by_level(*list);
     }
     sums = kSlots + blocks * kVmafSlots;
     return env.compile();

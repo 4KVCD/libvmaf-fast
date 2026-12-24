@@ -66,8 +66,18 @@ struct VulkanDevice {
 
     // A command buffer submitted, signalling `fence` when done, after `wait` reaches `value` when given.
     VkResult submit(VkCommandBuffer commands, VkFence fence, VkSemaphore wait, uint64_t value);
-    // One command buffer run to its end (set-up, tests): submitted, then the device waited for.
-    VkResult run_now(VkCommandBuffer commands);
+    // Commands run to their end (set-up, tests): what `record` records into `commands`, submitted, then the device
+    // waited for.
+    template <typename Record> VkResult run_now(VkCommandBuffer commands, Record record)
+    {
+        VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk.vkBeginCommandBuffer(commands, &begin);
+        record();
+        vk.vkEndCommandBuffer(commands);
+        return submit_and_wait(commands);
+    }
+    VkResult submit_and_wait(VkCommandBuffer commands);
     // The queue's submissions so far, these two's (vv_counts)
     uint64_t submitted()
     {

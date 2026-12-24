@@ -330,19 +330,12 @@ int vv_context::read_buffer(int which, void *out, uint64_t bytes)
         return error;
     const DeviceApi &vk = gpu.vk;
     VkCommandBuffer cb = slots[0].commands;
-    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk.vkResetCommandBuffer(cb, 0);
-    vk.vkBeginCommandBuffer(cb, &begin);
-    barrier(vk, cb, kCompute | kTransfer, kTransfer);
-    VkBufferCopy region = { 0, 0, bytes };
-    vk.vkCmdCopyBuffer(cb, source->buffer, readback.buffer.buffer, 1, &region);
-    VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vk.vkCmdPipelineBarrier(cb, kTransfer, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
-    vk.vkEndCommandBuffer(cb);
-    const VkResult result = gpu.run_now(cb);
+    const VkResult result = gpu.run_now(cb, [&] {
+        barrier(vk, cb, kCompute | kTransfer, kTransfer);
+        const VkBufferCopy region = { 0, 0, bytes };
+        vk.vkCmdCopyBuffer(cb, source->buffer, readback.buffer.buffer, 1, &region);
+        barrier(vk, cb, kTransfer, kHost);
+    });
     if (result == VK_SUCCESS)
         memcpy(out, readback.buffer.mapped, (size_t)bytes);
     return result == VK_SUCCESS ? 0 : fail(-1, "reading a GPU buffer failed");

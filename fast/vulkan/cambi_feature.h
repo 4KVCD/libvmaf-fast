@@ -212,6 +212,7 @@ struct CambiFeature {
     V1CambiOptions cambiOptions = {};
     V1CambiConstants cambiConst = {};
     Buffer cambiReciprocal, cambiHist, cambiState;
+    std::vector<Pass> passes;  // a scored frame's (then its slot's keepPasses)
     // A scale's filtered image, 16 bits a pixel with its mask in bit 15 (MASKED in shaders/cambi.slang) and
     // its rows on a multiple of 4 pixels (filtered_stride), and its c-values, whose rows are not padded.
     Buffer cambiFiltered[V1_CAMBI_SCALES], cambiC[V1_CAMBI_SCALES];
@@ -224,8 +225,8 @@ struct CambiFeature {
     std::vector<SlotPart> slotParts;  // a slot each
     CambiPool cambiPool;  // (after cambiConst, which its scorer reads: destroyed first)
 
-    // Its buffers and passes (after VMAF v1's in env.scored, and each slot's
-    // copies of the kept c-values); `values` as vv_v1_cambi's options.
+    // Its buffers and passes (and each slot's copies of the kept c-values);
+    // `values` as vv_v1_cambi's options.
     int enable(const BuildEnv &env, const double *values);
     // A scored frame's CAMBI score (cambi.c's, with cambi_max_val) from its
     // sums and the scales pooled on the CPU (`pooled`, bits `pooledScales`):

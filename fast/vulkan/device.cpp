@@ -416,7 +416,7 @@ VkResult VulkanDevice::submit(VkCommandBuffer commands, VkFence fence, VkSemapho
     return vk.vkQueueSubmit(queue, 1, &submitInfo, fence);
 }
 
-VkResult VulkanDevice::run_now(VkCommandBuffer commands)
+VkResult VulkanDevice::submit_and_wait(VkCommandBuffer commands)
 {
     VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     submit.commandBufferCount = 1;
