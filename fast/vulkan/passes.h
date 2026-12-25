@@ -174,7 +174,7 @@ private:
 
     VulkanDevice &gpu;
     Pipelines &pipelines;
-    VkDescriptorPool pool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorPool> pools;
 };
 
 template <typename Slots, typename F> int PassBuilder::per_slot(std::vector<Pass> &list, Slots &slots, F bound)

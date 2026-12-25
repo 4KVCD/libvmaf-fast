@@ -37,6 +37,35 @@ struct ChromaCopies {
 // What chroma-reading passes read a slot's chroma planes from (vv_context::chroma_planes).
 using ChromaPlanes = std::function<Bound(Slot &slot)>;
 
+// Shared luma/chroma buffer binding + word offsets for per-plane GPU metrics.
+struct PlaneBinding {
+    Bound ref, dis;
+    uint32_t stride, refFirst, disFirst;
+};
+
+inline PlaneBinding plane_binding(const BuildEnv &env, Slot &slot, const ChromaCopies &chroma,
+                                  const ChromaPlanes &chromaPlanes, bool fromSlot, int plane)
+{
+    if (plane == 0)
+        return { fromSlot ? env.slot_ref(slot) : Bound(&env.picRef),
+                 fromSlot ? env.slot_dis(slot) : Bound(&env.picDis),
+                 env.strideBytes / 4, 0, 0 };
+    const Bound c = chromaPlanes(slot);
+    return { c, c, chroma.strideBytes / 4,
+             (uint32_t)(plane - 1) * chroma.planeBytes / 4,
+             (uint32_t)(plane + 1) * chroma.planeBytes / 4 };
+}
+
+// ssim_tools.c's ssim_default_constants (K1 = 0.01, K2 = 0.03, L = 255) in float.
+inline void ssim_default_constants(float constants[3])
+{
+    const int L = 255;
+    const float K1 = 0.01f, K2 = 0.03f;
+    constants[0] = (K1 * L) * (K1 * L);
+    constants[1] = (K2 * L) * (K2 * L);
+    constants[2] = constants[1] / 2.0f;
+}
+
 // CIEDE2000 (vv_v1_ciede, shaders/ciede.slang): from the luma the features
 // read and the chroma planes, a pass a slot.
 struct CiedeFeature {

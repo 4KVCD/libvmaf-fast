@@ -171,10 +171,11 @@ int vv_context::chroma_staging(uint8_t **planes, uint32_t *stride)
         return fail(-3, "this context reads the pictures where a decoder left them (vv_pictures)");
     if (conversion.on || convertsShared)
         return fail(-3, "this context converts its pictures: their chroma is the conversion's");
-    SpeedFeature::SlotPart &part = speed.slotParts[(size_t)(pending - slots.data())];
-    uint8_t *chroma = (uint8_t *)part.speedChroma.mapped;
+    const size_t slotIndex = (size_t)(pending - slots.data());
+    SpeedFeature::SlotPart &part = speed.slotParts[slotIndex];
+    uint8_t *chromaBuf = (uint8_t *)speed.chroma_buffer(slotIndex, chroma).mapped;
     for (int i = 0; i < 4; ++i)
-        planes[i] = chroma + (size_t)i * speed.chromaPlaneBytes;
+        planes[i] = chromaBuf + (size_t)i * speed.chromaPlaneBytes;
     *stride = speed.chromaStrideBytes;
     if (shared)
         part.chromaFromHost = true;  // SpEED reads this frame's from here

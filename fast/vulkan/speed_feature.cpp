@@ -12,7 +12,7 @@ namespace vv {
 // SpEED chroma's passes, per slot (each reads its frame's chroma planes and
 // writes its slot's filtered ones): DEC and BLUR of shaders/speed.slang, on
 // 4:2:0's chroma, w/2 x h/2 as libvmaf's init_chroma takes it.
-int SpeedFeature::enable(const BuildEnv &env, const double *values, bool convertsShared)
+int SpeedFeature::enable(const BuildEnv &env, const double *values, bool convertsShared, ChromaCopies &chromaCopies)
 {
     // What the passes are built from, by the names it had as the context's.
     VulkanDevice &gpu = env.gpu;
@@ -63,7 +63,12 @@ int SpeedFeature::enable(const BuildEnv &env, const double *values, bool convert
         return error;
     const uint32_t sampleBytes = bpc > 8 ? 2 : 1;
     chromaStrideBytes = (chromaW * sampleBytes + 3) & ~3u;
-    chromaPlaneBytes = chromaStrideBytes * chromaH;
+    chromaPlaneBytes = (chromaStrideBytes * chromaH + 255) & ~255u;
+    usesSharedChroma = !convertsShared && !pictures;
+    if (usesSharedChroma) {
+        if (int error = chromaCopies.make(env, false))
+            return error;
+    }
     const VkDeviceSize operating = (VkDeviceSize)f.operating_w * f.operating_h;
     std::vector<float> taps(f.antialias, f.antialias + f.antialias_taps);
     taps.insert(taps.end(), f.blur, f.blur + f.blur_taps);
@@ -85,9 +90,9 @@ int SpeedFeature::enable(const BuildEnv &env, const double *values, bool convert
         // context has no Resizable BAR uploads, and the planes would cross PCIe twice: an RTX 5090's 4K
         // HDR pair, convert_resize_float 0.4 -> 6.7 ms, speed_dec 0.02 -> 0.30.
         // Of those, the first slot's serves them all: a frame's work waits for the one before's (commit).)
-        Buffer &planes = slotParts[convertsShared ? 0 : i].speedChroma;
+        Buffer &planes = usesSharedChroma ? chromaCopies.buffers[i] : slotParts[convertsShared ? 0 : i].speedChroma;
         const VkDeviceSize chromaBytes = pictures ? 4 : (VkDeviceSize)chromaPlaneBytes * 4;
-        if (!convertsShared || i == 0) {
+        if (!usesSharedChroma && (!convertsShared || i == 0)) {
             if (int error = gpu.create_buffer(planes, chromaBytes, convertsShared ? Memory::device : Memory::upload))
                 return error;
         }

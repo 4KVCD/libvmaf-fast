@@ -58,11 +58,13 @@ struct Conversion {
     // The chroma target's row bytes: SpEED's chroma upload buffer's, or
     // convertChroma's in the same layout.
     static uint32_t chroma_stride_bytes(int w) { return ((uint32_t)(w / 2) * 2 + 3) & ~3u; }
+    static uint32_t chroma_plane_bytes(int w, int h) { return (chroma_stride_bytes(w) * (uint32_t)(h / 2) + 255) & ~255u; }
 
     // The plans (`words[i]` words each, as vv_v1_convert's) checked, the
     // buffers made and the passes built and compiled; `speed`: SpEED's chroma,
     // which the conversion writes where SpEED is started.
-    int enable(const BuildEnv &env, const uint32_t *const plans[2], const size_t words[2], SpeedFeature &speed);
+    int enable(const BuildEnv &env, const uint32_t *const plans[2], const size_t words[2], SpeedFeature &speed,
+               ChromaCopies &sharedChroma);
     // The steps of the sides in `sides` (bit 0 the reference, 1 the distorted),
     // a barrier after each step of both; `stamp(shader)` after each.
     template <typename Stamp>
@@ -74,7 +76,7 @@ struct Conversion {
 
 private:
     int load_plan(int side, const uint32_t *plan, size_t words, int w, int h);
-    int add_side(const BuildEnv &env, int side, SpeedFeature &speed);
+    int add_side(const BuildEnv &env, int side, SpeedFeature &speed, ChromaCopies &sharedChroma);
 };
 
 template <typename Stamp>

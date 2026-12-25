@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "build_env.h"
+#include "ciede_ms_ssim.h"
 #include "frame_records.h"
 #include "v1_speed.h"
 
@@ -167,6 +168,7 @@ struct SpeedFeature {
     V1SpeedOptions speedOptions = {};
     V1SpeedFilters speedFilters = {};
     uint32_t chromaW = 0, chromaH = 0, chromaStrideBytes = 0, chromaPlaneBytes = 0;
+    bool usesSharedChroma = false;  // true when host-uploaded chroma shares vv_context::chroma.buffers
     Buffer speedFilterTaps, speedOperating, speedScaling;
     struct SlotPart {
         Buffer speedChroma;  // the pair's chroma planes (host-visible; `convertsShared`: the GPU's own, made for the first slot only)
@@ -181,10 +183,15 @@ struct SpeedFeature {
     std::vector<SlotPart> slotParts;  // a slot each
     SpeedPool speedPool;
 
+    Buffer &chroma_buffer(size_t slotIndex, ChromaCopies &sharedChroma)
+    {
+        return usesSharedChroma ? sharedChroma.buffers[slotIndex] : slotParts[slotIndex].speedChroma;
+    }
+
     // Its buffers and each slot's passes; `values` as vv_v1_speed's options;
     // `convertsShared`: the chroma is the conversion's, from a decoder's
     // pictures (vv_context::convertsShared).
-    int enable(const BuildEnv &env, const double *values, bool convertsShared);
+    int enable(const BuildEnv &env, const double *values, bool convertsShared, ChromaCopies &sharedChroma);
 };
 
 } // namespace vv

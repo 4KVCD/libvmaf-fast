@@ -68,7 +68,7 @@ VkResult Pipelines::compile_one(int shader, const std::vector<uint32_t> &words, 
     info.layout = pipeline.layout;
     if (!gpu.statsFile.empty())
         info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
-    return vk.vkCreateComputePipelines(gpu.device, VK_NULL_HANDLE, 1, &info, nullptr, out);
+    return vk.vkCreateComputePipelines(gpu.device, gpu.pipelineCache, 1, &info, nullptr, out);
 }
 
 // Every pass's pipeline: those not made yet compiled (a specialized shader
@@ -117,8 +117,46 @@ int Pipelines::compile(const std::vector<Pass *> &passes)
     {
         static std::mutex compiling;  // every context's, in this process
         const std::lock_guard<std::mutex> lock(compiling);
-        for (Job &job : jobs)
-            job.result = compile_one(job.shader, job.words, &job.made);
+        if (gpu.statsFile.empty() && jobs.size() > 1) {
+            const size_t n = jobs.size();
+            std::vector<VkComputePipelineCreateInfo> infos(n);
+            std::vector<VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT> required(n);
+            std::vector<std::vector<VkSpecializationMapEntry>> entries(n);
+            std::vector<VkSpecializationInfo> specs(n);
+            std::vector<VkPipeline> handles(n, VK_NULL_HANDLE);
+            for (size_t i = 0; i < n; ++i) {
+                const Pipeline &pipeline = items[jobs[i].shader];
+                VkComputePipelineCreateInfo &info = infos[i];
+                info = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+                info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                info.stage.module = pipeline.module;
+                info.stage.pName = "main";
+                if (gpu.subgroupSizeControl && subgroupSizes[jobs[i].shader]) {
+                    required[i] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT };
+                    required[i].requiredSubgroupSize = subgroupSizes[jobs[i].shader];
+                    info.stage.pNext = &required[i];
+                }
+                if (pipeline.specialized) {
+                    entries[i].resize(jobs[i].words.size());
+                    for (uint32_t k = 0; k < (uint32_t)jobs[i].words.size(); ++k)
+                        entries[i][k] = { k, 4 * k, 4 };
+                    specs[i] = { (uint32_t)jobs[i].words.size(), entries[i].data(), jobs[i].words.size() * 4,
+                                 jobs[i].words.data() };
+                    info.stage.pSpecializationInfo = &specs[i];
+                }
+                info.layout = pipeline.layout;
+            }
+            const VkResult batch =
+                gpu.vk.vkCreateComputePipelines(gpu.device, gpu.pipelineCache, (uint32_t)n, infos.data(), nullptr, handles.data());
+            for (size_t i = 0; i < n; ++i) {
+                jobs[i].made = handles[i];
+                jobs[i].result = handles[i] ? VK_SUCCESS : (batch != VK_SUCCESS ? batch : VK_ERROR_UNKNOWN);
+            }
+        } else {
+            for (Job &job : jobs)
+                job.result = compile_one(job.shader, job.words, &job.made);
+        }
     }
     int error = 0;
     for (Job &job : jobs) {
@@ -298,15 +336,13 @@ void Pipelines::write_stats(const char *name, VkPipeline pipeline)
 
 PassBuilder::~PassBuilder()
 {
-    if (pool)
-        gpu.vk.vkDestroyDescriptorPool(gpu.device, pool, nullptr);
+    for (VkDescriptorPool p : pools)
+        if (p)
+            gpu.vk.vkDestroyDescriptorPool(gpu.device, p, nullptr);
 }
 
 // A set a pass, and one a frame slot more for each pass that reads the
-// frames: at 16 slots, VMAF v1 with CAMBI and SpEED about 150 passes and 7
-// a slot, CIEDE2000 16, MS-SSIM YUV 27 a slot, VMAF on three planes in
-// place about 80 and 12 a slot: about 1000 sets together; 2048 for room
-// (a few hundred KB of descriptors). VMAF v0.6.1 fewer.
+// frames: allocates in 2048-set chunks and chains a new pool on exhaustion.
 int PassBuilder::create_pool()
 {
     const VkDescriptorPoolSize poolSizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048 * kMaxBindings },
@@ -315,20 +351,31 @@ int PassBuilder::create_pool()
     descriptorInfo.maxSets = 2048;
     descriptorInfo.poolSizeCount = 2;
     descriptorInfo.pPoolSizes = poolSizes;
-    if (gpu.vk.vkCreateDescriptorPool(gpu.device, &descriptorInfo, nullptr, &pool) != VK_SUCCESS)
+    VkDescriptorPool made = VK_NULL_HANDLE;
+    if (gpu.vk.vkCreateDescriptorPool(gpu.device, &descriptorInfo, nullptr, &made) != VK_SUCCESS)
         return fail(-1, "vkCreateDescriptorPool failed");
+    pools.push_back(made);
     return 0;
 }
 
 VkDescriptorSet PassBuilder::descriptor_set(int shader, const std::vector<Bound> &bound)
 {
     const DeviceApi &vk = gpu.vk;
+    if (pools.empty() && create_pool() != 0)
+        return VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo allocate = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    allocate.descriptorPool = pool;
+    allocate.descriptorPool = pools.back();
     allocate.descriptorSetCount = 1;
     allocate.pSetLayouts = &pipelines[shader].setLayout;
-    if (vk.vkAllocateDescriptorSets(gpu.device, &allocate, &set) != VK_SUCCESS)
+    VkResult rc = vk.vkAllocateDescriptorSets(gpu.device, &allocate, &set);
+    if (rc == VK_ERROR_OUT_OF_POOL_MEMORY || rc == VK_ERROR_FRAGMENTED_POOL) {
+        if (create_pool() != 0)
+            return VK_NULL_HANDLE;
+        allocate.descriptorPool = pools.back();
+        rc = vk.vkAllocateDescriptorSets(gpu.device, &allocate, &set);
+    }
+    if (rc != VK_SUCCESS)
         return VK_NULL_HANDLE;
     VkDescriptorBufferInfo infos[kMaxBindings];
     VkWriteDescriptorSet writes[kMaxBindings];

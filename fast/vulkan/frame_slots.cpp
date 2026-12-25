@@ -315,18 +315,21 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
                                             (size_t)w * sampleBytes, (uint32_t)h };
         }
     }
-    if (speed.on && score && !conversion.on) {
+    // Copy 4:2:0 chroma once per frame into chroma.buffers when either SpEED (shared buffer) or chroma-reading metrics need it.
+    const bool copyForSpeed = speed.on && score && !conversion.on;
+    const bool copyForChroma = chroma_copied() && (score || vmafPlanes.reads_chroma());
+    if (copyForSpeed && !speed.usesSharedChroma) {
         const SpeedFeature &s = speed;
-        uint8_t *chroma = (uint8_t *)s.slotParts[pendingIndex].speedChroma.mapped;
+        uint8_t *dst = (uint8_t *)s.slotParts[pendingIndex].speedChroma.mapped;
         for (int i = 0; i < 4; ++i)
-            job.planes[job.count++] = { chroma + (size_t)i * s.chromaPlaneBytes, s.chromaStrideBytes,
+            job.planes[job.count++] = { dst + (size_t)i * s.chromaPlaneBytes, s.chromaStrideBytes,
                                         planes[kChromaPlanes[i]], strides[kChromaPlanes[i]], s.chromaW * sampleBytes, s.chromaH };
     }
-    if (chroma_copied() && (score || vmafPlanes.reads_chroma())) {  // (unscored: the reference's, for VMAF's motion)
+    if (copyForChroma || (copyForSpeed && speed.usesSharedChroma)) {  // (unscored: the reference's, for VMAF's motion)
         const ChromaCopies &c = this->chroma;
-        uint8_t *chroma = (uint8_t *)c.buffers[pendingIndex].mapped;
+        uint8_t *dst = (uint8_t *)c.buffers[pendingIndex].mapped;
         for (int i = 0; i < (score ? 4 : 2); ++i)
-            job.planes[job.count++] = { chroma + (size_t)i * c.planeBytes, c.strideBytes,
+            job.planes[job.count++] = { dst + (size_t)i * c.planeBytes, c.strideBytes,
                                         planes[kChromaPlanes[i]], strides[kChromaPlanes[i]], c.w * sampleBytes, c.h };
     }
     copier.run();

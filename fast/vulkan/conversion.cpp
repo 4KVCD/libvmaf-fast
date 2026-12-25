@@ -314,7 +314,7 @@ int Conversion::load_plan(int side, const uint32_t *plan, size_t words, int w, i
 
 // A side's places (convert.slang: where each plan buffer is, for each slot),
 // its plan and places on the GPU, its scratch, and a pass per step that runs.
-int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
+int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed, ChromaCopies &sharedChroma)
 {
     // What the passes are built from, by the names it had as the context's.
     VulkanDevice &gpu = env.gpu;
@@ -325,7 +325,7 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
     Buffer &picRef = env.picRef, &picDis = env.picDis;
     ConvertSide &c = convertSides[side];
     const uint32_t buffers = c.words[VMAF_GPU_PLAN_H_BUFFER_COUNT];
-    const uint32_t chromaStride = chroma_stride_bytes(w), chromaPlane = chromaStride * (uint32_t)(h / 2);
+    const uint32_t chromaStride = chroma_stride_bytes(w), chromaPlane = chroma_plane_bytes(w, h);
     // The resize down in the colour step where the plan allows
     // (plan_upsample). With rooms, in the words on the GPU each moved across
     // step writes, and its down step reads, a buffer numbered after the
@@ -547,7 +547,7 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
         const uint32_t outW = plan[at + VMAF_GPU_PLAN_S_OUT_W], outH = plan[at + VMAF_GPU_PLAN_S_OUT_H];
         // A thread makes two samples of a row (convert.slang's 16 x 8 groups;
         // a pair's, of a 32 x 32 tile).
-        Buffer *chroma = speed.on ? &speed.slotParts[0].speedChroma : &convertChroma;
+        Buffer *chroma = speed.on ? &speed.chroma_buffer(0, sharedChroma) : &convertChroma;
         if (int error = builder.add(c.passes, shader, { &c.tables, &convertSource, &c.scratch, luma, chroma },
                                     constants.data(), (uint32_t)constants.size() * 4,
                                     second ? groups((int)outW, (int)kTile) : groups((int)(outW + 1) / 2, 16),
@@ -564,7 +564,7 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
         }
         if (speed.on && !env.shared && writesChroma) {
             if (int error = builder.per_slot(c.passes, slots, [&](Slot &slot) {
-                    Buffer &chroma = speed.slotParts[(size_t)(&slot - slots.data())].speedChroma;
+                    Buffer &chroma = speed.chroma_buffer((size_t)(&slot - slots.data()), sharedChroma);
                     return std::vector<Bound>{ &c.tables, &convertSource, &c.scratch, luma, &chroma };
                 }))
                 return error;
@@ -574,7 +574,7 @@ int Conversion::add_side(const BuildEnv &env, int side, SpeedFeature &speed)
 }
 
 int Conversion::enable(const BuildEnv &env, const uint32_t *const plans[2], const size_t words[2],
-                       SpeedFeature &speed)
+                       SpeedFeature &speed, ChromaCopies &sharedChroma)
 {
     VulkanDevice &gpu = env.gpu;
     std::vector<Slot> &slots = env.slots;
@@ -617,12 +617,12 @@ int Conversion::enable(const BuildEnv &env, const uint32_t *const plans[2], cons
         }
     }
     if (!speed.on) {  // the chroma's target, which only SpEED reads
-        const VkDeviceSize chromaPlane = (VkDeviceSize)chroma_stride_bytes(w) * (uint32_t)(h / 2);
+        const VkDeviceSize chromaPlane = chroma_plane_bytes(w, h);
         if (int error = gpu.create_buffer(convertChroma, 4 * chromaPlane, Memory::device))
             return error;
     }
     for (int side = 0; side < 2; ++side) {
-        if (int error = add_side(env, side, speed))
+        if (int error = add_side(env, side, speed, sharedChroma))
             return error;
     }
     if (int error = env.compile())

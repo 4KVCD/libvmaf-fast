@@ -69,16 +69,6 @@ bool ms_ssim_size_fits(uint32_t width, uint32_t height)
     return true;
 }
 
-// ssim_tools.c's ssim_default_constants (K1 0.01, K2 0.03, L 255), in float
-void ms_ssim_constants(float constants[3])
-{
-    const int L = 255;
-    const float K1 = 0.01f, K2 = 0.03f;
-    constants[0] = (K1 * L) * (K1 * L);
-    constants[1] = (K2 * L) * (K2 * L);
-    constants[2] = constants[1] / 2.0f;
-}
-
 } // namespace
 
 bool MsSsimFeature::fits(int w, int h, int planes)
@@ -111,7 +101,7 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
         }
     }
     float constants[3];
-    ms_ssim_constants(constants);
+    ssim_default_constants(constants);
     uint32_t constantBits[3];
     memcpy(constantBits, constants, sizeof constantBits);
     const bool wide = bpc > 8;
@@ -135,15 +125,9 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
                 // Scale 0: the luma where CIEDE2000 reads it, or the chroma
                 // plane where CIEDE2000 reads it (chroma_planes: ref U, ref V,
                 // dis U, dis V); then msSsimScales.
-                Bound ref = fromSlot ? env.slot_ref(slot) : Bound(&env.picRef);
-                Bound dis = fromSlot ? env.slot_dis(slot) : Bound(&env.picDis);
-                uint32_t stride = env.strideBytes / 4, refFirst = 0, disFirst = 0;
-                if (plane) {
-                    ref = dis = chromaPlanes(slot);
-                    stride = chroma.strideBytes / 4;
-                    refFirst = (uint32_t)(plane - 1) * chroma.planeBytes / 4;
-                    disFirst = (uint32_t)(plane + 1) * chroma.planeBytes / 4;
-                }
+                const PlaneBinding pb = plane_binding(env, slot, chroma, chromaPlanes, fromSlot, plane);
+                const Bound &ref = pb.ref, &dis = pb.dis;
+                const uint32_t stride = pb.stride, refFirst = pb.refFirst, disFirst = pb.disFirst;
                 const uint32_t sw = msSsimSize[plane][scale][0], sh = msSsimSize[plane][scale][1];
                 const uint32_t refAt = scale ? msSsimScaleAt[plane][scale - 1][0] : 0;
                 const uint32_t disAt = scale ? msSsimScaleAt[plane][scale - 1][1] : 0;

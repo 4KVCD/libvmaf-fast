@@ -467,7 +467,7 @@ int vv_context::enable_speed(unsigned, const double *values)
 {
     if (conversion.on)  // whose passes write the chroma where SpEED would not read it
         return fail(-3, "SpEED is started before the conversion (vv_v1_convert)");
-    return speed.enable(build_env(), values, convertsShared);
+    return speed.enable(build_env(), values, convertsShared, chroma);
 }
 
 int vv_context::enable_ciede(unsigned, const double *)
@@ -495,7 +495,7 @@ int vv_context::enable_convert(const uint32_t *const plans[2], const size_t word
     if (ciede.on || msSsim.planes || vmafPlanes.mask)  // whose passes read the slots' planes, which it leaves unused
         return fail(-3, "the conversion is set before CIEDE2000, MS-SSIM and VMAF on planes (which then run on the "
                         "CPU)");
-    return conversion.enable(build_env(), plans, words, speed);
+    return conversion.enable(build_env(), plans, words, speed, chroma);
 }
 
 // One picture through a side's conversion, read back (vv_test_convert).
@@ -523,7 +523,7 @@ int vv_context::test_convert(int side, const uint16_t *const planes[3], const pt
     conversion.write_source(upload.buffer.mapped ? (uint8_t *)upload.buffer.mapped
                                                  : (uint8_t *)conversion.convertSource.mapped,
                             side, planes, strides);
-    const uint32_t chromaStride = Conversion::chroma_stride_bytes(w), chromaPlane = chromaStride * (uint32_t)(h / 2);
+    const uint32_t chromaStride = Conversion::chroma_stride_bytes(w), chromaPlane = Conversion::chroma_plane_bytes(w, h);
     ScopedBuffer back(gpu);
     if (int error = back.create((VkDeviceSize)planeBytes + 2ull * chromaPlane, Memory::readback))
         return error;
@@ -538,9 +538,9 @@ int vv_context::test_convert(int side, const uint16_t *const planes[3], const pt
         barrier(vk, cb, kCompute, kTransfer);
         const VkBufferCopy luma = { 0, 0, planeBytes };
         vk.vkCmdCopyBuffer(cb, (side ? picDis : picRef).buffer, back.buffer.buffer, 1, &luma);
-        const VkBufferCopy chroma = { (VkDeviceSize)side * 2 * chromaPlane, planeBytes, 2ull * chromaPlane };
-        const Buffer &chromaTarget = speed.on ? speed.slotParts[0].speedChroma : conversion.convertChroma;
-        vk.vkCmdCopyBuffer(cb, chromaTarget.buffer, back.buffer.buffer, 1, &chroma);
+        const VkBufferCopy chromaCopy = { (VkDeviceSize)side * 2 * chromaPlane, planeBytes, 2ull * chromaPlane };
+        const Buffer &chromaTarget = speed.on ? speed.chroma_buffer(0, chroma) : conversion.convertChroma;
+        vk.vkCmdCopyBuffer(cb, chromaTarget.buffer, back.buffer.buffer, 1, &chromaCopy);
         barrier(vk, cb, kTransfer, kHost);
     });
     if (result == VK_SUCCESS) {

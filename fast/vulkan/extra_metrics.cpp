@@ -14,14 +14,6 @@ int c_round_pos(float v)
     return (int)std::floor(v + 0.5f);
 }
 
-void ssim_constants(float constants[3])
-{
-    const float K1 = 0.01f, K2 = 0.03f, L = 255.0f;
-    constants[0] = (K1 * L) * (K1 * L);
-    constants[1] = (K2 * L) * (K2 * L);
-    constants[2] = constants[1] / 2.0f;
-}
-
 } // namespace
 
 // ------------------------------------------------------------------ PsnrFeature
@@ -46,15 +38,9 @@ int PsnrFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCop
     for (size_t i = 0; i < env.slots.size(); ++i) {
         Slot &slot = env.slots[i];
         for (int p = 0; p < count; ++p) {
-            Bound ref = fromSlot ? env.slot_ref(slot) : Bound(&env.picRef);
-            Bound dis = fromSlot ? env.slot_dis(slot) : Bound(&env.picDis);
-            uint32_t stride = env.strideBytes / 4, refFirst = 0, disFirst = 0;
-            if (p) {
-                ref = dis = chromaPlanes(slot);
-                stride = chroma.strideBytes / 4;
-                refFirst = (uint32_t)(p - 1) * chroma.planeBytes / 4;
-                disFirst = (uint32_t)(p + 1) * chroma.planeBytes / 4;
-            }
+            const PlaneBinding pb = plane_binding(env, slot, chroma, chromaPlanes, fromSlot, p);
+            const Bound &ref = pb.ref, &dis = pb.dis;
+            const uint32_t stride = pb.stride, refFirst = pb.refFirst, disFirst = pb.disFirst;
             const uint32_t pw = size[p][0], ph = size[p][1];
             const uint32_t wordsPerRow = wide ? (pw + 1u) / 2u : (pw + 3u) / 4u;
             const uint32_t constants[] = { pw, ph, stride, refFirst, disFirst, (uint32_t)(kSlotPsnr + p) };
@@ -108,7 +94,7 @@ int SsimFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCop
         return err;
 
     float constants[3];
-    ssim_constants(constants);
+    ssim_default_constants(constants);
     uint32_t constantBits[3];
     std::memcpy(constantBits, constants, sizeof constantBits);
     const bool wide = env.bpc > 8;
@@ -127,15 +113,9 @@ int SsimFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCop
         for (int p = 0; p < count; ++p) {
             if (scale[p] <= 1)
                 continue;
-            Bound ref = fromSlot ? env.slot_ref(slot) : Bound(&env.picRef);
-            Bound dis = fromSlot ? env.slot_dis(slot) : Bound(&env.picDis);
-            uint32_t stride = env.strideBytes / 4, refFirst = 0, disFirst = 0;
-            if (p) {
-                ref = dis = chromaPlanes(slot);
-                stride = chroma.strideBytes / 4;
-                refFirst = (uint32_t)(p - 1) * chroma.planeBytes / 4;
-                disFirst = (uint32_t)(p + 1) * chroma.planeBytes / 4;
-            }
+            const PlaneBinding pb = plane_binding(env, slot, chroma, chromaPlanes, fromSlot, p);
+            const Bound &ref = pb.ref, &dis = pb.dis;
+            const uint32_t stride = pb.stride, refFirst = pb.refFirst, disFirst = pb.disFirst;
             const uint32_t pw = p ? cw : (uint32_t)env.w;
             const uint32_t ph = p ? ch : (uint32_t)env.h;
             const uint32_t dc[] = { pw, ph, sw[p], sh[p], (uint32_t)scale[p], stride, refFirst, disFirst,
@@ -151,15 +131,9 @@ int SsimFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCop
 
         // Turn 1: SSIM on all planes in parallel (pc[13] = 2 -> single-scale l*c*s).
         for (int p = 0; p < count; ++p) {
-            Bound ref = fromSlot ? env.slot_ref(slot) : Bound(&env.picRef);
-            Bound dis = fromSlot ? env.slot_dis(slot) : Bound(&env.picDis);
-            uint32_t stride = env.strideBytes / 4, refFirst = 0, disFirst = 0;
-            if (p) {
-                ref = dis = chromaPlanes(slot);
-                stride = chroma.strideBytes / 4;
-                refFirst = (uint32_t)(p - 1) * chroma.planeBytes / 4;
-                disFirst = (uint32_t)(p + 1) * chroma.planeBytes / 4;
-            }
+            const PlaneBinding pb = plane_binding(env, slot, chroma, chromaPlanes, fromSlot, p);
+            const Bound &ref = pb.ref, &dis = pb.dis;
+            const uint32_t stride = pb.stride, refFirst = pb.refFirst, disFirst = pb.disFirst;
             const uint32_t fromDec = scale[p] > 1 ? 1u : 0u;
             const uint32_t sc[] = { sw[p], sh[p], fromDec, stride, refFirst, disFirst, (uint32_t)env.bpc,
                                     refOff[p], disOff[p], (uint32_t)(kSlotSsim + p),
@@ -358,15 +332,9 @@ int PsnrHvsFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool
     for (size_t i = 0; i < env.slots.size(); ++i) {
         Slot &slot = env.slots[i];
         for (int p = 0; p < 3; ++p) {
-            Bound ref = fromSlot ? env.slot_ref(slot) : Bound(&env.picRef);
-            Bound dis = fromSlot ? env.slot_dis(slot) : Bound(&env.picDis);
-            uint32_t stride = env.strideBytes / 4, refFirst = 0, disFirst = 0;
-            if (p) {
-                ref = dis = chromaPlanes(slot);
-                stride = chroma.strideBytes / 4;
-                refFirst = (uint32_t)(p - 1) * chroma.planeBytes / 4;
-                disFirst = (uint32_t)(p + 1) * chroma.planeBytes / 4;
-            }
+            const PlaneBinding pb = plane_binding(env, slot, chroma, chromaPlanes, fromSlot, p);
+            const Bound &ref = pb.ref, &dis = pb.dis;
+            const uint32_t stride = pb.stride, refFirst = pb.refFirst, disFirst = pb.disFirst;
             const uint32_t pw = p ? cw : (uint32_t)env.w;
             const uint32_t ph = p ? ch : (uint32_t)env.h;
             const uint32_t constants[] = { pw, ph, stride, refFirst, disFirst, (uint32_t)p,

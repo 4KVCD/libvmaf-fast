@@ -13,6 +13,8 @@ VulkanDevice::~VulkanDevice()
 {
     if (!device)
         return;
+    if (pipelineCache)
+        vk.vkDestroyPipelineCache(device, pipelineCache, nullptr);
     if (commandPool)
         vk.vkDestroyCommandPool(device, commandPool, nullptr);
     vk.vkDestroyDevice(device, nullptr);
@@ -276,6 +278,9 @@ int VulkanDevice::open(const DeviceRequest &request)
     poolInfo.queueFamilyIndex = queueFamily;
     if (vk.vkCreateCommandPool(device, &poolInfo, nullptr, &commandPool) != VK_SUCCESS)
         return fail(-1, "vkCreateCommandPool failed");
+    VkPipelineCacheCreateInfo cacheInfo = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+    if (vk.vkCreatePipelineCache(device, &cacheInfo, nullptr, &pipelineCache) != VK_SUCCESS)
+        pipelineCache = VK_NULL_HANDLE;
     return 0;
 }
 

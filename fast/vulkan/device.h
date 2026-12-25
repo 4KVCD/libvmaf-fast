@@ -99,6 +99,7 @@ struct VulkanDevice {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queueFamily = 0;
     VkCommandPool commandPool = VK_NULL_HANDLE;
+    VkPipelineCache pipelineCache = VK_NULL_HANDLE;
 
     // Win32 external memory, where the driver has it: for frames from a decoder (shared, or its Direct3D
     // textures: vv_pictures).
