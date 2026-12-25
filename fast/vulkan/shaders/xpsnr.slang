@@ -1,6 +1,6 @@
 // Per-block exact integer (SSE, spatial activity, temporal activity) for XPSNR (vv_v1_xpsnr).
 // Matches libvmaf's xpsnr.c / xpsnr_template.c to the last bit.
-// One 16x16 workgroup per b x b block; host collect() runs block_ms_act() + smooth_weights().
+// One 16x16 workgroup per b x b block; host score_frame() runs XpsnrFeature::score().
 //
 // The temporal activity needs the one or two frames before. The shader keeps of each frame what the next ones read:
 // up to 2048x1152 (b_val 1) its luma, above it (b_val 2) the sums of its 2x2 samples, two to a word. It writes
@@ -96,7 +96,7 @@ uint high_pass(int before, int at, int after, int nearBefore, int nearAt, int ne
     return uint(abs(12 * at - 2 * (before + after + nearAt) - nearBefore - nearAfter));
 }
 
-// The change from the frames before, of a sample or a 2x2 sum; `kept`: the frame before (second order), `oldest`.
+// The change from the frames before, of a sample or a 2x2 sum; `before`: the frame before (second order), `oldest`.
 uint change(int now, int before, int oldest, bool secondOrder)
 {
     return uint(abs(secondOrder ? now - 2 * before + oldest : now - oldest));

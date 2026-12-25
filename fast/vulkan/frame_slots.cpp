@@ -323,10 +323,10 @@ int vv_context::submit_v1(const uint8_t *const planes[6], const ptrdiff_t stride
     }
     if (chroma_copied() && (score || vmafPlanes.reads_chroma())) {  // (unscored: the reference's, for VMAF's motion)
         const ChromaCopies &c = this->chroma;
-        uint8_t *chroma = (uint8_t *)c.ciedeChroma[pendingIndex].mapped;
+        uint8_t *chroma = (uint8_t *)c.buffers[pendingIndex].mapped;
         for (int i = 0; i < (score ? 4 : 2); ++i)
-            job.planes[job.count++] = { chroma + (size_t)i * c.ciedePlaneBytes, c.ciedeStrideBytes,
-                                        planes[kChromaPlanes[i]], strides[kChromaPlanes[i]], c.ciedeW * sampleBytes, c.ciedeH };
+            job.planes[job.count++] = { chroma + (size_t)i * c.planeBytes, c.strideBytes,
+                                        planes[kChromaPlanes[i]], strides[kChromaPlanes[i]], c.w * sampleBytes, c.h };
     }
     copier.run();
     profiler.cpu_add(Profiler::kCpuCopy, copyStart);

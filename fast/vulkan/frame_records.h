@@ -65,8 +65,8 @@ enum {
 // What the API reads of a frame (vv_features, vv_features_v1,
 // vv_v1_cambi_scores, vv_v1_ciede_scores, vv_v1_ms_ssim_scores), made from its sums when the GPU is
 // done with it (collect), by the same functions on the same sums as when they
-// were read later, so the sums themselves (kSlots 64-bit values, 180 of them,
-// about 1.4 KB) need not be kept: only the first kRawFrames frames' are, for
+// were read later, so the sums themselves (kSlots 64-bit values, 192 of them,
+// about 1.5 KB) need not be kept: only the first kRawFrames frames' are, for
 // vv_sums. Motion stays as its SAD sum: a frame's motion2 needs the next
 // frame's.
 // VMAF v0.6.1's and NEG's of a frame (VmafFeatures::score), the context's and each plane's (VmafPlanes).

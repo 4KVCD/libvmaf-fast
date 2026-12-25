@@ -47,9 +47,9 @@ int PsnrFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCop
             uint32_t stride = env.strideBytes / 4, refFirst = 0, disFirst = 0;
             if (p) {
                 ref = dis = chromaPlanes(slot);
-                stride = chroma.ciedeStrideBytes / 4;
-                refFirst = (uint32_t)(p - 1) * chroma.ciedePlaneBytes / 4;
-                disFirst = (uint32_t)(p + 1) * chroma.ciedePlaneBytes / 4;
+                stride = chroma.strideBytes / 4;
+                refFirst = (uint32_t)(p - 1) * chroma.planeBytes / 4;
+                disFirst = (uint32_t)(p + 1) * chroma.planeBytes / 4;
             }
             const uint32_t pw = size[p][0], ph = size[p][1];
             const uint32_t wordsPerRow = wide ? (pw + 1u) / 2u : (pw + 3u) / 4u;
@@ -128,9 +128,9 @@ int SsimFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCop
             uint32_t stride = env.strideBytes / 4, refFirst = 0, disFirst = 0;
             if (p) {
                 ref = dis = chromaPlanes(slot);
-                stride = chroma.ciedeStrideBytes / 4;
-                refFirst = (uint32_t)(p - 1) * chroma.ciedePlaneBytes / 4;
-                disFirst = (uint32_t)(p + 1) * chroma.ciedePlaneBytes / 4;
+                stride = chroma.strideBytes / 4;
+                refFirst = (uint32_t)(p - 1) * chroma.planeBytes / 4;
+                disFirst = (uint32_t)(p + 1) * chroma.planeBytes / 4;
             }
             const uint32_t pw = p ? cw : (uint32_t)env.w;
             const uint32_t ph = p ? ch : (uint32_t)env.h;
@@ -152,9 +152,9 @@ int SsimFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCop
             uint32_t stride = env.strideBytes / 4, refFirst = 0, disFirst = 0;
             if (p) {
                 ref = dis = chromaPlanes(slot);
-                stride = chroma.ciedeStrideBytes / 4;
-                refFirst = (uint32_t)(p - 1) * chroma.ciedePlaneBytes / 4;
-                disFirst = (uint32_t)(p + 1) * chroma.ciedePlaneBytes / 4;
+                stride = chroma.strideBytes / 4;
+                refFirst = (uint32_t)(p - 1) * chroma.planeBytes / 4;
+                disFirst = (uint32_t)(p + 1) * chroma.planeBytes / 4;
             }
             const uint32_t fromDec = scale[p] > 1 ? 1u : 0u;
             const uint32_t sc[] = { sw[p], sh[p], fromDec, stride, refFirst, disFirst, (uint32_t)env.bpc,
@@ -354,9 +354,9 @@ int PsnrHvsFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool
             uint32_t stride = env.strideBytes / 4, refFirst = 0, disFirst = 0;
             if (p) {
                 ref = dis = chromaPlanes(slot);
-                stride = chroma.ciedeStrideBytes / 4;
-                refFirst = (uint32_t)(p - 1) * chroma.ciedePlaneBytes / 4;
-                disFirst = (uint32_t)(p + 1) * chroma.ciedePlaneBytes / 4;
+                stride = chroma.strideBytes / 4;
+                refFirst = (uint32_t)(p - 1) * chroma.planeBytes / 4;
+                disFirst = (uint32_t)(p + 1) * chroma.planeBytes / 4;
             }
             const uint32_t pw = p ? cw : (uint32_t)env.w;
             const uint32_t ph = p ? ch : (uint32_t)env.h;

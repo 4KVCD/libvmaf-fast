@@ -156,7 +156,7 @@ struct vv_context {
     Bound chroma_planes(Slot &slot)
     {
         return chroma_in_staging() ? Bound(&slot.staging, sharedChroma, 4ull * sharedChromaSpacing)
-                                   : Bound(&chroma.ciedeChroma[(size_t)(&slot - slots.data())]);
+                                   : Bound(&chroma.buffers[(size_t)(&slot - slots.data())]);
     }
     // Whether a slot's distorted plane has a buffer of its own, stagingDis: VMAF v0.6.1's the CPU writes.
     bool distorted_apart() const { return direct && !shared && !v1; }

@@ -200,11 +200,11 @@ inline void vv_context::record_pass(const Recording &r, const Pass &pass)
 void vv_context::list_passes()
 {
     passLists.clear();
-    auto add = [&](std::vector<Pass> &passes, int chain, size_t firstTurn, bool everyFrame = false, int parity = -1,
+    auto add = [&](std::vector<Pass> &passes, int chain, size_t firstTurn, bool everyFrame = false, int phase = -1,
                    int slot = -1, uint32_t period = 2) {
         if (passes.empty())
             return;
-        PassList list = { &passes, chain, firstTurn, everyFrame, parity, slot, period, {} };
+        PassList list = { &passes, chain, firstTurn, everyFrame, phase, slot, period, {} };
         const bool byLevel = !v1 || chain >= PassList::kPlanes;  // (VmafFeatures' lists)
         bool overlaps = false;  // the pass before, the one at hand
         for (const Pass &pass : passes) {
@@ -218,8 +218,8 @@ void vv_context::list_passes()
         passLists.push_back(std::move(list));
     };
     const size_t first = v1 ? 1 : 0;
-    for (int parity = 0; parity < 2; ++parity)
-        add(motion[parity], PassList::kMotion, first, true, parity);
+    for (int phase = 0; phase < 2; ++phase)
+        add(motion[phase], PassList::kMotion, first, true, phase);
     add(scored, PassList::kScored, first);
     add(cambi.passes, PassList::kCambi, 1);
     for (size_t i = 0; i < cambi.slotParts.size(); ++i)
@@ -245,8 +245,8 @@ void vv_context::list_passes()
         add(psnrHvs.slotPasses[i], PassList::kPsnrHvs, 0, false, -1, (int)i);
     for (int p = 0; p < 3; ++p) {
         VmafPlanes::Plane &plane = vmafPlanes.planes[p];
-        for (int parity = 0; parity < 2; ++parity)
-            add(plane.motion[parity], PassList::kPlanes + 2 * p, 1, true, parity);
+        for (int phase = 0; phase < 2; ++phase)
+            add(plane.motion[phase], PassList::kPlanes + 2 * p, 1, true, phase);
         add(plane.scored, PassList::kPlanes + 2 * p + 1, 1);
     }
 }
@@ -263,7 +263,7 @@ std::vector<const PassList *> vv_context::frame_lists(const Recording &r)
     }
     std::vector<const PassList *> lists;
     for (const PassList &list : passLists) {
-        if ((r.score || list.everyFrame) && (list.parity < 0 || list.parity == (int)(r.index % list.period))
+        if ((r.score || list.everyFrame) && (list.phase < 0 || list.phase == (int)(r.index % list.period))
             && (list.slot < 0 || list.slot == (int)r.slotIndex) && list.passes != notTaken
             && !(v1 && list.chain == PassList::kMotion && r.index < vmafV1.motion_lag())
             && !(xpsnr.on && list.chain == PassList::kPsnrLuma))  // (score_frame adds up XPSNR's blocks instead)

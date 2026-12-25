@@ -18,22 +18,23 @@ namespace vv {
 // A frame's MS-SSIM of a plane from its sums.
 double ms_ssim_score(const uint64_t *sums, int plane, const uint32_t size[kMsSsimScales][2]);
 
-// The pair's 4:2:0 chroma planes that CIEDE2000 and MS-SSIM YUV read, w / 2 x
-// h / 2 as libvmaf's pictures hold them (an odd size's last column and row
-// dropped; SpEED's the same): each slot's copy (ciedeChroma,
-// host-visible, which submit_v1 fills), made by the first of the two to need
-// it -- or, where the decoders copy the chroma into the slots' staging
+// The pair's 4:2:0 chroma planes shared by chroma-reading GPU metrics
+// (CIEDE2000, MS-SSIM YUV, VMAF on planes, PSNR YUV, SSIM YUV, PSNR-HVS-M),
+// w / 2 x h / 2 as libvmaf's pictures hold them (an odd size's last column and
+// row dropped; SpEED's the same): each slot's copy (buffers, host-visible,
+// which submit_v1 fills), made by the first metric to need it -- or, where the
+// decoders copy the chroma into the slots' staging
 // (vv_context::chroma_in_staging), none, and their layout there.
-// ciedePlaneBytes: from one plane's start to the next's.
+// planeBytes: from one plane's start to the next's.
 struct ChromaCopies {
-    uint32_t ciedeW = 0, ciedeH = 0, ciedeStrideBytes = 0, ciedePlaneBytes = 0;
-    std::vector<Buffer> ciedeChroma;  // a slot each
+    uint32_t w = 0, h = 0, strideBytes = 0, planeBytes = 0;
+    std::vector<Buffer> buffers;  // a slot each
 
     // Made once (a second call does nothing); `inStaging`: the decoders' copies.
     int make(const BuildEnv &env, bool inStaging);
 };
 
-// What CIEDE2000's and MS-SSIM's passes read a slot's chroma planes from (vv_context::chroma_planes).
+// What chroma-reading passes read a slot's chroma planes from (vv_context::chroma_planes).
 using ChromaPlanes = std::function<Bound(Slot &slot)>;
 
 // CIEDE2000 (vv_v1_ciede, shaders/ciede.slang): from the luma the features

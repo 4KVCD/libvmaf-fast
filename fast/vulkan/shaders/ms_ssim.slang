@@ -42,9 +42,10 @@
 // and 1; 6 the bit depth; 7-8 the reference's and the distorted's first
 // float in the scales buffer (pc[2] 1).
 // STAGE 1: 9 the l sum's slot (c's and s's follow); 10-12 C1, C2, C3 (float
-// bits, ssim_default_constants'); 13 1 if the score uses this scale's l (the
+// bits, ssim_default_constants'); 13 1 if MS-SSIM uses this scale's l (the
 // last scale: ms_ssim.c's alphas are 0 for the others, and pow(x, 0) is 1
-// whatever x is, so their l is neither worked out nor added, its sum left 0).
+// whatever x is, so their l is neither worked out nor added, its sum left 0),
+// or 2 for single-scale SSIM (l * c * s, used by SsimFeature::enable).
 // STAGE 2: 9-10 the next scale's reference and distorted first floats.
 [[vk::binding(0, 0)]] StructuredBuffer<uint> refPlane;
 [[vk::binding(1, 0)]] StructuredBuffer<uint> disPlane;

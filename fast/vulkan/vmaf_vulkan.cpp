@@ -43,7 +43,8 @@
 // collect), recorder.cpp (a frame's GPU work), submitter.cpp, profiler.cpp,
 // and a file per feature: vmaf_features (VMAF v0.6.1 and NEG: VmafFeatures),
 // vmaf_v1_features (VmafV1Features), cambi_feature, speed_feature,
-// ciede_ms_ssim, conversion.cpp (the HDR models' pictures) and pictures.cpp
+// ciede_ms_ssim, extra_metrics (PSNR, SSIM, XPSNR, PSNR-HVS-M), vmaf_planes,
+// yuv_metrics, conversion.cpp (the HDR models' pictures) and pictures.cpp
 // (vv_pictures). context.h declares vv_context, which owns them all; the
 // feature classes build their passes from what build_env.h's BuildEnv gives.
 #include "context.h"
@@ -579,7 +580,7 @@ int vv_context::enable_ms_ssim(unsigned mask, const double *)
     // decoder writes it into the shared slots: the passes then read it there
     // (direct), as VMAF's do.
     if (conversion.on || (shared && planes != 1 && !chroma_in_staging()))
-        return fail(-4, "MS-SSIM on the GPU takes converted pictures and Cb and Cr from host memory (vv_submit_v1)");
+        return fail(-4, "MS-SSIM on the GPU does not accept GPU-converted pictures; pass converted pictures and Cb/Cr from host memory (vv_submit_v1)");
     if (!MsSsimFeature::fits(w, h, planes))
         return fail(-3, "the pictures are too small for MS-SSIM's five scales");
     if (planes == 3) {
@@ -665,16 +666,16 @@ int vv_context::enable_vmaf(unsigned planes, const double *)
         }
         // Cb and Cr at libvmaf's 4:2:0 size (VMAF's own chroma planes in VideoMetricsLab: w / 2 x h / 2), read
         // where they are in the GPU's own memory, else copied into it first.
-        plane.w = (int)chroma.ciedeW;
-        plane.h = (int)chroma.ciedeH;
-        plane.strideBytes = chroma.ciedeStrideBytes;
-        plane.planeBytes = chroma.ciedeStrideBytes * chroma.ciedeH;
+        plane.w = (int)chroma.w;
+        plane.h = (int)chroma.h;
+        plane.strideBytes = chroma.strideBytes;
+        plane.planeBytes = chroma.strideBytes * chroma.h;
         plane.read = chroma_in_staging() || gpu.uploadsInDeviceMemory ? VmafPlanes::Plane::kInPlace
                                                                       : VmafPlanes::Plane::kCopied;
-        for (Slot &slot : slots) {  // ref U, ref V, dis U, dis V, ciedePlaneBytes apart
+        for (Slot &slot : slots) {  // ref U, ref V, dis U, dis V, planeBytes apart
             const Bound all = chroma_planes(slot);
-            const VkDeviceSize ref = all.offset + (VkDeviceSize)(p - 1) * chroma.ciedePlaneBytes;
-            const VkDeviceSize dis = all.offset + (VkDeviceSize)(p + 1) * chroma.ciedePlaneBytes;
+            const VkDeviceSize ref = all.offset + (VkDeviceSize)(p - 1) * chroma.planeBytes;
+            const VkDeviceSize dis = all.offset + (VkDeviceSize)(p + 1) * chroma.planeBytes;
             plane.from.emplace_back(Bound(all.buffer, ref, plane.planeBytes), Bound(all.buffer, dis, plane.planeBytes));
         }
     }

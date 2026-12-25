@@ -1,6 +1,6 @@
 // PSNR-HVS-M (vv_v1_psnr_hvs): exact Daala 8x8 integer DCT + contrast masking + CSF weighting.
 // Matches libvmaf's third_party/xiph/psnr_hvs.c for Y, Cb, and Cr (8-, 10-, and 12-bit).
-// Built with NO_CONTRACTION=1. Eight threads per step-7 overlapping 8x8 block (BLOCKS blocks a
+// Built with NO_CONTRACTION=1 (except on MoltenVK: MOLTENVK_CONTRACTED). Eight threads per step-7 overlapping 8x8 block (BLOCKS blocks a
 // workgroup): subgroup shuffles handle all 4-lane/8-lane reductions with zero SLM, and Pass-1
 // DCT outputs (bounded to ~+/-12000 even at 12-bit) pack ref+dis into one uint16-pair SLM array
 // (~1.4 KB in total for 4 blocks, ~9.3 KB for 32; 1 transpose barrier).

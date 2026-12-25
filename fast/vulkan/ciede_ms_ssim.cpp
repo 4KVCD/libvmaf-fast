@@ -10,14 +10,14 @@
 namespace vv {
 
 // CIEDE2000's pass (shaders/ciede.slang): a thread per 2x2 luma block, the
-// pair's chroma copied into the slot's ciedeChroma by submit_v1, or by the
+// pair's chroma copied into the slot's chroma buffers by submit_v1, or by the
 // decoders into the slot's staging (chroma_in_staging).
 int CiedeFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool fromSlot,
                          const ChromaPlanes &chromaPlanes)
 {
-    const uint32_t constants[] = { (uint32_t)env.w, (uint32_t)env.h, env.strideBytes / 4, chroma.ciedeW, chroma.ciedeH,
-                                   chroma.ciedeStrideBytes / 4, (uint32_t)env.bpc, kSlotCiede,
-                                   chroma.ciedePlaneBytes / 4 };
+    const uint32_t constants[] = { (uint32_t)env.w, (uint32_t)env.h, env.strideBytes / 4, chroma.w, chroma.h,
+                                   chroma.strideBytes / 4, (uint32_t)env.bpc, kSlotCiede,
+                                   chroma.planeBytes / 4 };
     const int shader = env.bpc > 8 ? kShader_ciede_16 : kShader_ciede_8;
     slotPasses.resize(env.slots.size());
     for (size_t i = 0; i < env.slots.size(); ++i) {
@@ -38,19 +38,19 @@ int CiedeFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool f
 
 int ChromaCopies::make(const BuildEnv &env, bool inStaging)
 {
-    if (ciedeW)  // made already
+    if (w)  // made already
         return 0;
-    ciedeW = (uint32_t)env.w / 2;
-    ciedeH = (uint32_t)env.h / 2;
-    ciedeStrideBytes = (ciedeW * (env.bpc > 8 ? 2 : 1) + 3) & ~3u;
+    w = (uint32_t)env.w / 2;
+    h = (uint32_t)env.h / 2;
+    strideBytes = (w * (env.bpc > 8 ? 2 : 1) + 3) & ~3u;
     // Each plane at a multiple of 256, which any storage buffer offset alignment divides (VMAF on a plane binds
     // its plane there).
-    ciedePlaneBytes = (ciedeStrideBytes * ciedeH + 255) & ~255u;
+    planeBytes = (strideBytes * h + 255) & ~255u;
     if (inStaging)  // the decoders' copies, laid out the same (vv_context::init)
         return 0;
-    ciedeChroma.resize(env.slots.size());
-    for (Buffer &slotChroma : ciedeChroma) {
-        if (int error = env.gpu.create_buffer(slotChroma, (VkDeviceSize)ciedePlaneBytes * 4, Memory::upload))
+    buffers.resize(env.slots.size());
+    for (Buffer &slotChroma : buffers) {
+        if (int error = env.gpu.create_buffer(slotChroma, (VkDeviceSize)planeBytes * 4, Memory::upload))
             return error;
     }
     return 0;
@@ -140,9 +140,9 @@ int MsSsimFeature::enable(const BuildEnv &env, int planes, const ChromaCopies &c
                 uint32_t stride = env.strideBytes / 4, refFirst = 0, disFirst = 0;
                 if (plane) {
                     ref = dis = chromaPlanes(slot);
-                    stride = chroma.ciedeStrideBytes / 4;
-                    refFirst = (uint32_t)(plane - 1) * chroma.ciedePlaneBytes / 4;
-                    disFirst = (uint32_t)(plane + 1) * chroma.ciedePlaneBytes / 4;
+                    stride = chroma.strideBytes / 4;
+                    refFirst = (uint32_t)(plane - 1) * chroma.planeBytes / 4;
+                    disFirst = (uint32_t)(plane + 1) * chroma.planeBytes / 4;
                 }
                 const uint32_t sw = msSsimSize[plane][scale][0], sh = msSsimSize[plane][scale][1];
                 const uint32_t refAt = scale ? msSsimScaleAt[plane][scale - 1][0] : 0;

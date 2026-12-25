@@ -1,6 +1,6 @@
 // Box decimation for float_ssim (vv_v1_ssim), matching libvmaf's ssim.c
 // (compute_ssim_decimated / _iqa_decimate with KBND_SYMMETRIC mirroring).
-// Built with NO_CONTRACTION=1 so non-power-of-two scale sums match double/float rounding.
+// Built with NO_CONTRACTION=1 (except on MoltenVK: MOLTENVK_CONTRACTED) so non-power-of-two scale sums match double/float rounding.
 #include "common.slang"
 
 [[vk::push_constant]] uniform uint pc[32];
