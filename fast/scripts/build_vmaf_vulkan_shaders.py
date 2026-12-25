@@ -32,8 +32,11 @@ SOURCE = SCRIPTS.parent / "vulkan"
 # systems' (nor were they with NoContraction, under MoltenVK's fast math).
 # SpEED's are slowed the same way; what must be fused in them is spelled out
 # (FUSED, shaders/speed.slang), and nothing else in them can be.
+# PSNR-HVS-M's and SSIM's second pass (ssim_decimate) give the same scores on an
+# M1 Pro either way, and PSNR-HVS-M ran about 3 times slower with NoContraction.
 MOLTENVK_CONTRACTED = frozenset({"ms_ssim_8", "ms_ssim_16", "ms_ssim_next_8", "ms_ssim_next_16",
-                                 "speed_dec", "speed_dec_img", "speed_dec_split", "speed_blur"})
+                                 "speed_dec", "speed_dec_img", "speed_dec_split", "speed_blur",
+                                 "psnr_hvs_8", "psnr_hvs_16", "ssim_decimate_8", "ssim_decimate_16"})
 
 
 def shader_table() -> list[tuple[str, str, list[str]]]:
