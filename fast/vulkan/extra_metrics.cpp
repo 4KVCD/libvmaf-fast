@@ -334,11 +334,11 @@ int PsnrHvsFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool
     const uint32_t cw = (uint32_t)env.w / 2, ch = (uint32_t)env.h / 2;
     if (cw < 8 || ch < 8)
         return fail(-4, "PSNR-HVS-M: picture too small");
-    // Apple: 32 blocks a workgroup (psnr_hvs.slang's BLOCKS), else 4.
-    const bool apple = env.gpu.appleLanes;
-    const uint32_t blocks = apple ? 32u : 4u;
-    const int shader = env.bpc > 8 ? (apple ? kShader_psnr_hvs_16a : kShader_psnr_hvs_16)
-                                   : (apple ? kShader_psnr_hvs_8a : kShader_psnr_hvs_8);
+    // Apple and AMD: 32 blocks a workgroup (psnr_hvs.slang's BLOCKS), else 4 (32 took twice as long on Intel's).
+    const bool large = env.gpu.appleLanes || env.gpu.properties.vendorID == 0x1002;
+    const uint32_t blocks = large ? 32u : 4u;
+    const int shader = env.bpc > 8 ? (large ? kShader_psnr_hvs_16a : kShader_psnr_hvs_16)
+                                   : (large ? kShader_psnr_hvs_8a : kShader_psnr_hvs_8);
     for (int p = 0; p < 3; ++p) {
         const uint32_t pw = p ? cw : (uint32_t)env.w;
         const uint32_t ph = p ? ch : (uint32_t)env.h;
