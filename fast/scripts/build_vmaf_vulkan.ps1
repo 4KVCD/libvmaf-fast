@@ -164,6 +164,8 @@ $shaders = [ordered]@{
     'xpsnr_16'          = 'xpsnr', 'BPC16=1'
     'psnr_hvs_8'        = 'psnr_hvs', 'BPC16=0', 'NO_CONTRACTION=1'
     'psnr_hvs_16'       = 'psnr_hvs', 'BPC16=1', 'NO_CONTRACTION=1'
+    'psnr_hvs_8a'       = 'psnr_hvs', 'BPC16=0', 'BLOCKS=32', 'NO_CONTRACTION=1'
+    'psnr_hvs_16a'      = 'psnr_hvs', 'BPC16=1', 'BLOCKS=32', 'NO_CONTRACTION=1'
 }
 
 function Invoke-Checked([string]$what, [scriptblock]$command) {

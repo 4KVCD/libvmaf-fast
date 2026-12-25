@@ -40,7 +40,8 @@ SOURCE = SCRIPTS.parent / "vulkan"
 # M1 Pro either way, and PSNR-HVS-M ran about 3 times slower with NoContraction.
 MOLTENVK_CONTRACTED = frozenset({"ms_ssim_8", "ms_ssim_16", "ms_ssim_next_8", "ms_ssim_next_16",
                                  "speed_dec", "speed_dec_img", "speed_dec_split", "speed_blur",
-                                 "psnr_hvs_8", "psnr_hvs_16", "ssim_decimate_8", "ssim_decimate_16"})
+                                 "psnr_hvs_8", "psnr_hvs_16", "psnr_hvs_8a", "psnr_hvs_16a",
+                                 "ssim_decimate_8", "ssim_decimate_16"})
 
 
 def shader_table() -> list[tuple[str, str, list[str]]]:

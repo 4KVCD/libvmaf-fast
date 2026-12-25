@@ -125,8 +125,13 @@ float reduce8(float v, uint wl)
     return v;
 }
 
-// 4 blocks x 8x8 packed (ref,dis) int16 pairs with stride-9 padding (~1.4 KB SLM total).
-groupshared uint gSD[4][8][9];
+// BLOCKS blocks a workgroup: 4, or 32 on Apple (psnr_hvs_8a/16a), where groups of 32 threads
+// leave the GPU idle between them. The blocks' sums are added as integers, so the bits are the same.
+#ifndef BLOCKS
+#define BLOCKS 4
+#endif
+// BLOCKS x 8x8 packed (ref,dis) int16 pairs with stride-9 padding (~1.4 KB SLM total for 4).
+groupshared uint gSD[BLOCKS][8][9];
 groupshared float gCsf[64];
 groupshared uint gIntLo, gIntHi, gFracLo, gFracHi;
 
@@ -147,20 +152,25 @@ void add_shared_pair(uint64_t iv, uint64_t fv)
 }
 
 [shader("compute")]
-[numthreads(8, 4, 1)]
+[numthreads(8, BLOCKS, 1)]
 void main(uint3 groupId : SV_GroupID, uint3 gtId : SV_GroupThreadID, uint local : SV_GroupIndex)
 {
     const uint w = pc[0], h = pc[1], stride = pc[2], refFirst = pc[3], disFirst = pc[4], plane = pc[5];
     if (local == 0) {
         gIntLo = 0; gIntHi = 0; gFracLo = 0; gFracHi = 0;
     }
+#if BLOCKS == 4
     gCsf[local] = kCsf[plane][local];
     gCsf[local + 32u] = kCsf[plane][local + 32u];
+#else
+    if (local < 64u)
+        gCsf[local] = kCsf[plane][local];
+#endif
 
     const uint lane = gtId.x;  // 0..7: column (Stage 1) then row (Stage 2)
-    const uint b = gtId.y;     // 0..3: block index within this workgroup
+    const uint b = gtId.y;     // 0..BLOCKS-1: block index within this workgroup
     const uint wl = WaveGetLaneIndex();
-    const uint bx = (groupId.x * 4u + b) * 7u;
+    const uint bx = (groupId.x * uint(BLOCKS) + b) * 7u;
     const uint by = groupId.y * 7u;
     const bool active = (bx + 7u < w) && (by + 7u < h);
 

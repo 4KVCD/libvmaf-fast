@@ -325,7 +325,11 @@ int PsnrHvsFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool
     const uint32_t cw = (uint32_t)env.w / 2, ch = (uint32_t)env.h / 2;
     if (cw < 8 || ch < 8)
         return fail(-4, "PSNR-HVS-M: picture too small");
-    const int shader = env.bpc > 8 ? kShader_psnr_hvs_16 : kShader_psnr_hvs_8;
+    // Apple: 32 blocks a workgroup (psnr_hvs.slang's BLOCKS), else 4.
+    const bool apple = env.gpu.appleLanes;
+    const uint32_t blocks = apple ? 32u : 4u;
+    const int shader = env.bpc > 8 ? (apple ? kShader_psnr_hvs_16a : kShader_psnr_hvs_16)
+                                   : (apple ? kShader_psnr_hvs_8a : kShader_psnr_hvs_8);
     for (int p = 0; p < 3; ++p) {
         const uint32_t pw = p ? cw : (uint32_t)env.w;
         const uint32_t ph = p ? ch : (uint32_t)env.h;
@@ -350,7 +354,7 @@ int PsnrHvsFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool
             const uint32_t constants[] = { pw, ph, stride, refFirst, disFirst, (uint32_t)p,
                                            (uint32_t)(kSlotPsnrHvs + p * 2) };
             if (int err = env.builder.add(slotPasses[i], shader, { ref, dis, &env.acc }, constants, sizeof constants,
-                                          groups(nbx[p], 4), nby[p]))
+                                          groups(nbx[p], blocks), nby[p]))
                 return err;
             if (p < 2)
                 slotPasses[i].back().overlapNext = true;
