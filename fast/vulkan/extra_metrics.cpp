@@ -350,7 +350,7 @@ int PsnrHvsFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool
             const uint32_t constants[] = { pw, ph, stride, refFirst, disFirst, (uint32_t)p,
                                            (uint32_t)(kSlotPsnrHvs + p * 2) };
             if (int err = env.builder.add(slotPasses[i], shader, { ref, dis, &env.acc }, constants, sizeof constants,
-                                          groups(nbx[p], 8), groups(nby[p], 8)))
+                                          groups(nbx[p], 4), nby[p]))
                 return err;
             if (p < 2)
                 slotPasses[i].back().overlapNext = true;

@@ -1,7 +1,9 @@
 // PSNR-HVS-M (vv_v1_psnr_hvs): exact Daala 8x8 integer DCT + contrast masking + CSF weighting.
 // Matches libvmaf's third_party/xiph/psnr_hvs.c for Y, Cb, and Cr (8-, 10-, and 12-bit).
-// Built with NO_CONTRACTION=1. One thread per step-7 overlapping 8x8 block; sums split into
-// integer (floor) and fractional (round(frac * 2^24)) 64-bit slots to prevent overflow up to 16K 12-bit.
+// Built with NO_CONTRACTION=1. Eight threads per step-7 overlapping 8x8 block (4 blocks per 8x4
+// workgroup): subgroup shuffles handle all 4-lane/8-lane reductions with zero SLM, and Pass-1
+// DCT outputs (bounded to ~+/-12000 even at 12-bit) pack ref+dis into one uint16-pair SLM array
+// (~1.4 KB total, 1 transpose barrier).
 #include "common.slang"
 
 [[vk::push_constant]] uniform uint pc[32];
@@ -90,25 +92,6 @@ void fdct8(inout int v0, inout int v1, inout int v2, inout int v3,
     v0 = t0; v1 = t1; v2 = t2; v3 = t3; v4 = t4; v5 = t5; v6 = t6; v7 = t7;
 }
 
-void fdct8x8(inout int b[64])
-{
-    int z[64];
-    for (int i = 0; i < 8; ++i) {
-        int v0 = b[0*8+i], v1 = b[1*8+i], v2 = b[2*8+i], v3 = b[3*8+i];
-        int v4 = b[4*8+i], v5 = b[5*8+i], v6 = b[6*8+i], v7 = b[7*8+i];
-        fdct8(v0, v1, v2, v3, v4, v5, v6, v7);
-        z[8*i+0] = v0; z[8*i+1] = v1; z[8*i+2] = v2; z[8*i+3] = v3;
-        z[8*i+4] = v4; z[8*i+5] = v5; z[8*i+6] = v6; z[8*i+7] = v7;
-    }
-    for (int i = 0; i < 8; ++i) {
-        int v0 = z[0*8+i], v1 = z[1*8+i], v2 = z[2*8+i], v3 = z[3*8+i];
-        int v4 = z[4*8+i], v5 = z[5*8+i], v6 = z[6*8+i], v7 = z[7*8+i];
-        fdct8(v0, v1, v2, v3, v4, v5, v6, v7);
-        b[8*i+0] = v0; b[8*i+1] = v1; b[8*i+2] = v2; b[8*i+3] = v3;
-        b[8*i+4] = v4; b[8*i+5] = v5; b[8*i+6] = v6; b[8*i+7] = v7;
-    }
-}
-
 int sample_at(StructuredBuffer<uint> buf, uint x, uint y, uint stride, uint first)
 {
 #if BPC16
@@ -120,6 +103,31 @@ int sample_at(StructuredBuffer<uint> buf, uint x, uint y, uint stride, uint firs
 #endif
 }
 
+uint pack2x16(int a, int b)
+{
+    return (uint(a) & 0xFFFFu) | (uint(b) << 16u);
+}
+
+int unpackLo16(uint p) { return int(p << 16u) >> 16; }
+int unpackHi16(uint p) { return int(p) >> 16; }
+
+float reduce4(float v, uint wl)
+{
+    v += WaveReadLaneAt(v, wl ^ 1u);
+    v += WaveReadLaneAt(v, wl ^ 2u);
+    return v;
+}
+
+float reduce8(float v, uint wl)
+{
+    v = reduce4(v, wl);
+    v += WaveReadLaneAt(v, wl ^ 4u);
+    return v;
+}
+
+// 4 blocks x 8x8 packed (ref,dis) int16 pairs with stride-9 padding (~1.4 KB SLM total).
+groupshared uint gSD[4][8][9];
+groupshared float gCsf[64];
 groupshared uint gIntLo, gIntHi, gFracLo, gFracHi;
 
 void add_shared_pair(uint64_t iv, uint64_t fv)
@@ -139,97 +147,150 @@ void add_shared_pair(uint64_t iv, uint64_t fv)
 }
 
 [shader("compute")]
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint local : SV_GroupIndex)
+[numthreads(8, 4, 1)]
+void main(uint3 groupId : SV_GroupID, uint3 gtId : SV_GroupThreadID, uint local : SV_GroupIndex)
 {
+    const uint w = pc[0], h = pc[1], stride = pc[2], refFirst = pc[3], disFirst = pc[4], plane = pc[5];
     if (local == 0) {
         gIntLo = 0; gIntHi = 0; gFracLo = 0; gFracHi = 0;
     }
+    gCsf[local] = kCsf[plane][local];
+    gCsf[local + 32u] = kCsf[plane][local + 32u];
+
+    const uint lane = gtId.x;  // 0..7: column (Stage 1) then row (Stage 2)
+    const uint b = gtId.y;     // 0..3: block index within this workgroup
+    const uint wl = WaveGetLaneIndex();
+    const uint bx = (groupId.x * 4u + b) * 7u;
+    const uint by = groupId.y * 7u;
+    const bool active = (bx + 7u < w) && (by + 7u < h);
+
+    // Stage 1: coalesced column load -> subgroup mean/variance -> Pass-1 column DCT -> packed SLM write.
+    float sGvar = 0.0, dGvar = 0.0;
+    if (active) {
+        const uint x = bx + lane;
+        int s0 = sample_at(refPlane, x, by + 0u, stride, refFirst);
+        int s1 = sample_at(refPlane, x, by + 1u, stride, refFirst);
+        int s2 = sample_at(refPlane, x, by + 2u, stride, refFirst);
+        int s3 = sample_at(refPlane, x, by + 3u, stride, refFirst);
+        int s4 = sample_at(refPlane, x, by + 4u, stride, refFirst);
+        int s5 = sample_at(refPlane, x, by + 5u, stride, refFirst);
+        int s6 = sample_at(refPlane, x, by + 6u, stride, refFirst);
+        int s7 = sample_at(refPlane, x, by + 7u, stride, refFirst);
+
+        int d0 = sample_at(disPlane, x, by + 0u, stride, disFirst);
+        int d1 = sample_at(disPlane, x, by + 1u, stride, disFirst);
+        int d2 = sample_at(disPlane, x, by + 2u, stride, disFirst);
+        int d3 = sample_at(disPlane, x, by + 3u, stride, disFirst);
+        int d4 = sample_at(disPlane, x, by + 4u, stride, disFirst);
+        int d5 = sample_at(disPlane, x, by + 5u, stride, disFirst);
+        int d6 = sample_at(disPlane, x, by + 6u, stride, disFirst);
+        int d7 = sample_at(disPlane, x, by + 7u, stride, disFirst);
+
+        const float sTopQ = reduce4(float(s0 + s1 + s2 + s3), wl);
+        const float sBotQ = reduce4(float(s4 + s5 + s6 + s7), wl);
+        const float dTopQ = reduce4(float(d0 + d1 + d2 + d3), wl);
+        const float dBotQ = reduce4(float(d4 + d5 + d6 + d7), wl);
+
+        const float sMeanTop = sTopQ * (1.0 / 16.0);
+        const float sMeanBot = sBotQ * (1.0 / 16.0);
+        const float dMeanTop = dTopQ * (1.0 / 16.0);
+        const float dMeanBot = dBotQ * (1.0 / 16.0);
+
+        const float sGmean = ((sTopQ + sBotQ) + WaveReadLaneAt(sTopQ + sBotQ, wl ^ 4u)) * (1.0 / 64.0);
+        const float dGmean = ((dTopQ + dBotQ) + WaveReadLaneAt(dTopQ + dBotQ, wl ^ 4u)) * (1.0 / 64.0);
+
+        const int sv[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
+        const int dv[8] = { d0, d1, d2, d3, d4, d5, d6, d7 };
+        float sSubVar = 0.0, sGvarCol = 0.0, dSubVar = 0.0, dGvarCol = 0.0;
+        [unroll]
+        for (uint i = 0; i < 8u; ++i) {
+            const float sf = float(sv[i]), df = float(dv[i]);
+            const float sg = sf - sGmean, dg = df - dGmean;
+            const float sq = sf - (i < 4u ? sMeanTop : sMeanBot);
+            const float dq = df - (i < 4u ? dMeanTop : dMeanBot);
+            sGvarCol += sg * sg;
+            dGvarCol += dg * dg;
+            sSubVar += sq * sq;
+            dSubVar += dq * dq;
+        }
+        sGvar = reduce8(sGvarCol, wl) * ((1.0 / 63.0) * 64.0);
+        dGvar = reduce8(dGvarCol, wl) * ((1.0 / 63.0) * 64.0);
+        if (sGvar > 0.0) sGvar = (reduce8(sSubVar, wl) * ((1.0 / 15.0) * 16.0)) / sGvar;
+        if (dGvar > 0.0) dGvar = (reduce8(dSubVar, wl) * ((1.0 / 15.0) * 16.0)) / dGvar;
+
+        fdct8(s0, s1, s2, s3, s4, s5, s6, s7);
+        fdct8(d0, d1, d2, d3, d4, d5, d6, d7);
+
+        gSD[b][0][lane] = pack2x16(s0, d0);
+        gSD[b][1][lane] = pack2x16(s1, d1);
+        gSD[b][2][lane] = pack2x16(s2, d2);
+        gSD[b][3][lane] = pack2x16(s3, d3);
+        gSD[b][4][lane] = pack2x16(s4, d4);
+        gSD[b][5][lane] = pack2x16(s5, d5);
+        gSD[b][6][lane] = pack2x16(s6, d6);
+        gSD[b][7][lane] = pack2x16(s7, d7);
+    }
     GroupMemoryBarrierWithGroupSync();
 
-    const uint w = pc[0], h = pc[1], stride = pc[2], refFirst = pc[3], disFirst = pc[4], plane = pc[5];
-    const uint bx = id.x * 7u, by = id.y * 7u;
-    if (bx + 7u < w && by + 7u < h) {
-        int s[64], d[64];
-        float sMeans[4] = { 0, 0, 0, 0 }, dMeans[4] = { 0, 0, 0, 0 };
-        float sGmean = 0, dGmean = 0;
-        for (uint i = 0; i < 8u; ++i) {
-            for (uint j = 0; j < 8u; ++j) {
-                const uint idx = i * 8u + j;
-                const uint sub = ((i & 12u) >> 2) + ((j & 12u) >> 1);
-                const int sv = sample_at(refPlane, bx + j, by + i, stride, refFirst);
-                const int dv = sample_at(disPlane, bx + j, by + i, stride, disFirst);
-                s[idx] = sv;
-                d[idx] = dv;
-                sGmean += float(sv);
-                dGmean += float(dv);
-                sMeans[sub] += float(sv);
-                dMeans[sub] += float(dv);
+    // Stage 2: Pass-2 row DCT -> subgroup mask & error reductions -> 64-bit split accumulation.
+    if (active) {
+        const uint p0 = gSD[b][lane][0], p1 = gSD[b][lane][1], p2 = gSD[b][lane][2], p3 = gSD[b][lane][3];
+        const uint p4 = gSD[b][lane][4], p5 = gSD[b][lane][5], p6 = gSD[b][lane][6], p7 = gSD[b][lane][7];
+
+        int s0 = unpackLo16(p0), s1 = unpackLo16(p1), s2 = unpackLo16(p2), s3 = unpackLo16(p3);
+        int s4 = unpackLo16(p4), s5 = unpackLo16(p5), s6 = unpackLo16(p6), s7 = unpackLo16(p7);
+        fdct8(s0, s1, s2, s3, s4, s5, s6, s7);
+
+        int d0 = unpackHi16(p0), d1 = unpackHi16(p1), d2 = unpackHi16(p2), d3 = unpackHi16(p3);
+        int d4 = unpackHi16(p4), d5 = unpackHi16(p5), d6 = unpackHi16(p6), d7 = unpackHi16(p7);
+        fdct8(d0, d1, d2, d3, d4, d5, d6, d7);
+
+        const int sRow[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
+        const int dRow[8] = { d0, d1, d2, d3, d4, d5, d6, d7 };
+        float absDiff[8];
+        float sMaskRow = 0.0, dMaskRow = 0.0;
+        const uint rowBase = lane * 8u;
+        [unroll]
+        for (uint col = 0; col < 8u; ++col) {
+            absDiff[col] = abs(float(sRow[col] - dRow[col]));
+            const uint idx = rowBase + col;
+            if (idx != 0u) {
+                const float c = gCsf[idx];
+                const float cm = c * 0.3885746225901003;
+                const float m = cm * cm;
+                const float sf = float(sRow[col]), df = float(dRow[col]);
+                sMaskRow += (sf * sf) * m;
+                dMaskRow += (df * df) * m;
             }
         }
-        sGmean /= 64.0;
-        dGmean /= 64.0;
-        for (uint q = 0; q < 4u; ++q) {
-            sMeans[q] /= 16.0;
-            dMeans[q] /= 16.0;
-        }
-        float sVars[4] = { 0, 0, 0, 0 }, dVars[4] = { 0, 0, 0, 0 };
-        float sGvar = 0, dGvar = 0;
-        for (uint i = 0; i < 8u; ++i) {
-            for (uint j = 0; j < 8u; ++j) {
-                const uint idx = i * 8u + j;
-                const uint sub = ((i & 12u) >> 2) + ((j & 12u) >> 1);
-                const float sf = float(s[idx]), df = float(d[idx]);
-                const float sg = sf - sGmean, dg = df - dGmean;
-                const float sq = sf - sMeans[sub], dq = df - dMeans[sub];
-                sGvar += sg * sg;
-                dGvar += dg * dg;
-                sVars[sub] += sq * sq;
-                dVars[sub] += dq * dq;
-            }
-        }
-        sGvar *= (1.0 / 63.0) * 64.0;
-        dGvar *= (1.0 / 63.0) * 64.0;
-        for (uint q = 0; q < 4u; ++q) {
-            sVars[q] *= (1.0 / 15.0) * 16.0;
-            dVars[q] *= (1.0 / 15.0) * 16.0;
-        }
-        if (sGvar > 0.0) sGvar = (sVars[0] + sVars[1] + sVars[2] + sVars[3]) / sGvar;
-        if (dGvar > 0.0) dGvar = (dVars[0] + dVars[1] + dVars[2] + dVars[3]) / dGvar;
 
-        fdct8x8(s);
-        fdct8x8(d);
-
-        float sMask = 0.0, dMask = 0.0;
-        for (uint idx = 1u; idx < 64u; ++idx) {
-            const float c = kCsf[plane][idx];
-            const float m = (c * 0.3885746225901003) * (c * 0.3885746225901003);
-            const float sf = float(s[idx]), df = float(d[idx]);
-            sMask += (sf * sf) * m;
-            dMask += (df * df) * m;
-        }
-        sMask = sqrt(sMask * sGvar) / 32.0;
-        dMask = sqrt(dMask * dGvar) / 32.0;
+        const float sMask = sqrt(reduce8(sMaskRow, wl) * sGvar) / 32.0;
+        const float dMask = sqrt(reduce8(dMaskRow, wl) * dGvar) / 32.0;
         const float thresh = max(sMask, dMask);
 
-        float blockSum = 0.0;
-        for (uint idx = 0u; idx < 64u; ++idx) {
-            const float c = kCsf[plane][idx];
-            float err = abs(float(s[idx] - d[idx]));
+        float rowSum = 0.0;
+        [unroll]
+        for (uint col = 0; col < 8u; ++col) {
+            const uint idx = rowBase + col;
+            const float c = gCsf[idx];
+            float err = absDiff[col];
             if (idx != 0u) {
-                const float m = (c * 0.3885746225901003) * (c * 0.3885746225901003);
+                const float cm = c * 0.3885746225901003;
+                const float m = cm * cm;
                 const float t = thresh / m;
                 err = err < t ? 0.0 : (err - t);
             }
             const float ec = err * c;
-            blockSum += ec * ec;
+            rowSum += ec * ec;
         }
 
-        // Split into integer + 2^-24 fractional part (overflow-free up to 16K 12-bit).
-        const float fl = floor(blockSum);
-        const uint64_t intPart = uint64_t(fl);
-        const uint64_t fracPart = uint64_t(round((blockSum - fl) * 16777216.0));
-        add_shared_pair(intPart, fracPart);
+        const float blockSum = reduce8(rowSum, wl);
+        if (lane == 0u) {
+            const float fl = floor(blockSum);
+            const uint64_t intPart = uint64_t(fl);
+            const uint64_t fracPart = uint64_t(round((blockSum - fl) * 16777216.0));
+            add_shared_pair(intPart, fracPart);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
