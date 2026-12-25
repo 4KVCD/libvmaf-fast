@@ -103,10 +103,13 @@ void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlotsMax], u
         frame.ciede = 45.0 - 20.0 * log10((double)sums[kSlotCiede] * (1.0 / 1048576.0) / ((double)w * h));
     for (int plane = 0; plane < msSsim.planes; ++plane)
         frame.msSsim[plane] = ms_ssim_score(sums, plane, msSsim.msSsimSize[plane]);
+    const size_t slotIndex = (size_t)(&slot - slots.data());
     if (psnr.planes) {
         const int n = (psnr.planes & 6u) ? 3 : 1;
-        for (int plane = 0; plane < n; ++plane)
-            frame.psnr[plane] = psnr.score(sums, plane, bpc);
+        for (int plane = 0; plane < n; ++plane) {
+            const bool fromXpsnr = plane == 0 && xpsnr.on;  // (PSNR's own luma pass did not run: frame_lists)
+            frame.psnr[plane] = psnr.score(fromXpsnr ? xpsnr.luma_sse(slotIndex) : sums[kSlotPsnr + plane], plane, bpc);
+        }
     }
     if (ssim.planes) {
         const int n = (ssim.planes & 6u) ? 3 : 1;
@@ -114,7 +117,7 @@ void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlotsMax], u
             frame.ssim[plane] = ssim.score(sums, plane);
     }
     if (xpsnr.on)
-        frame.xpsnr = xpsnr.score((size_t)(&slot - slots.data()));
+        frame.xpsnr = xpsnr.score(slotIndex);
     if (psnrHvs.on)
         psnrHvs.score(sums, bpc, frame.psnrHvs);
 }

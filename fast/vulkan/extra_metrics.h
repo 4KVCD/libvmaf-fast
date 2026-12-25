@@ -9,14 +9,15 @@
 namespace vv {
 
 // PSNR / PSNR YUV (vv_v1_start "psnr", planes 1 or 7): exact 64-bit integer SSE per plane.
+// Beside XPSNR the luma's passes do not run (frame_lists): XPSNR's blocks hold the same squared errors.
 struct PsnrFeature {
     unsigned planes = 0;  // 0: off, 1: Y, 7: Y + Cb + Cr
     uint32_t size[3][2] = {};
-    std::vector<std::vector<Pass>> slotPasses;
+    std::vector<std::vector<Pass>> slotLuma, slotChroma;  // one list per slot each
 
     int enable(const BuildEnv &env, unsigned planes, const ChromaCopies &chroma, bool fromSlot,
                const ChromaPlanes &chromaPlanes);
-    double score(const uint64_t *sums, int plane, int bpc) const;
+    double score(uint64_t sse, int plane, int bpc) const;
 };
 
 // SSIM / SSIM YUV (vv_v1_start "ssim", planes 1 or 7): exact float_ssim with auto-decimation.
@@ -52,6 +53,10 @@ struct XpsnrFeature {
 
     int enable(const BuildEnv &env, int frameRate, bool weightsFromDist, bool fromSlot);
     double score(size_t slotIndex) const;
+    uint64_t luma_sse(size_t slotIndex) const;  // the whole picture's squared errors, as PSNR's luma pass sums them
+
+private:
+    uint64_t block_sum(size_t slotIndex, uint32_t block, uint32_t field) const;  // xpsnr.slang's sse, sa or ta
 };
 
 // PSNR-HVS-M (vv_v1_start "psnr_hvs", planes 7): exact Daala 8x8 DCT + contrast masking on Y, Cb, Cr.

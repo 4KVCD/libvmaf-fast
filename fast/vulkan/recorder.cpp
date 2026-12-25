@@ -232,8 +232,10 @@ void vv_context::list_passes()
         add(ciede.slotPasses[i], PassList::kCiede, 0, false, -1, (int)i);
     for (size_t i = 0; i < msSsim.slotPasses.size(); ++i)
         add(msSsim.slotPasses[i], PassList::kMsSsim, 0, false, -1, (int)i);
-    for (size_t i = 0; i < psnr.slotPasses.size(); ++i)
-        add(psnr.slotPasses[i], PassList::kPsnr, 0, false, -1, (int)i);
+    for (size_t i = 0; i < psnr.slotLuma.size(); ++i) {
+        add(psnr.slotLuma[i], PassList::kPsnrLuma, 0, false, -1, (int)i);
+        add(psnr.slotChroma[i], PassList::kPsnrChroma, 0, false, -1, (int)i);
+    }
     for (size_t i = 0; i < ssim.slotPasses.size(); ++i)
         add(ssim.slotPasses[i], PassList::kSsim, 0, false, -1, (int)i);
     for (uint32_t turn = 0; turn < xpsnr.keptFrames; ++turn)
@@ -263,7 +265,8 @@ std::vector<const PassList *> vv_context::frame_lists(const Recording &r)
     for (const PassList &list : passLists) {
         if ((r.score || list.everyFrame) && (list.parity < 0 || list.parity == (int)(r.index % list.period))
             && (list.slot < 0 || list.slot == (int)r.slotIndex) && list.passes != notTaken
-            && !(v1 && list.chain == PassList::kMotion && r.index < vmafV1.motion_lag()))
+            && !(v1 && list.chain == PassList::kMotion && r.index < vmafV1.motion_lag())
+            && !(xpsnr.on && list.chain == PassList::kPsnrLuma))  // (score_frame adds up XPSNR's blocks instead)
             lists.push_back(&list);
     }
     return lists;

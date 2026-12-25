@@ -37,7 +37,8 @@ int PsnrFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCop
         size[p][0] = p ? cw : (uint32_t)env.w;
         size[p][1] = p ? ch : (uint32_t)env.h;
     }
-    slotPasses.resize(env.slots.size());
+    slotLuma.resize(env.slots.size());
+    slotChroma.resize(env.slots.size());
     for (size_t i = 0; i < env.slots.size(); ++i) {
         Slot &slot = env.slots[i];
         for (int p = 0; p < count; ++p) {
@@ -53,11 +54,11 @@ int PsnrFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCop
             const uint32_t pw = size[p][0], ph = size[p][1];
             const uint32_t wordsPerRow = wide ? (pw + 1u) / 2u : (pw + 3u) / 4u;
             const uint32_t constants[] = { pw, ph, stride, refFirst, disFirst, (uint32_t)(kSlotPsnr + p) };
-            if (int err = env.builder.add(slotPasses[i], shader, { ref, dis, &env.acc }, constants, sizeof constants,
+            std::vector<Pass> &passes = p ? slotChroma[i] : slotLuma[i];
+            if (int err = env.builder.add(passes, shader, { ref, dis, &env.acc }, constants, sizeof constants,
                                           groups(wordsPerRow, 16), groups(ph, 16)))
                 return err;
-            if (p + 1 < count)
-                slotPasses[i].back().overlapNext = true;
+            passes.back().overlapNext = p == 1;  // (Cb and Cr in one turn)
         }
     }
     if (int err = env.compile())
@@ -66,9 +67,8 @@ int PsnrFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCop
     return 0;
 }
 
-double PsnrFeature::score(const uint64_t *sums, int plane, int bpc) const
+double PsnrFeature::score(uint64_t sse, int plane, int bpc) const
 {
-    const uint64_t sse = sums[kSlotPsnr + plane];
     const double peak = (double)((1u << bpc) - 1u);
     const double psnrMax = (double)(6 * bpc + 12);
     const double n = (double)size[plane][0] * (double)size[plane][1];
@@ -243,20 +243,25 @@ int XpsnrFeature::enable(const BuildEnv &env, int frameRate, bool fromDist, bool
     return 0;
 }
 
+uint64_t XpsnrFeature::block_sum(size_t slotIndex, uint32_t block, uint32_t field) const
+{
+    const uint32_t *words = (const uint32_t *)slotBlocks[slotIndex].mapped + block * 6u + field * 2u;
+    return (uint64_t)words[0] | ((uint64_t)words[1] << 32);
+}
+
+uint64_t XpsnrFeature::luma_sse(size_t slotIndex) const
+{
+    uint64_t total = 0;
+    for (uint32_t block = 0; block < wBlk * hBlk; ++block)
+        total += block_sum(slotIndex, block, 0);
+    return total;
+}
+
 double XpsnrFeature::score(size_t slotIndex) const
 {
-    const uint32_t *words = (const uint32_t *)slotBlocks[slotIndex].mapped;
     const uint32_t nBlk = wBlk * hBlk;
-    auto read64 = [&](uint32_t blk, uint32_t field) -> uint64_t {
-        const uint32_t base = blk * 6u + field * 2u;
-        return (uint64_t)words[base] | ((uint64_t)words[base + 1u] << 32);
-    };
-
     if (b < 4) {
-        uint64_t totalSse = 0;
-        for (uint32_t i = 0; i < nBlk; ++i)
-            totalSse += read64(i, 0);
-        const double sqrtWsse = std::sqrt((double)totalSse);
+        const double sqrtWsse = std::sqrt((double)luma_sse(slotIndex));
         return sqrtWsse >= 1.0 ? 10.0 * std::log10((double)num64 / (sqrtWsse * sqrtWsse)) : INFINITY;
     }
 
@@ -267,9 +272,9 @@ double XpsnrFeature::score(size_t slotIndex) const
         const uint32_t bh = (y + b > (uint32_t)h) ? ((uint32_t)h - y) : b;
         for (uint32_t x = 0; x < (uint32_t)w; x += b, ++idx) {
             const uint32_t bw = (x + b > (uint32_t)w) ? ((uint32_t)w - x) : b;
-            const uint64_t sse = read64(idx, 0);
-            const uint64_t sa = read64(idx, 1);
-            const uint64_t ta = read64(idx, 2);
+            const uint64_t sse = block_sum(slotIndex, idx, 0);
+            const uint64_t sa = block_sum(slotIndex, idx, 1);
+            const uint64_t ta = block_sum(slotIndex, idx, 2);
             const int xAct = x > 0 ? 0 : bVal;
             const int yAct = y > 0 ? 0 : bVal;
             const int wAct = (x + bw < (uint32_t)w) ? (int)bw : ((int)bw - bVal);
