@@ -200,6 +200,9 @@ void vertical(int x, int y, uint at)
     const bool nextRow = (y & 1) == 0;  // the next scale's samples: even rows
     uint mu1 = 0, mu2 = 0, refRdSum = 0, disRdSum = 0;
     uint hi[3] = { 0, 0, 0 }, lo[3] = { 0, 0, 0 };
+#if WIDE && !SMALL
+    lo[0] = lo[1] = lo[2] = kAddSq;
+#endif
     for (int fi = 0; fi <= FW / 2; ++fi) {
         const int fj = FW - 1 - fi;
         const bool pair = fi < fj;
@@ -211,7 +214,12 @@ void vertical(int x, int y, uint at)
         for (int k = 0; k < 3; ++k) {
 #if SMALL
             lo[k] += coefficient * (pa[k] + pb[k]);
-#elif WIDE || defined(AMD_CARRY)
+#elif WIDE
+            // Apple: lo is the whole sum S + addSq modulo 2^32 (it starts at
+            // addSq), hi as below; the word is made from them at the end.
+            lo[k] += coefficient * (pa[k] + pb[k]);
+            hi[k] += coefficient * ((pa[k] >> 16) + (pb[k] >> 16));
+#elif defined(AMD_CARRY)
             // The sum of the two products, 33 bits: its carry goes to hi.
             // hi 2^16 + lo is the same as below.
             const uint both = pa[k] + pb[k];
@@ -241,6 +249,10 @@ void vertical(int x, int y, uint at)
     for (int k = 0; k < 3; ++k) {
 #if SMALL
         WORD(k + 1) = lo[k];
+#elif WIDE
+        // S + addSq - hi 2^16 is the sum of the low halves plus addSq, below
+        // 2^32: lo minus hi 2^16, wrapping, is it exactly.
+        WORD(k + 1) = (hi[k] << (16 - kShiftSq)) + ((lo[k] - (hi[k] << 16)) >> kShiftSq);
 #else
         WORD(k + 1) = (hi[k] << (16 - kShiftSq)) + ((lo[k] + kAddSq) >> kShiftSq);
 #endif
