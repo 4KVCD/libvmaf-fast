@@ -133,6 +133,7 @@ float reduce8(float v, uint wl)
 // BLOCKS x 8x8 packed (ref,dis) int16 pairs with stride-9 padding (~1.4 KB SLM total for 4).
 groupshared uint gSD[BLOCKS][8][9];
 groupshared float gCsf[64];
+groupshared float gCsfM[64];
 groupshared uint gIntLo, gIntHi, gFracLo, gFracHi;
 
 void add_shared_pair(uint64_t iv, uint64_t fv)
@@ -160,11 +161,23 @@ void main(uint3 groupId : SV_GroupID, uint3 gtId : SV_GroupThreadID, uint local 
         gIntLo = 0; gIntHi = 0; gFracLo = 0; gFracHi = 0;
     }
 #if BLOCKS == 4
-    gCsf[local] = kCsf[plane][local];
-    gCsf[local + 32u] = kCsf[plane][local + 32u];
+    {
+        const float c0 = kCsf[plane][local];
+        const float cm0 = c0 * 0.3885746225901003;
+        gCsf[local] = c0;
+        gCsfM[local] = cm0 * cm0;
+        const float c1 = kCsf[plane][local + 32u];
+        const float cm1 = c1 * 0.3885746225901003;
+        gCsf[local + 32u] = c1;
+        gCsfM[local + 32u] = cm1 * cm1;
+    }
 #else
-    if (local < 64u)
-        gCsf[local] = kCsf[plane][local];
+    if (local < 64u) {
+        const float c = kCsf[plane][local];
+        const float cm = c * 0.3885746225901003;
+        gCsf[local] = c;
+        gCsfM[local] = cm * cm;
+    }
 #endif
 
     const uint lane = gtId.x;  // 0..7: column (Stage 1) then row (Stage 2)
@@ -265,9 +278,7 @@ void main(uint3 groupId : SV_GroupID, uint3 gtId : SV_GroupThreadID, uint local 
             absDiff[col] = abs(float(sRow[col] - dRow[col]));
             const uint idx = rowBase + col;
             if (idx != 0u) {
-                const float c = gCsf[idx];
-                const float cm = c * 0.3885746225901003;
-                const float m = cm * cm;
+                const float m = gCsfM[idx];
                 const float sf = float(sRow[col]), df = float(dRow[col]);
                 sMaskRow += (sf * sf) * m;
                 dMaskRow += (df * df) * m;
@@ -285,8 +296,7 @@ void main(uint3 groupId : SV_GroupID, uint3 gtId : SV_GroupThreadID, uint local 
             const float c = gCsf[idx];
             float err = absDiff[col];
             if (idx != 0u) {
-                const float cm = c * 0.3885746225901003;
-                const float m = cm * cm;
+                const float m = gCsfM[idx];
                 const float t = thresh / m;
                 err = err < t ? 0.0 : (err - t);
             }

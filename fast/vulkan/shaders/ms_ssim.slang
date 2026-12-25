@@ -78,28 +78,9 @@ float sample(bool reference, int x, int y)
 #endif
 }
 
-// A sum of float products kept as the rounded sum and the error of its
-// additions (Knuth's two-sum), added back when it is read. It starts from its
-// first term (start()): from 0, that first addition is exact, its error 0.
-struct Sum {
-    float sum, error;
-    [mutating] void add(float term)
-    {
-        const float total = sum + term;
-        const float back = total - sum;
-        error += (sum - (total - back)) + (term - back);
-        sum = total;
-    }
-    float value() { return sum + error; }
-};
-
-Sum start(float term)
-{
-    Sum s;
-    s.sum = term;
-    s.error = 0.0;
-    return s;
-}
+// Uses TwoSum and two_sum_start() from common.slang (Knuth two-sum).
+typedef TwoSum Sum;
+Sum start(float term) { return two_sum_start(term); }
 
 #if STAGE == 1
 

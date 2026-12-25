@@ -242,9 +242,14 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
     if (!scored)
         return;
 
-    if (sse != 0) add_shared(0, sse);
-    if (sa != 0)  add_shared(1, uint64_t(sa));
-    if (ta != 0)  add_shared(2, uint64_t(ta) * 2u);
+    const uint64_t waveSse = wave_sum_u64(sse);
+    const uint64_t waveSa = wave_sum_u64(uint64_t(sa));
+    const uint64_t waveTa = wave_sum_u64(uint64_t(ta) * 2u);
+    if (WaveIsFirstLane()) {
+        if (waveSse != 0) add_shared(0, waveSse);
+        if (waveSa != 0)  add_shared(1, waveSa);
+        if (waveTa != 0)  add_shared(2, waveTa);
+    }
     GroupMemoryBarrierWithGroupSync();
 
     if (local == 0) {

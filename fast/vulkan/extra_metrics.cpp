@@ -31,6 +31,8 @@ int PsnrFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCop
 {
     if (env.bpc > 12)
         return fail(-3, "PSNR on the GPU takes 8 to 12 bit pictures");
+    if (!env.gpu.subgroupSums)
+        return fail(-4, "PSNR on the GPU needs Vulkan subgroup arithmetic");
     const int count = (planeMask & 6u) ? 3 : 1;
     const bool wide = env.bpc > 8;
     const int shader = wide ? kShader_psnr_16 : kShader_psnr_8;
@@ -188,6 +190,8 @@ int XpsnrFeature::enable(const BuildEnv &env, int frameRate, bool fromDist, bool
 {
     if (env.bpc < 8 || env.bpc > 12)
         return fail(-4, "XPSNR: bit depth must be 8 to 12");
+    if (!env.gpu.subgroupSums)
+        return fail(-4, "XPSNR on the GPU needs Vulkan subgroup arithmetic");
     bVal = (env.w * env.h > 2048 * 1152) ? 2 : 1;
     if (bVal > 1 && ((env.w & 1) || (env.h & 1)))
         return fail(-4, "XPSNR: odd dimensions above 2048x1152 are unsupported");

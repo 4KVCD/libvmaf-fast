@@ -40,6 +40,10 @@ void acc_add64(RWStructuredBuffer<uint> acc, uint slot, uint2 value)
         InterlockedAdd(acc[2 * slot + 1], high);
 }
 
+#ifndef WAVE_INT64
+#define WAVE_INT64 0
+#endif
+
 // A subgroup's sum of 64-bit integers: the GPU's own (WAVE_INT64=1, the *_sum64
 // shaders) where it has one (VulkanDevice::subgroupSum64), else three 32-bit
 // sums of 24-, 24- and 16-bit pieces -- below 2^31 for up to 128 lanes -- put
@@ -95,6 +99,37 @@ uint image_pixel(Texture2D<uint> image, int x, int y, int ox, int oy)
 #endif
 
 int sext16(int v) { return (v << 16) >> 16; }
+
+// Knuth two-sum compensated float accumulator shared by MS-SSIM and SSIM decimation.
+struct TwoSum {
+    float sum, error;
+    [mutating] void add(float term)
+    {
+        const float total = sum + term;
+        const float back = total - sum;
+        error += (sum - (total - back)) + (term - back);
+        sum = total;
+    }
+    float value() { return sum + error; }
+};
+
+TwoSum two_sum_start(float term)
+{
+    TwoSum s;
+    s.sum = term;
+    s.error = 0.0;
+    return s;
+}
+
+// Symmetric boundary mirroring matching libvmaf's KBND_SYMMETRIC.
+int mirror_symmetric(int i, int n)
+{
+    if (i < 0)
+        i = -1 - i;
+    else if (i >= n)
+        i = 2 * n - 1 - i;
+    return clamp(i, 0, n - 1);
+}
 
 // ADM's band images (adm_dwt's outputs): each position's h, v and d -- at
 // scale 0 16-bit, h and v in the low and high half of the first word and d

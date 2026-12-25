@@ -61,8 +61,9 @@ void main(uint3 group : SV_GroupID, uint3 inGroup : SV_GroupThreadID, uint local
 #endif
     }
 
-    if (sse != 0)
-        add_u64_shared(uint64_t(sse));
+    const uint waveSse = WaveActiveSum(sse);
+    if (WaveIsFirstLane() && waveSse != 0)
+        add_u64_shared(uint64_t(waveSse));
     GroupMemoryBarrierWithGroupSync();
 
     if (local == 0 && (gLo != 0 || gHi != 0))

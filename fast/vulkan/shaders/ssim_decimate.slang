@@ -10,15 +10,6 @@
 [[vk::binding(1, 0)]] StructuredBuffer<uint> disPlane;
 [[vk::binding(2, 0)]] RWStructuredBuffer<float> dst;
 
-int mirror(int i, int n)
-{
-    if (i < 0)
-        i = -1 - i;
-    else if (i >= n)
-        i = 2 * n - 1 - i;
-    return clamp(i, 0, n - 1);
-}
-
 uint sample_u(bool isRef, int x, int y, uint stride, uint first)
 {
 #if BPC16
@@ -31,18 +22,6 @@ uint sample_u(bool isRef, int x, int y, uint stride, uint first)
     return (w >> ((x & 3) * 8)) & 0xFFu;
 #endif
 }
-
-struct Sum {
-    float s, e;
-    [mutating] void add(float x)
-    {
-        const float t = s + x;
-        const float b = t - s;
-        e += (s - (t - b)) + (x - b);
-        s = t;
-    }
-    float value() { return s + e; }
-};
 
 [shader("compute")]
 [numthreads(16, 16, 1)]
@@ -64,9 +43,9 @@ void main(uint3 id : SV_DispatchThreadID)
         // Power-of-two scale (2, 4, 8): exact integer box sum times exact power-of-two scale.
         uint sr = 0, sd = 0;
         for (int v = 0; v < scale; ++v) {
-            const int sy = mirror(oy * scale - uc + v, h);
+            const int sy = mirror_symmetric(oy * scale - uc + v, h);
             for (int u = 0; u < scale; ++u) {
-                const int sx = mirror(ox * scale - uc + u, w);
+                const int sx = mirror_symmetric(ox * scale - uc + u, w);
                 sr += sample_u(true, sx, sy, stride, refFirst);
                 sd += sample_u(false, sx, sy, stride, disFirst);
             }
@@ -77,11 +56,11 @@ void main(uint3 id : SV_DispatchThreadID)
     } else {
         // Non-power-of-two scale (3, 5, 6, 7, 9, 10): match ssim.c's per-sample float product + compensated sum.
         const float prod = invArea / divisor;
-        Sum sr = { 0.0, 0.0 }, sd = { 0.0, 0.0 };
+        TwoSum sr = { 0.0, 0.0 }, sd = { 0.0, 0.0 };
         for (int v = 0; v < scale; ++v) {
-            const int sy = mirror(oy * scale - uc + v, h);
+            const int sy = mirror_symmetric(oy * scale - uc + v, h);
             for (int u = 0; u < scale; ++u) {
-                const int sx = mirror(ox * scale - uc + u, w);
+                const int sx = mirror_symmetric(ox * scale - uc + u, w);
                 sr.add(float(sample_u(true, sx, sy, stride, refFirst)) * prod);
                 sd.add(float(sample_u(false, sx, sy, stride, disFirst)) * prod);
             }
