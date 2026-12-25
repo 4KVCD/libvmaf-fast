@@ -29,6 +29,8 @@ void ssim_constants(float constants[3])
 int PsnrFeature::enable(const BuildEnv &env, unsigned planeMask, const ChromaCopies &chroma, bool fromSlot,
                         const ChromaPlanes &chromaPlanes)
 {
+    if (env.bpc > 12)
+        return fail(-3, "PSNR on the GPU takes 8 to 12 bit pictures");
     const int count = (planeMask & 6u) ? 3 : 1;
     const bool wide = env.bpc > 8;
     const int shader = wide ? kShader_psnr_16 : kShader_psnr_8;
@@ -265,7 +267,10 @@ double XpsnrFeature::score(size_t slotIndex) const
         return sqrtWsse >= 1.0 ? 10.0 * std::log10((double)num64 / (sqrtWsse * sqrtWsse)) : INFINITY;
     }
 
-    std::vector<double> sseLuma(nBlk), weights(nBlk);
+    sseScratch.resize(nBlk);
+    weightScratch.resize(nBlk);
+    std::vector<double> &sseLuma = sseScratch;
+    std::vector<double> &weights = weightScratch;
     const double minAct = (double)(1 << (bpc - 6));
     uint32_t idx = 0;
     for (uint32_t y = 0; y < (uint32_t)h; y += b) {

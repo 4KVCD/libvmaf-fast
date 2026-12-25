@@ -139,6 +139,80 @@ void conclude_adm_csf_den(const uint64_t *accum, int h, int w, int scale, float 
     }
 }
 
+// Populates context-constant ADM factors once per (w, h) using the exact same
+// float/double expressions as conclude_adm_cm() and conclude_adm_csf_den().
+static void build_adm_cache(VmafFeatures::AdmCache &cache, unsigned w, unsigned h)
+{
+    const float viewDist = (float)kAdmNormViewDist;
+    const float displayHeight = (float)kAdmRefDisplayHeight;
+    const int constant_offset[3] = { 52, 52, 57 };
+    const uint32_t accum_convert_float[4] = { 18, 32, 27, 23 };
+    for (unsigned scale = 0; scale < 4; ++scale) {
+        w = (w + 1) / 2;
+        h = (h + 1) / 2;
+        VmafFeatures::AdmCache::Scale &sc = cache.scales[scale];
+        const int left = (int)(w * ADM_BORDER_FACTOR - 0.5);
+        const int top = (int)(h * ADM_BORDER_FACTOR - 0.5);
+        const int right = (int)w - left;
+        const int bottom = (int)h - top;
+        const uint32_t shift_inner_accum = (uint32_t)ceil(log2(h));
+        const uint32_t shift_xcub[3] = { (uint32_t)ceil(log2(w) - 4), (uint32_t)ceil(log2(w) - 4),
+                                         (uint32_t)ceil(log2(w) - 3) };
+        for (int i = 0; i < 3; ++i)
+            sc.cmShift0[i] = pow(2, (constant_offset[i] - shift_xcub[i] - shift_inner_accum));
+        const uint32_t shift_cub = (uint32_t)ceil(log2(w));
+        const float final_shift[3] = { powf(2, (45 - shift_cub - shift_inner_accum)),
+                                       powf(2, (39 - shift_cub - shift_inner_accum)),
+                                       powf(2, (36 - shift_cub - shift_inner_accum)) };
+        sc.cmFinalShift = scale > 0 ? final_shift[scale - 1] : 1.0f;
+        sc.powfAdd = powf((bottom - top) * (right - left) / 32.0f, 1.0f / 3.0f);
+
+        const float factor1 = dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], (int)scale, 1, viewDist, displayHeight);
+        const float factor2 = dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], (int)scale, 2, viewDist, displayHeight);
+        const float rfactor[3] = { 1.0f / factor1, 1.0f / factor1, 1.0f / factor2 };
+        for (int i = 0; i < 3; ++i)
+            sc.rfactor3[i] = pow(rfactor[i], 3);
+        if (scale == 0) {
+            int32_t shift_accum = (int32_t)ceil(log2((bottom - top) * (right - left)) - 20);
+            shift_accum = shift_accum > 0 ? shift_accum : 0;
+            sc.csfShift = pow(2, (accum_convert_float[scale] - shift_accum));
+        } else {
+            const int32_t shift_accum = (int32_t)ceil(log2(bottom - top));
+            const uint32_t csf_shift_cub = (uint32_t)ceil(log2(right - left));
+            sc.csfShift = pow(2, (accum_convert_float[scale] - shift_accum - csf_shift_cub));
+        }
+    }
+    cache.numdenLimit = 1e-10 * (w * h) / (1920.0 * 1080.0);
+    cache.ready = true;
+}
+
+static double adm_score_cached(const uint64_t *slots, int limit, const VmafFeatures::AdmCache &cache)
+{
+    double num = 0;
+    double den = 0;
+    const int64_t *adm_cm = (const int64_t *)&slots[kSlotCm + limit * kScales * 3];
+    const uint64_t *adm_csf = &slots[kSlotCsfDen];
+    for (unsigned scale = 0; scale < 4; ++scale) {
+        const VmafFeatures::AdmCache::Scale &sc = cache.scales[scale];
+        float num_scale = 0;
+        float den_scale = 0;
+        for (int i = 0; i < 3; ++i) {
+            const float f_accum = scale == 0 ? (float)(adm_cm[scale * 3 + i] / sc.cmShift0[i])
+                                             : (float)(adm_cm[scale * 3 + i] / sc.cmFinalShift);
+            num_scale += powf(f_accum, 1.0f / 3.0f) + sc.powfAdd;
+            const double csf = (double)(adm_csf[scale * 3 + i] / sc.csfShift) * sc.rfactor3[i];
+            den_scale += powf(csf, 1.0f / 3.0f) + sc.powfAdd;
+        }
+        num += num_scale;
+        den += den_scale;
+    }
+    num = num < cache.numdenLimit ? 0 : num;
+    den = den < cache.numdenLimit ? 0 : den;
+    if (den == 0.0)
+        return 1.0f;
+    return num / den;
+}
+
 // As libvmaf: write_scores() of integer_adm_cuda.c.
 double adm_score(const uint64_t *slots, int limit, unsigned w, unsigned h)
 {
@@ -548,17 +622,19 @@ int VmafFeatures::build(const BuildEnv &env, Buffer &logTable, uint32_t slotBase
         inH = bh;
         inStride = scale == 0 ? aStride0 : bandStride;
     }
+    if (!error)
+        build_adm_cache(admCache, (unsigned)env.w, (unsigned)env.h);
     return error;
 }
 
-void VmafFeatures::score(const uint64_t *sums, unsigned w, unsigned h, VmafRecord &frame)
+void VmafFeatures::score(const uint64_t *sums, VmafRecord &frame) const
 {
     for (int limit = 0; limit < 2; ++limit) {
         double vif[kScales];
         vif_scores(sums, limit, vif);
         for (int scale = 0; scale < kScales; ++scale)
             frame.vif[limit][scale] = (float)vif[scale];  // exact: each is a float quotient
-        frame.adm[limit] = adm_score(sums, limit, w, h);
+        frame.adm[limit] = adm_score_cached(sums, limit, admCache);
     }
 }
 

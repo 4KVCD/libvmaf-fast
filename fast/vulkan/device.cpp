@@ -391,6 +391,12 @@ void VulkanDevice::free_buffer(Buffer &buffer)
         vk.vkFreeMemory(device, buffer.memory, nullptr);
     if (buffer.spilled)
         g_spilled -= buffer.allocation;
+    buffer.buffer = VK_NULL_HANDLE;
+    buffer.memory = VK_NULL_HANDLE;
+    buffer.mapped = nullptr;
+    buffer.size = 0;
+    buffer.allocation = 0;
+    buffer.spilled = false;
 }
 
 void VulkanDevice::free_buffers()

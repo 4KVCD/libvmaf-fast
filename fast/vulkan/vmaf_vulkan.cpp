@@ -679,7 +679,13 @@ int vv_context::enable_vmaf(unsigned planes, const double *)
             plane.from.emplace_back(Bound(all.buffer, ref, plane.planeBytes), Bound(all.buffer, dis, plane.planeBytes));
         }
     }
-    return vmafPlanes.enable(build_env(), vmaf.logTable);
+    if (int error = vmafPlanes.enable(build_env(), vmaf.logTable)) {
+        vmafPlanes.mask = 0;
+        for (VmafPlanes::Plane &plane : vmafPlanes.planes)
+            plane.w = 0;
+        return error;
+    }
+    return 0;
 }
 
 // --------------------------------------------------------------------- API

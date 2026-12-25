@@ -26,22 +26,22 @@ int vv_context::commit(bool score)
     const double recordStart = profiler.cpu_start();
     const size_t slotIndex = (size_t)(&slot - slots.data());
 
-    const unsigned index = frames++;
-    records.add();
-    for (VmafPlanes::Plane &plane : vmafPlanes.planes)
-        if (plane.w)
-            plane.records.add();
-    if (index < kRawFrames)
-        rawSums.emplace_back();
+    const unsigned index = frames;
     slot.index = index;
     slot.scored = score;
 
     const Recording r = { gpu.vk, slot.commands, slot, slotIndex, index, score };
     const DeviceApi &vk = r.vk;
-    vk.vkResetCommandBuffer(r.cb, 0);
+    if (vk.vkResetCommandBuffer(r.cb, 0) != VK_SUCCESS) {
+        failed = true;
+        return fail(-1, "vkResetCommandBuffer failed");
+    }
     VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk.vkBeginCommandBuffer(r.cb, &begin);
+    if (vk.vkBeginCommandBuffer(r.cb, &begin) != VK_SUCCESS) {
+        failed = true;
+        return fail(-1, "vkBeginCommandBuffer failed");
+    }
     // Profiling (vv_profile, VV_GPU_TIME): a timestamp at the start, and one
     // after each step, or after the last alone (VV_GPU_TIME_PASSES=0).
     profiler.begin(r.cb, slotIndex);
@@ -63,7 +63,7 @@ int vv_context::commit(bool score)
     if (conversion.on)  // the frame's pictures converted on the GPU, ending with a barrier
         conversion.record(vk, pipelines, r.cb, slotIndex, score ? 3u : 1u,
                           [&](int label) { profiler.stamp(r.cb, slotIndex, label); });
-    const std::vector<const PassList *> lists = frame_lists(r);
+    const std::vector<const PassList *> &lists = frame_lists(r);
     if (profiler.one_at_a_time() || passLimit)
         record_serial(r, lists);
     else
@@ -73,11 +73,21 @@ int vv_context::commit(bool score)
     if (pictures)
         pictureImport.barriers(r.cb, slot, false);
     read_back(r);
-    vk.vkEndCommandBuffer(r.cb);
+    if (vk.vkEndCommandBuffer(r.cb) != VK_SUCCESS) {
+        failed = true;
+        return fail(-1, "vkEndCommandBuffer failed");
+    }
     if (int error = submitter.submit(slots, slotIndex)) {
         failed = true;
         return error;
     }
+    ++frames;
+    records.add();
+    for (VmafPlanes::Plane &plane : vmafPlanes.planes)
+        if (plane.w)
+            plane.records.add();
+    if (index < kRawFrames)
+        rawSums.emplace_back();
     slot.busy = true;
     profiler.cpu_add(Profiler::kCpuRecord, recordStart);
     return 0;
@@ -252,7 +262,7 @@ void vv_context::list_passes()
 }
 
 // The lists a frame runs, chain by chain.
-std::vector<const PassList *> vv_context::frame_lists(const Recording &r)
+const std::vector<const PassList *> &vv_context::frame_lists(const Recording &r)
 {
     const std::vector<Pass> *notTaken = nullptr;  // of SpEED's two lists
     if (speed.on) {
@@ -261,15 +271,15 @@ std::vector<const PassList *> vv_context::frame_lists(const Recording &r)
         notTaken = part.chromaFromHost || (shared && conversion.on) ? &part.speedPasses : &part.speedPassesHost;
         part.chromaFromHost = false;  // the next frame's: from staging unless vv_chroma_staging says
     }
-    std::vector<const PassList *> lists;
+    frameListsScratch.clear();
     for (const PassList &list : passLists) {
         if ((r.score || list.everyFrame) && (list.phase < 0 || list.phase == (int)(r.index % list.period))
             && (list.slot < 0 || list.slot == (int)r.slotIndex) && list.passes != notTaken
             && !(v1 && list.chain == PassList::kMotion && r.index < vmafV1.motion_lag())
             && !(xpsnr.on && list.chain == PassList::kPsnrLuma))  // (score_frame adds up XPSNR's blocks instead)
-            lists.push_back(&list);
+            frameListsScratch.push_back(&list);
     }
-    return lists;
+    return frameListsScratch;
 }
 
 // A frame's passes in turns: a turn of each chain, then one barrier, so that
@@ -277,19 +287,19 @@ std::vector<const PassList *> vv_context::frame_lists(const Recording &r)
 // small ones left the GPU idle between barriers, at 1080p most).
 void vv_context::record_turns(const Recording &r, const std::vector<const PassList *> &lists)
 {
-    std::vector<size_t> starts;  // the turn each list starts in: its chain's first, or after the chain's list before
+    turnStartsScratch.clear();  // the turn each list starts in: its chain's first, or after the chain's list before
     size_t turns = 0;
     for (size_t i = 0; i < lists.size(); ++i) {
         const bool follows = i > 0 && lists[i - 1]->chain == lists[i]->chain;
-        starts.push_back(follows ? starts[i - 1] + lists[i - 1]->turns.size() : lists[i]->firstTurn);
-        turns = std::max(turns, starts[i] + lists[i]->turns.size());
+        turnStartsScratch.push_back(follows ? turnStartsScratch[i - 1] + lists[i - 1]->turns.size() : lists[i]->firstTurn);
+        turns = std::max(turns, turnStartsScratch[i] + lists[i]->turns.size());
     }
     for (size_t turn = 0; turn < turns; ++turn) {
         bool recorded = false;
         for (size_t i = 0; i < lists.size(); ++i) {
-            if (turn < starts[i] || turn - starts[i] >= lists[i]->turns.size())
+            if (turn < turnStartsScratch[i] || turn - turnStartsScratch[i] >= lists[i]->turns.size())
                 continue;
-            for (const Pass *pass : lists[i]->turns[turn - starts[i]])
+            for (const Pass *pass : lists[i]->turns[turn - turnStartsScratch[i]])
                 record_pass(r, *pass);
             recorded = true;
         }
@@ -320,7 +330,8 @@ void vv_context::record_serial(const Recording &r, const std::vector<const PassL
 // frames' previous one (motion).
 void vv_context::keep_previous_reference(const Recording &r)
 {
-    barrier(r.vk, r.cb, kCompute, kTransfer);
+    // Prior passes (record_turns/record_serial, conversion.record, or record_inputs)
+    // already emitted a barrier covering kTransfer reads of picRef.
     VkBufferCopy keep = { 0, 0, planeBytes };
     r.vk.vkCmdCopyBuffer(r.cb, picRef.buffer, vmafV1.picPrev[r.index % 2].buffer, 1, &keep);
 }

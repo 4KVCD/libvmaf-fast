@@ -57,6 +57,7 @@ struct XpsnrFeature {
 
 private:
     uint64_t block_sum(size_t slotIndex, uint32_t block, uint32_t field) const;  // xpsnr.slang's sse, sa or ta
+    mutable std::vector<double> sseScratch, weightScratch;
 };
 
 // PSNR-HVS-M (vv_v1_start "psnr_hvs", planes 7): exact Daala 8x8 DCT + contrast masking on Y, Cb, Cr.

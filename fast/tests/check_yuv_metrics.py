@@ -30,9 +30,10 @@ _ONLY_EXTRAS = planes_test._ONLY_EXTRAS
 _CAMBI = (0.0, 0.0, 1000.0, 0.6, 65.0, 0.019, 2.0, 0.0, 0.0)  # vv_v1_cambi's nine: cambi.c's defaults, no test flags
 _SPEED = (1.0, 1.0, 0.0, 0.29, 0.0, 0.0, 1000.0)  # vv_v1_speed's seven: speed.c's
 _double_p = ctypes.POINTER(ctypes.c_double)
-# name, planes, options: every metric of the table, as the test starts them
+# name, planes, options: the 5 metrics with legacy per-metric exports (compared against vv_v1_start/vv_scores)
 _STARTS = (("cambi", 1, _CAMBI), ("speed_chroma", 6, _SPEED), ("ciede2000", 7, ()), ("ms_ssim", 7, ()),
            ("vmaf", 7, ()))
+_ALL_METRICS = tuple(n for n, _, _ in _STARTS) + ("psnr", "ssim", "xpsnr", "psnr_hvs")
 
 
 def _bind(lib):
@@ -153,7 +154,7 @@ def refusals(lib, device):
                                            doubles(_V1_OPTIONS), 9), "vv_create_v1_ex")
     try:
         none = doubles(())
-        record("unknown name", lib.vv_v1_start(context, b"psnr", 1, none, 0), -3)
+        record("unknown name", lib.vv_v1_start(context, b"no_such_metric", 1, none, 0), -3)
         record("CIEDE2000 on Y alone", lib.vv_v1_start(context, b"ciede2000", 1, none, 0), -3)
         record("MS-SSIM on Cb and Cr", lib.vv_v1_start(context, b"ms_ssim", 6, none, 0), -3)
         record("MS-SSIM planes 2 (own export)", lib.vv_v1_ms_ssim(context, 2), -3)
@@ -244,8 +245,9 @@ def kinds(lib):
     out = []
     for names, masks, expected in (((b"vmaf",), (1,), 0), ((b"vmaf",), (7,), 1), ((b"vmaf",), (6,), 1),
                                    ((b"vmaf", b"ciede2000"), (1, 7), 1), ((b"ms_ssim",), (1,), 1),
-                                   ((b"cambi",), (1,), 1), ((b"psnr",), (1,), -3), ((b"ciede2000",), (1,), -3),
-                                   ((b"vmaf", b"vmaf"), (1, 2), -3), ((b"cambi",), (6,), -3), ((), (), -3)):
+                                   ((b"cambi",), (1,), 1), ((b"psnr",), (1,), 1), ((b"no_such_metric",), (1,), -3),
+                                   ((b"ciede2000",), (1,), -3), ((b"vmaf", b"vmaf"), (1, 2), -3),
+                                   ((b"cambi",), (6,), -3), ((), (), -3)):
         got = lib.vv_context_kind((ctypes.c_char_p * max(1, len(names)))(*names),
                                   (ctypes.c_uint * max(1, len(masks)))(*masks), len(names))
         out.append((" + ".join(f"{n.decode()} {m}" for n, m in zip(names, masks)), got, expected))
@@ -291,7 +293,7 @@ def main() -> int:
         print(f"{label}: {'ok' if ok else 'FAILED'}{(' ' + detail) if detail else ''}")
 
     table = metrics(lib)
-    check("vv_metric", sorted(table) == sorted(name for name, _, _ in _STARTS), str(table))
+    check("vv_metric", sorted(table) == sorted(_ALL_METRICS), str(table))
     for what, got, expected in kinds(lib):
         check(f"vv_context_kind {what}", got == expected, f"{got}, expected {expected}")
     for what, got, expected, error in refusals(lib, args.device):

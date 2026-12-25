@@ -103,7 +103,7 @@ void Conversion::record(const DeviceApi &vk, const Pipelines &pipelines, VkComma
             vk.vkCmdDispatch(cb, pass.groups[0], pass.groups[1], 1);
             shader = pass.shader;
         }
-        barrier(vk, cb, kCompute, kCompute);
+        barrier(vk, cb, kCompute, kCompute | kTransfer);
         stamp(shader);
     }
 }

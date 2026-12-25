@@ -86,7 +86,7 @@ void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlotsMax], u
         record.sad = sums[plane.slotBase + kSlotSad];
         record.scored = slot.scored ? 1 : 0;
         if (slot.scored)
-            VmafFeatures::score(sums + plane.slotBase, (unsigned)plane.w, (unsigned)plane.h, record);
+            plane.vmaf.score(sums + plane.slotBase, record);
     }
     FrameRecord &frame = records[slot.index];
     frame.sad = sums[kSlotSad];
@@ -94,8 +94,9 @@ void vv_context::score_frame(const Slot &slot, const uint64_t sums[kSlotsMax], u
     if (!slot.scored)
         return;
     // (the options all of this reads are fixed before the first frame)
-    vmaf.score(sums, (unsigned)w, (unsigned)h, frame);  // (every context's: VMAF v1's are not read)
-    if (!(v1 && (skip & 4)))  // (VMAF v1 without ADM: no ADM passes)
+    if (!v1 && (skip & 6) != 6)
+        vmaf.score(sums, frame);
+    if (v1 && !(skip & 4))  // (VMAF v1 without ADM: no ADM passes)
         vmafV1.adm(sums, w, h, frame.v1Adm);
     if (cambi.on && !cambiPooledScales)
         frame.cambiError = (int8_t)cambi.score(sums, nullptr, 0, frame.cambi);

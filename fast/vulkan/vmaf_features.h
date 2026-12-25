@@ -79,12 +79,25 @@ struct VmafFeatures {
     // Zeros where a first frame reads before anything wrote: the previous blur (as the CUDA code's memset) and the
     // band images; recorded in `cb` and run at once (before the first frame: none in flight).
     int clear(VulkanDevice &gpu, VkCommandBuffer cb, const Shared &s) const;
+    // Cached context-constant ADM scoring factors computed once in build() (matching conclude_adm_cm / conclude_adm_csf_den).
+    struct AdmCache {
+        struct Scale {
+            double cmShift0[3] = {};
+            float cmFinalShift = 1.0f;
+            float powfAdd = 0.0f;
+            double csfShift = 1.0;
+            double rfactor3[3] = {};
+        };
+        Scale scales[kScales];
+        double numdenLimit = 0.0;
+        bool ready = false;
+    } admCache;
+
     // Motion's passes (by frame parity) into env.motion, VIF's and ADM's into env.scored, reading VIF's logarithms
     // from `logTable` and adding to the kVmafSlots sums from `slotBase` on (0: the context's; VmafPlanes').
     int build(const BuildEnv &env, Buffer &logTable, uint32_t slotBase);
-    // A scored frame's VIF scales and ADM2, at both limits, from its sums (`sums` at its slotBase; every context's:
-    // VMAF v1's are unused).
-    static void score(const uint64_t *sums, unsigned w, unsigned h, VmafRecord &frame);
+    // A scored frame's VIF scales and ADM2, at both limits, from its sums (`sums` at its slotBase).
+    void score(const uint64_t *sums, VmafRecord &frame) const;
     // Frame `index`'s features (vv_features: kFeatures doubles); 1 when it was scored, 0 when only its motion was.
     // (Record: FrameRecord or VmafRecord.)
     template <typename Record>

@@ -320,11 +320,13 @@ struct vv_context {
     void clear_sums(const Recording &r);
     void record_pass(const Recording &r, const Pass &pass);
     void list_passes();
-    std::vector<const PassList *> frame_lists(const Recording &r);
+    const std::vector<const PassList *> &frame_lists(const Recording &r);
     void record_turns(const Recording &r, const std::vector<const PassList *> &lists);
     void record_serial(const Recording &r, const std::vector<const PassList *> &lists);
     void keep_previous_reference(const Recording &r);
     void read_back(const Recording &r);
+    std::vector<const PassList *> frameListsScratch;
+    std::vector<size_t> turnStartsScratch;
     Slot *pending = nullptr;
     int collect(Slot &slot);
     int wait_frame(Slot &slot);
