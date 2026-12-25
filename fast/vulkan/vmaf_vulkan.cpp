@@ -226,10 +226,13 @@ void vv_context::choose_subgroup_sizes(const Tuning &tuning)
     // MS-SSIM's two passes at 16 lanes (the driver chose 32: 4K 10-bit luma
     // 22.3 -> 33.0 pairs a second); and the HDR models' conversion at 16 (the
     // driver chose 32: HDR VMAF's 4K pair, 3840x1608, 46.3 -> 42.9 ms, the
-    // median of 8 rounds on a busy PC 57.8 -> 43.4). The others at the
-    // driver's choice. Subgroup operations are only integer sums here (the
-    // same in any order): the width changes no sum, but in CAMBI's lanes
-    // shaders (Apple's), made for 32.
+    // median of 8 rounds on a busy PC 57.8 -> 43.4). XPSNR's at 8 (4K: 8-bit
+    // 1.33 -> 1.14 ms, 10-bit 2.26 -> 1.36), and of the 10-bit ones PSNR-HVS-M's
+    // (3.23 -> 2.81) and SSIM's decimation (0.77 -> 0.65; their 8-bit ones are
+    // slower or the same so). The others at the driver's choice. Subgroup
+    // operations are only integer sums here (the same in any order) and
+    // PSNR-HVS-M's shuffles within 8 lanes: the width changes no sum, but in
+    // CAMBI's lanes shaders (Apple's), made for 32.
     if (gpu.subgroupSizeControl && gpu.properties.vendorID == 0x8086) {
         for (int i = 0; i < kShaderCount; ++i) {
             const char *name = shader_name(i);
@@ -238,6 +241,8 @@ void vv_context::choose_subgroup_sizes(const Tuning &tuning)
                                              || !strcmp(name, "adm_csf_den") ? 16 : 8;
             else if (!strncmp(name, "ms_ssim", 7) || !strncmp(name, "convert_", 8))
                 pipelines.subgroupSizes[i] = 16;
+            else if (!strncmp(name, "xpsnr_", 6) || !strcmp(name, "ssim_decimate_16") || !strcmp(name, "psnr_hvs_16"))
+                pipelines.subgroupSizes[i] = 8;
         }
     }
     // For experiments: VV_SUBGROUP="shader=16,shader=8" or "*=16".
