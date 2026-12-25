@@ -13,9 +13,9 @@
 # A build after a change builds only what the change reaches. A DLL to be
 # released is built with -Clean.
 param(
-    [string]$SlangVersion = '2026.10.2',
-    [string]$SlangSha256 = 'f21fca4ba78bfb366ef3b282b4926e3efca61c2ffd72a482b024c9f8413331d0',
-    [string]$VulkanHeadersCommit = '3c65a01745e4a1134d32b9c2c456472212dba16d',  # 2026-09-25
+    [string]$SlangVersion = '',
+    [string]$SlangSha256 = '',
+    [string]$VulkanHeadersCommit = '',
     [string]$WorkDirectory = (Join-Path $env:TEMP 'vmaf-vulkan-build'),  # Slang and the headers, for every checkout
     [string]$OutputDirectory = '',  # default: fast/dist/vmaf_vulkan
     [string]$Python = 'python',  # one with Ninja (pip install ninja), where there is no other
@@ -27,145 +27,15 @@ $source = Join-Path $repository 'fast/vulkan'
 $outputDirectory = if ($OutputDirectory) { $OutputDirectory } else { Join-Path $repository 'fast/dist/vmaf_vulkan' }
 $output = Join-Path $outputDirectory 'vmaf_vulkan.dll'
 
-# name = file, then the preprocessor definitions. The order is the order of
-# the kShader_ enumeration the engine indexes (shaders_enum.h): the scales of
-# a shader follow each other.
-$shaders = [ordered]@{
-    'motion_8'          = 'motion', 'BPC16=0'
-    'motion_16'         = 'motion', 'BPC16=1'
-    'motion_8w'         = 'motion', 'BPC16=0', 'WAVE=1'
-    'motion_16w'        = 'motion', 'BPC16=1', 'WAVE=1'
-    'vif_vert_0_8'      = 'vif_vert', 'SRC_PICTURE=1', 'BPC16=0', 'SCALE=0', 'FW=17', 'FW_RD=9'
-    'vif_vert_0_16'     = 'vif_vert', 'SRC_PICTURE=1', 'BPC16=1', 'SCALE=0', 'FW=17', 'FW_RD=9'
-    'vif_vert_1'        = 'vif_vert', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=1', 'FW=9', 'FW_RD=5'
-    'vif_vert_2'        = 'vif_vert', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=2', 'FW=5', 'FW_RD=3'
-    'vif_vert_3'        = 'vif_vert', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=3', 'FW=3', 'FW_RD=0'
-    'vif_hori_0'        = 'vif_hori', 'BPC16=0', 'SCALE=0', 'FW=17', 'FW_RD=9'
-    'vif_hori_1'        = 'vif_hori', 'BPC16=0', 'SCALE=1', 'FW=9', 'FW_RD=5'
-    'vif_hori_2'        = 'vif_hori', 'BPC16=0', 'SCALE=2', 'FW=5', 'FW_RD=3'
-    'vif_hori_3'        = 'vif_hori', 'BPC16=0', 'SCALE=3', 'FW=3', 'FW_RD=0'
-    'adm_dwt_0_8'       = 'adm_dwt', 'SCALE0=1', 'BPC16=0'
-    'adm_dwt_0_16'      = 'adm_dwt', 'SCALE0=1', 'BPC16=1'
-    'adm_dwt_0_8a'      = 'adm_dwt', 'SCALE0=1', 'BPC16=0', 'A16=1'
-    'adm_dwt_0_16a'     = 'adm_dwt', 'SCALE0=1', 'BPC16=1', 'A16=1'
-    'adm_dwt_1'         = 'adm_dwt', 'SCALE0=0', 'BPC16=0', 'DWT_SCALE=1'
-    'adm_dwt_2'         = 'adm_dwt', 'SCALE0=0', 'BPC16=0', 'DWT_SCALE=2'
-    'adm_dwt_3'         = 'adm_dwt', 'SCALE0=0', 'BPC16=0', 'DWT_SCALE=3'
-    'adm_csf_den_0'     = 'adm_csf_den', 'SCALE0=1', 'BPC16=0'
-    'adm_csf_den'       = 'adm_csf_den', 'SCALE0=0', 'BPC16=0'
-    # VMAF v1: libvmaf's CPU code, not its CUDA kernels.
-    'motion_v1_8'       = 'motion_v1', 'BPC16=0'
-    'motion_v1_16'      = 'motion_v1', 'BPC16=1'
-    'motion_v1_8_img'   = 'motion_v1', 'BPC16=0', 'FROM_IMAGE=1'  # vv_pictures: from a decoder's textures
-    'motion_v1_16_img'  = 'motion_v1', 'BPC16=1', 'FROM_IMAGE=1'
-    'vif_fused_0_8'     = 'vif_fused', 'SRC_PICTURE=1', 'BPC16=0', 'SCALE=0', 'FW=17', 'FW_RD=9', 'TH=2', 'FAST_LOG=1'
-    'vif_fused_0_16'    = 'vif_fused', 'SRC_PICTURE=1', 'BPC16=1', 'SCALE=0', 'FW=17', 'FW_RD=9', 'TH=2', 'FAST_LOG=1'
-    'vif_fused_0_16a'    = 'vif_fused', 'SRC_PICTURE=1', 'BPC16=1', 'SCALE=0', 'FW=17', 'FW_RD=9', 'TH=2', 'FAST_LOG=1', 'AMD_CARRY=1'
-    'vif_fused_0_8s'    = 'vif_fused', 'SRC_PICTURE=1', 'BPC16=0', 'SCALE=0', 'FW=17', 'FW_RD=9', 'TH=2', 'SAMPLES8=1', 'FAST_LOG=1'
-    'vif_fused_0_16s'   = 'vif_fused', 'SRC_PICTURE=1', 'BPC16=1', 'SCALE=0', 'FW=17', 'FW_RD=9', 'TH=2', 'SAMPLES16=1', 'FAST_LOG=1'
-    'vif_fused_0_16sa'   = 'vif_fused', 'SRC_PICTURE=1', 'BPC16=1', 'SCALE=0', 'FW=17', 'FW_RD=9', 'TH=2', 'SAMPLES16=1', 'FAST_LOG=1', 'AMD_CARRY=1'
-    'vif_fused_1'       = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=1', 'FW=9', 'FW_RD=5', 'TH=2'
-    'vif_fused_2'       = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=2', 'FW=5', 'FW_RD=3', 'TH=2'
-    'vif_fused_3'       = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=3', 'FW=3', 'FW_RD=0', 'TH=2'
-    # For Apple's GPUs: a wider tile (scale 0 with 8- and 16-bit samples read as such only).
-    'vif_fused_0_8w'    = 'vif_fused', 'SRC_PICTURE=1', 'BPC16=0', 'SCALE=0', 'FW=17', 'FW_RD=9', 'WIDE=1', 'SAMPLES8=1', 'FAST_LOG=1'
-    'vif_fused_0_16w'   = 'vif_fused', 'SRC_PICTURE=1', 'BPC16=1', 'SCALE=0', 'FW=17', 'FW_RD=9', 'WIDE=1', 'SAMPLES16=1', 'FAST_LOG=1'
-    'vif_fused_1w'      = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=1', 'FW=9', 'FW_RD=5', 'WIDE=1'
-    'vif_fused_2w'      = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=2', 'FW=5', 'FW_RD=3', 'WIDE=1'
-    'vif_fused_3w'      = 'vif_fused', 'SRC_PICTURE=0', 'BPC16=0', 'SCALE=3', 'FW=3', 'FW_RD=0', 'WIDE=1'
-    'adm_dcm_0'         = 'adm_dcm', 'SCALE0=1'
-    'adm_dcm'           = 'adm_dcm', 'SCALE0=0'
-    'adm_rows'          = 'adm_rows', 'ROWS=1'
-    # VMAF v1's CAMBI (shaders/cambi.slang), a step per STAGE.
-    'cambi_mode'        = 'cambi', 'STAGE=5', 'BPC16=0'
-    'cambi_cvalues'     = 'cambi', 'STAGE=6', 'BPC16=0'
-    'cambi_hist'        = 'cambi', 'STAGE=8', 'BPC16=0'
-    'cambi_select'      = 'cambi', 'STAGE=9', 'BPC16=0'
-    'cambi_sum'         = 'cambi', 'STAGE=10', 'BPC16=0'
-    'cambi_args'        = 'cambi', 'STAGE=11', 'BPC16=0'
-    'cambi_keep'        = 'cambi', 'STAGE=12', 'BPC16=0'
-    'cambi_cvalues_slide' = 'cambi', 'STAGE=13', 'BPC16=0'
-    'cambi_cvalues_slide_8' = 'cambi', 'STAGE=13', 'BPC16=0', 'MAX_PAD=8'
-    'cambi_cvalues_slide_16' = 'cambi', 'STAGE=13', 'BPC16=0', 'MAX_PAD=16'
-    'cambi_cvalues_slide_24' = 'cambi', 'STAGE=13', 'BPC16=0', 'MAX_PAD=24'
-    'cambi_cvalues_bytes_8' = 'cambi', 'STAGE=13', 'BPC16=0', 'MAX_PAD=8', 'EIGHTS_KEPT=0'
-    'cambi_cvalues_bytes_16' = 'cambi', 'STAGE=13', 'BPC16=0', 'MAX_PAD=16', 'EIGHTS_KEPT=0'
-    'cambi_cvalues_bytes_24' = 'cambi', 'STAGE=13', 'BPC16=0', 'MAX_PAD=24', 'EIGHTS_KEPT=0'
-    'cambi_front_8'     = 'cambi', 'STAGE=14', 'BPC16=0', 'STEP=2'
-    'cambi_front_16'    = 'cambi', 'STAGE=14', 'BPC16=1', 'STEP=2'
-    'cambi_front_8_1'   = 'cambi', 'STAGE=14', 'BPC16=0', 'STEP=1'
-    'cambi_front_16_1'  = 'cambi', 'STAGE=14', 'BPC16=1', 'STEP=1'
-    'cambi_front_8_img'    = 'cambi', 'STAGE=14', 'BPC16=0', 'STEP=2', 'FROM_IMAGE=1'
-    'cambi_front_16_img'   = 'cambi', 'STAGE=14', 'BPC16=1', 'STEP=2', 'FROM_IMAGE=1'
-    'cambi_front_8_1_img'  = 'cambi', 'STAGE=14', 'BPC16=0', 'STEP=1', 'FROM_IMAGE=1'
-    'cambi_front_16_1_img' = 'cambi', 'STAGE=14', 'BPC16=1', 'STEP=1', 'FROM_IMAGE=1'
-    # The same two steps for subgroups of 32 lanes without shared memory (Apple's GPUs).
-    'cambi_front_lanes_8'    = 'cambi', 'STAGE=15', 'BPC16=0', 'STEP=2'
-    'cambi_front_lanes_16'   = 'cambi', 'STAGE=15', 'BPC16=1', 'STEP=2'
-    'cambi_front_lanes_8_1'  = 'cambi', 'STAGE=15', 'BPC16=0', 'STEP=1'
-    'cambi_front_lanes_16_1' = 'cambi', 'STAGE=15', 'BPC16=1', 'STEP=1'
-    'cambi_cvalues_lanes_16' = 'cambi', 'STAGE=16', 'BPC16=0', 'MAX_PAD=16'
-    'cambi_cvalues_lanes'    = 'cambi', 'STAGE=16', 'BPC16=0'
-    # VMAF v1's ADM after the wavelet transform, one pass per scale (shaders/adm_fused.slang).
-    'adm_fused_0_8'     = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=0', 'SLIDE=1'
-    'adm_fused_0_16'    = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=1', 'SLIDE=1'
-    'adm_fused_0_8_img'  = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=0', 'SLIDE=1', 'FROM_IMAGE=1'
-    'adm_fused_0_16_img' = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=1', 'SLIDE=1', 'FROM_IMAGE=1'
-    # adm_skip_scale0 (HDR VMAF): scale 0 only transformed for scale 1.
-    'adm_fused_0_8_skip'      = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=0', 'SLIDE=1', 'SKIP_SCALE0=1'
-    'adm_fused_0_16_skip'     = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=1', 'SLIDE=1', 'SKIP_SCALE0=1'
-    'adm_fused_0_8_img_skip'  = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=0', 'SLIDE=1', 'FROM_IMAGE=1', 'SKIP_SCALE0=1'
-    'adm_fused_0_16_img_skip' = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=1', 'SLIDE=1', 'FROM_IMAGE=1', 'SKIP_SCALE0=1'
-    'adm_fused'         = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'SLIDE=1', 'BAND=8'
-    'adm_fused_next'    = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'SLIDE=1', 'BAND=8', 'NEXT_SCALE=1'
-    # ... with the GPU's own 64-bit subgroup sums, in their place where it has them (passes.cpp's with_sum64; so
-    # ciede_*_sum64)
-    'adm_fused_0_8_sum64'      = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=0', 'SLIDE=1', 'WAVE_INT64=1'
-    'adm_fused_0_16_sum64'     = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=1', 'SLIDE=1', 'WAVE_INT64=1'
-    'adm_fused_0_8_img_sum64'  = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=0', 'SLIDE=1', 'FROM_IMAGE=1', 'WAVE_INT64=1'
-    'adm_fused_0_16_img_sum64' = 'adm_fused', 'SCALE0=1', 'FROM_PICTURE=1', 'BPC16=1', 'SLIDE=1', 'FROM_IMAGE=1', 'WAVE_INT64=1'
-    'adm_fused_sum64'          = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'SLIDE=1', 'BAND=8', 'WAVE_INT64=1'
-    'adm_fused_next_sum64'     = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'SLIDE=1', 'BAND=8', 'NEXT_SCALE=1', 'WAVE_INT64=1'
-    'adm_rowsum'        = 'adm_fused', 'SCALE0=0', 'FROM_PICTURE=0', 'BPC16=0', 'ROWSUM=1'
-    # VMAF v1's SpEED chroma (shaders/speed.slang): float sums in libvmaf's
-    # order, each multiply and add rounded (NO_CONTRACTION: see embed_shaders.cpp).
-    'speed_dec'         = 'speed', 'STAGE=1', 'NO_CONTRACTION=1'
-    'speed_dec_img'     = 'speed', 'STAGE=1', 'NO_CONTRACTION=1', 'FROM_IMAGE=1'
-    'speed_dec_split'   = 'speed', 'STAGE=1', 'NO_CONTRACTION=1', 'SPLIT=1'  # vv_export_part's two buffers
-    'speed_blur'        = 'speed', 'STAGE=2', 'NO_CONTRACTION=1'
-    # The HDR models' picture conversion (shaders/convert.slang): zimg's
-    # float arithmetic exactly, so every multiply and add rounded.
-    'convert_resize_float' = 'convert', 'STEP=1', 'NO_CONTRACTION=1'
-    'convert_resize_int16' = 'convert', 'STEP=2', 'NO_CONTRACTION=1'
-    'convert_colour'       = 'convert', 'STEP=3', 'NO_CONTRACTION=1'
-    'convert_colour_up'    = 'convert', 'STEP=3', 'UPSAMPLE=1', 'NO_CONTRACTION=1'  # (with the resizes down)
-    'convert_samples'      = 'convert', 'STEP=4', 'NO_CONTRACTION=1'
-    'convert_resize2d_float' = 'convert', 'STEP=5', 'FLOATS=1', 'NO_CONTRACTION=1'  # (two resizes as one pass)
-    'convert_resize2d_int16' = 'convert', 'STEP=5', 'FLOATS=0', 'NO_CONTRACTION=1'
-    # CIEDE2000 (shaders/ciede.slang), in float.
-    'ciede_8'           = 'ciede', 'BPC16=0'
-    'ciede_8_sum64'           = 'ciede', 'BPC16=0', 'WAVE_INT64=1'
-    'ciede_16'          = 'ciede', 'BPC16=1'
-    'ciede_16_sum64'          = 'ciede', 'BPC16=1', 'WAVE_INT64=1'
-    # MS-SSIM (shaders/ms_ssim.slang): a scale's SSIM terms (STAGE 1) and the
-    # next scale (STAGE 2), each multiply and add rounded (its two-sums need it).
-    'ms_ssim_8'         = 'ms_ssim', 'STAGE=1', 'BPC16=0', 'NO_CONTRACTION=1'
-    'ms_ssim_16'        = 'ms_ssim', 'STAGE=1', 'BPC16=1', 'NO_CONTRACTION=1'
-    'ms_ssim_tall_8'    = 'ms_ssim', 'STAGE=1', 'BPC16=0', 'PLACES=2', 'NO_CONTRACTION=1'
-    'ms_ssim_tall_16'   = 'ms_ssim', 'STAGE=1', 'BPC16=1', 'PLACES=2', 'NO_CONTRACTION=1'
-    'ms_ssim_next_8'    = 'ms_ssim', 'STAGE=2', 'BPC16=0', 'NO_CONTRACTION=1'
-    'ms_ssim_next_16'   = 'ms_ssim', 'STAGE=2', 'BPC16=1', 'NO_CONTRACTION=1'
-    # PSNR, SSIM decimation, XPSNR, and PSNR-HVS-M.
-    'psnr_8'            = 'psnr', 'BPC16=0'
-    'psnr_16'           = 'psnr', 'BPC16=1'
-    'ssim_decimate_8'   = 'ssim_decimate', 'BPC16=0', 'NO_CONTRACTION=1'
-    'ssim_decimate_16'  = 'ssim_decimate', 'BPC16=1', 'NO_CONTRACTION=1'
-    'xpsnr_8'           = 'xpsnr', 'BPC16=0'
-    'xpsnr_16'          = 'xpsnr', 'BPC16=1'
-    'psnr_hvs_8'        = 'psnr_hvs', 'BPC16=0', 'NO_CONTRACTION=1'
-    'psnr_hvs_16'       = 'psnr_hvs', 'BPC16=1', 'NO_CONTRACTION=1'
-    'psnr_hvs_8a'       = 'psnr_hvs', 'BPC16=0', 'BLOCKS=32', 'NO_CONTRACTION=1'
-    'psnr_hvs_16a'      = 'psnr_hvs', 'BPC16=1', 'BLOCKS=32', 'NO_CONTRACTION=1'
+# Single source of truth for Slang/Vulkan-Headers pins and the ordered shader
+# table (kShader_* enumeration in shaders_enum.h): fast/scripts/shaders.json.
+$manifest = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'shaders.json') | ConvertFrom-Json
+if (-not $SlangVersion) { $SlangVersion = [string]$manifest.slang_version }
+if (-not $SlangSha256) { $SlangSha256 = [string]$manifest.slang_sha256_windows }
+if (-not $VulkanHeadersCommit) { $VulkanHeadersCommit = [string]$manifest.vulkan_headers_commit }
+$shaders = [ordered]@{}
+foreach ($entry in $manifest.shaders) {
+    $shaders[[string]$entry.name] = @([string]$entry.file) + @($entry.defines | ForEach-Object { [string]$_ })
 }
 
 function Invoke-Checked([string]$what, [scriptblock]$command) {
@@ -307,14 +177,14 @@ $graph += "build ${generated}: embed $modules | $buildPath\embed_shaders.exe"
 $graph += "  shaders = $($shaders.Keys | ForEach-Object {
     if ($shaders[$_] -contains 'NO_CONTRACTION=1') { "${_}:NO_CONTRACTION" } else { $_ } })"
 
-# The engine: vmaf_vulkan.cpp (the C API) and the parts it is made of. Only
-# vmaf_vulkan.cpp is given the commit, so that a new one compiles it alone.
+# The engine: c_api.cpp (the C API) and the parts it is made of. Only
+# c_api.cpp is given the commit, so that a new one compiles it alone.
 $objects = @()
 $parts = @(Get-ChildItem (Join-Path $source '*.cpp') | ForEach-Object Name) + 'v1_host.c', 'v1_speed.c'
 foreach ($part in $parts) {
     $object = "$buildPath\$([IO.Path]::ChangeExtension($part, '.obj'))"
     $graph += "build ${object}: compile fast\vulkan\$part || $generated"
-    $graph += "  flags = $engineFlags" + $(if ($part -eq 'vmaf_vulkan.cpp') { " /DVV_COMMIT=\`"$commit\`"" })
+    $graph += "  flags = $engineFlags" + $(if ($part -eq 'c_api.cpp') { " /DVV_COMMIT=\`"$commit\`"" })
     $objects += $object
 }
 # SpEED's covariance kernels are libvmaf's own files, compiled as libvmaf's

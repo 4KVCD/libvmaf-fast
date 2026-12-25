@@ -1,0 +1,1143 @@
+{
+  "slang_version": "2026.10.2",
+  "slang_sha256_windows": "f21fca4ba78bfb366ef3b282b4926e3efca61c2ffd72a482b024c9f8413331d0",
+  "slang_sha256_macos": "a0e438467aa4a5936546bc3d1ebaa677de5174b52c7a2dd9d50bce230b15df58",
+  "vulkan_headers_commit": "3c65a01745e4a1134d32b9c2c456472212dba16d",
+  "shaders": [
+    {
+      "name": "motion_8",
+      "file": "motion",
+      "defines": [
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "motion_16",
+      "file": "motion",
+      "defines": [
+        "BPC16=1"
+      ]
+    },
+    {
+      "name": "motion_8w",
+      "file": "motion",
+      "defines": [
+        "BPC16=0",
+        "WAVE=1"
+      ]
+    },
+    {
+      "name": "motion_16w",
+      "file": "motion",
+      "defines": [
+        "BPC16=1",
+        "WAVE=1"
+      ]
+    },
+    {
+      "name": "vif_vert_0_8",
+      "file": "vif_vert",
+      "defines": [
+        "SRC_PICTURE=1",
+        "BPC16=0",
+        "SCALE=0",
+        "FW=17",
+        "FW_RD=9"
+      ]
+    },
+    {
+      "name": "vif_vert_0_16",
+      "file": "vif_vert",
+      "defines": [
+        "SRC_PICTURE=1",
+        "BPC16=1",
+        "SCALE=0",
+        "FW=17",
+        "FW_RD=9"
+      ]
+    },
+    {
+      "name": "vif_vert_1",
+      "file": "vif_vert",
+      "defines": [
+        "SRC_PICTURE=0",
+        "BPC16=0",
+        "SCALE=1",
+        "FW=9",
+        "FW_RD=5"
+      ]
+    },
+    {
+      "name": "vif_vert_2",
+      "file": "vif_vert",
+      "defines": [
+        "SRC_PICTURE=0",
+        "BPC16=0",
+        "SCALE=2",
+        "FW=5",
+        "FW_RD=3"
+      ]
+    },
+    {
+      "name": "vif_vert_3",
+      "file": "vif_vert",
+      "defines": [
+        "SRC_PICTURE=0",
+        "BPC16=0",
+        "SCALE=3",
+        "FW=3",
+        "FW_RD=0"
+      ]
+    },
+    {
+      "name": "vif_hori_0",
+      "file": "vif_hori",
+      "defines": [
+        "BPC16=0",
+        "SCALE=0",
+        "FW=17",
+        "FW_RD=9"
+      ]
+    },
+    {
+      "name": "vif_hori_1",
+      "file": "vif_hori",
+      "defines": [
+        "BPC16=0",
+        "SCALE=1",
+        "FW=9",
+        "FW_RD=5"
+      ]
+    },
+    {
+      "name": "vif_hori_2",
+      "file": "vif_hori",
+      "defines": [
+        "BPC16=0",
+        "SCALE=2",
+        "FW=5",
+        "FW_RD=3"
+      ]
+    },
+    {
+      "name": "vif_hori_3",
+      "file": "vif_hori",
+      "defines": [
+        "BPC16=0",
+        "SCALE=3",
+        "FW=3",
+        "FW_RD=0"
+      ]
+    },
+    {
+      "name": "adm_dwt_0_8",
+      "file": "adm_dwt",
+      "defines": [
+        "SCALE0=1",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "adm_dwt_0_16",
+      "file": "adm_dwt",
+      "defines": [
+        "SCALE0=1",
+        "BPC16=1"
+      ]
+    },
+    {
+      "name": "adm_dwt_0_8a",
+      "file": "adm_dwt",
+      "defines": [
+        "SCALE0=1",
+        "BPC16=0",
+        "A16=1"
+      ]
+    },
+    {
+      "name": "adm_dwt_0_16a",
+      "file": "adm_dwt",
+      "defines": [
+        "SCALE0=1",
+        "BPC16=1",
+        "A16=1"
+      ]
+    },
+    {
+      "name": "adm_dwt_1",
+      "file": "adm_dwt",
+      "defines": [
+        "SCALE0=0",
+        "BPC16=0",
+        "DWT_SCALE=1"
+      ]
+    },
+    {
+      "name": "adm_dwt_2",
+      "file": "adm_dwt",
+      "defines": [
+        "SCALE0=0",
+        "BPC16=0",
+        "DWT_SCALE=2"
+      ]
+    },
+    {
+      "name": "adm_dwt_3",
+      "file": "adm_dwt",
+      "defines": [
+        "SCALE0=0",
+        "BPC16=0",
+        "DWT_SCALE=3"
+      ]
+    },
+    {
+      "name": "adm_csf_den_0",
+      "file": "adm_csf_den",
+      "defines": [
+        "SCALE0=1",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "adm_csf_den",
+      "file": "adm_csf_den",
+      "defines": [
+        "SCALE0=0",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "motion_v1_8",
+      "file": "motion_v1",
+      "defines": [
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "motion_v1_16",
+      "file": "motion_v1",
+      "defines": [
+        "BPC16=1"
+      ]
+    },
+    {
+      "name": "motion_v1_8_img",
+      "file": "motion_v1",
+      "defines": [
+        "BPC16=0",
+        "FROM_IMAGE=1"
+      ]
+    },
+    {
+      "name": "motion_v1_16_img",
+      "file": "motion_v1",
+      "defines": [
+        "BPC16=1",
+        "FROM_IMAGE=1"
+      ]
+    },
+    {
+      "name": "vif_fused_0_8",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=1",
+        "BPC16=0",
+        "SCALE=0",
+        "FW=17",
+        "FW_RD=9",
+        "TH=2",
+        "FAST_LOG=1"
+      ]
+    },
+    {
+      "name": "vif_fused_0_16",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=1",
+        "BPC16=1",
+        "SCALE=0",
+        "FW=17",
+        "FW_RD=9",
+        "TH=2",
+        "FAST_LOG=1"
+      ]
+    },
+    {
+      "name": "vif_fused_0_16a",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=1",
+        "BPC16=1",
+        "SCALE=0",
+        "FW=17",
+        "FW_RD=9",
+        "TH=2",
+        "FAST_LOG=1",
+        "AMD_CARRY=1"
+      ]
+    },
+    {
+      "name": "vif_fused_0_8s",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=1",
+        "BPC16=0",
+        "SCALE=0",
+        "FW=17",
+        "FW_RD=9",
+        "TH=2",
+        "SAMPLES8=1",
+        "FAST_LOG=1"
+      ]
+    },
+    {
+      "name": "vif_fused_0_16s",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=1",
+        "BPC16=1",
+        "SCALE=0",
+        "FW=17",
+        "FW_RD=9",
+        "TH=2",
+        "SAMPLES16=1",
+        "FAST_LOG=1"
+      ]
+    },
+    {
+      "name": "vif_fused_0_16sa",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=1",
+        "BPC16=1",
+        "SCALE=0",
+        "FW=17",
+        "FW_RD=9",
+        "TH=2",
+        "SAMPLES16=1",
+        "FAST_LOG=1",
+        "AMD_CARRY=1"
+      ]
+    },
+    {
+      "name": "vif_fused_1",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=0",
+        "BPC16=0",
+        "SCALE=1",
+        "FW=9",
+        "FW_RD=5",
+        "TH=2"
+      ]
+    },
+    {
+      "name": "vif_fused_2",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=0",
+        "BPC16=0",
+        "SCALE=2",
+        "FW=5",
+        "FW_RD=3",
+        "TH=2"
+      ]
+    },
+    {
+      "name": "vif_fused_3",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=0",
+        "BPC16=0",
+        "SCALE=3",
+        "FW=3",
+        "FW_RD=0",
+        "TH=2"
+      ]
+    },
+    {
+      "name": "vif_fused_0_8w",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=1",
+        "BPC16=0",
+        "SCALE=0",
+        "FW=17",
+        "FW_RD=9",
+        "WIDE=1",
+        "SAMPLES8=1",
+        "FAST_LOG=1"
+      ]
+    },
+    {
+      "name": "vif_fused_0_16w",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=1",
+        "BPC16=1",
+        "SCALE=0",
+        "FW=17",
+        "FW_RD=9",
+        "WIDE=1",
+        "SAMPLES16=1",
+        "FAST_LOG=1"
+      ]
+    },
+    {
+      "name": "vif_fused_1w",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=0",
+        "BPC16=0",
+        "SCALE=1",
+        "FW=9",
+        "FW_RD=5",
+        "WIDE=1"
+      ]
+    },
+    {
+      "name": "vif_fused_2w",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=0",
+        "BPC16=0",
+        "SCALE=2",
+        "FW=5",
+        "FW_RD=3",
+        "WIDE=1"
+      ]
+    },
+    {
+      "name": "vif_fused_3w",
+      "file": "vif_fused",
+      "defines": [
+        "SRC_PICTURE=0",
+        "BPC16=0",
+        "SCALE=3",
+        "FW=3",
+        "FW_RD=0",
+        "WIDE=1"
+      ]
+    },
+    {
+      "name": "adm_dcm_0",
+      "file": "adm_dcm",
+      "defines": [
+        "SCALE0=1"
+      ]
+    },
+    {
+      "name": "adm_dcm",
+      "file": "adm_dcm",
+      "defines": [
+        "SCALE0=0"
+      ]
+    },
+    {
+      "name": "adm_rows",
+      "file": "adm_rows",
+      "defines": [
+        "ROWS=1"
+      ]
+    },
+    {
+      "name": "cambi_mode",
+      "file": "cambi",
+      "defines": [
+        "STAGE=5",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "cambi_cvalues",
+      "file": "cambi",
+      "defines": [
+        "STAGE=6",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "cambi_hist",
+      "file": "cambi",
+      "defines": [
+        "STAGE=8",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "cambi_select",
+      "file": "cambi",
+      "defines": [
+        "STAGE=9",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "cambi_sum",
+      "file": "cambi",
+      "defines": [
+        "STAGE=10",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "cambi_args",
+      "file": "cambi",
+      "defines": [
+        "STAGE=11",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "cambi_keep",
+      "file": "cambi",
+      "defines": [
+        "STAGE=12",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "cambi_cvalues_slide",
+      "file": "cambi",
+      "defines": [
+        "STAGE=13",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "cambi_cvalues_slide_8",
+      "file": "cambi",
+      "defines": [
+        "STAGE=13",
+        "BPC16=0",
+        "MAX_PAD=8"
+      ]
+    },
+    {
+      "name": "cambi_cvalues_slide_16",
+      "file": "cambi",
+      "defines": [
+        "STAGE=13",
+        "BPC16=0",
+        "MAX_PAD=16"
+      ]
+    },
+    {
+      "name": "cambi_cvalues_slide_24",
+      "file": "cambi",
+      "defines": [
+        "STAGE=13",
+        "BPC16=0",
+        "MAX_PAD=24"
+      ]
+    },
+    {
+      "name": "cambi_cvalues_bytes_8",
+      "file": "cambi",
+      "defines": [
+        "STAGE=13",
+        "BPC16=0",
+        "MAX_PAD=8",
+        "EIGHTS_KEPT=0"
+      ]
+    },
+    {
+      "name": "cambi_cvalues_bytes_16",
+      "file": "cambi",
+      "defines": [
+        "STAGE=13",
+        "BPC16=0",
+        "MAX_PAD=16",
+        "EIGHTS_KEPT=0"
+      ]
+    },
+    {
+      "name": "cambi_cvalues_bytes_24",
+      "file": "cambi",
+      "defines": [
+        "STAGE=13",
+        "BPC16=0",
+        "MAX_PAD=24",
+        "EIGHTS_KEPT=0"
+      ]
+    },
+    {
+      "name": "cambi_front_8",
+      "file": "cambi",
+      "defines": [
+        "STAGE=14",
+        "BPC16=0",
+        "STEP=2"
+      ]
+    },
+    {
+      "name": "cambi_front_16",
+      "file": "cambi",
+      "defines": [
+        "STAGE=14",
+        "BPC16=1",
+        "STEP=2"
+      ]
+    },
+    {
+      "name": "cambi_front_8_1",
+      "file": "cambi",
+      "defines": [
+        "STAGE=14",
+        "BPC16=0",
+        "STEP=1"
+      ]
+    },
+    {
+      "name": "cambi_front_16_1",
+      "file": "cambi",
+      "defines": [
+        "STAGE=14",
+        "BPC16=1",
+        "STEP=1"
+      ]
+    },
+    {
+      "name": "cambi_front_8_img",
+      "file": "cambi",
+      "defines": [
+        "STAGE=14",
+        "BPC16=0",
+        "STEP=2",
+        "FROM_IMAGE=1"
+      ]
+    },
+    {
+      "name": "cambi_front_16_img",
+      "file": "cambi",
+      "defines": [
+        "STAGE=14",
+        "BPC16=1",
+        "STEP=2",
+        "FROM_IMAGE=1"
+      ]
+    },
+    {
+      "name": "cambi_front_8_1_img",
+      "file": "cambi",
+      "defines": [
+        "STAGE=14",
+        "BPC16=0",
+        "STEP=1",
+        "FROM_IMAGE=1"
+      ]
+    },
+    {
+      "name": "cambi_front_16_1_img",
+      "file": "cambi",
+      "defines": [
+        "STAGE=14",
+        "BPC16=1",
+        "STEP=1",
+        "FROM_IMAGE=1"
+      ]
+    },
+    {
+      "name": "cambi_front_lanes_8",
+      "file": "cambi",
+      "defines": [
+        "STAGE=15",
+        "BPC16=0",
+        "STEP=2"
+      ]
+    },
+    {
+      "name": "cambi_front_lanes_16",
+      "file": "cambi",
+      "defines": [
+        "STAGE=15",
+        "BPC16=1",
+        "STEP=2"
+      ]
+    },
+    {
+      "name": "cambi_front_lanes_8_1",
+      "file": "cambi",
+      "defines": [
+        "STAGE=15",
+        "BPC16=0",
+        "STEP=1"
+      ]
+    },
+    {
+      "name": "cambi_front_lanes_16_1",
+      "file": "cambi",
+      "defines": [
+        "STAGE=15",
+        "BPC16=1",
+        "STEP=1"
+      ]
+    },
+    {
+      "name": "cambi_cvalues_lanes_16",
+      "file": "cambi",
+      "defines": [
+        "STAGE=16",
+        "BPC16=0",
+        "MAX_PAD=16"
+      ]
+    },
+    {
+      "name": "cambi_cvalues_lanes",
+      "file": "cambi",
+      "defines": [
+        "STAGE=16",
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "adm_fused_0_8",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=0",
+        "SLIDE=1"
+      ]
+    },
+    {
+      "name": "adm_fused_0_16",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=1",
+        "SLIDE=1"
+      ]
+    },
+    {
+      "name": "adm_fused_0_8_img",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=0",
+        "SLIDE=1",
+        "FROM_IMAGE=1"
+      ]
+    },
+    {
+      "name": "adm_fused_0_16_img",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=1",
+        "SLIDE=1",
+        "FROM_IMAGE=1"
+      ]
+    },
+    {
+      "name": "adm_fused_0_8_skip",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=0",
+        "SLIDE=1",
+        "SKIP_SCALE0=1"
+      ]
+    },
+    {
+      "name": "adm_fused_0_16_skip",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=1",
+        "SLIDE=1",
+        "SKIP_SCALE0=1"
+      ]
+    },
+    {
+      "name": "adm_fused_0_8_img_skip",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=0",
+        "SLIDE=1",
+        "FROM_IMAGE=1",
+        "SKIP_SCALE0=1"
+      ]
+    },
+    {
+      "name": "adm_fused_0_16_img_skip",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=1",
+        "SLIDE=1",
+        "FROM_IMAGE=1",
+        "SKIP_SCALE0=1"
+      ]
+    },
+    {
+      "name": "adm_fused",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=0",
+        "FROM_PICTURE=0",
+        "BPC16=0",
+        "SLIDE=1",
+        "BAND=8"
+      ]
+    },
+    {
+      "name": "adm_fused_next",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=0",
+        "FROM_PICTURE=0",
+        "BPC16=0",
+        "SLIDE=1",
+        "BAND=8",
+        "NEXT_SCALE=1"
+      ]
+    },
+    {
+      "name": "adm_fused_0_8_sum64",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=0",
+        "SLIDE=1",
+        "WAVE_INT64=1"
+      ]
+    },
+    {
+      "name": "adm_fused_0_16_sum64",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=1",
+        "SLIDE=1",
+        "WAVE_INT64=1"
+      ]
+    },
+    {
+      "name": "adm_fused_0_8_img_sum64",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=0",
+        "SLIDE=1",
+        "FROM_IMAGE=1",
+        "WAVE_INT64=1"
+      ]
+    },
+    {
+      "name": "adm_fused_0_16_img_sum64",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=1",
+        "FROM_PICTURE=1",
+        "BPC16=1",
+        "SLIDE=1",
+        "FROM_IMAGE=1",
+        "WAVE_INT64=1"
+      ]
+    },
+    {
+      "name": "adm_fused_sum64",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=0",
+        "FROM_PICTURE=0",
+        "BPC16=0",
+        "SLIDE=1",
+        "BAND=8",
+        "WAVE_INT64=1"
+      ]
+    },
+    {
+      "name": "adm_fused_next_sum64",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=0",
+        "FROM_PICTURE=0",
+        "BPC16=0",
+        "SLIDE=1",
+        "BAND=8",
+        "NEXT_SCALE=1",
+        "WAVE_INT64=1"
+      ]
+    },
+    {
+      "name": "adm_rowsum",
+      "file": "adm_fused",
+      "defines": [
+        "SCALE0=0",
+        "FROM_PICTURE=0",
+        "BPC16=0",
+        "ROWSUM=1"
+      ]
+    },
+    {
+      "name": "speed_dec",
+      "file": "speed",
+      "defines": [
+        "STAGE=1",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "speed_dec_img",
+      "file": "speed",
+      "defines": [
+        "STAGE=1",
+        "NO_CONTRACTION=1",
+        "FROM_IMAGE=1"
+      ]
+    },
+    {
+      "name": "speed_dec_split",
+      "file": "speed",
+      "defines": [
+        "STAGE=1",
+        "NO_CONTRACTION=1",
+        "SPLIT=1"
+      ]
+    },
+    {
+      "name": "speed_blur",
+      "file": "speed",
+      "defines": [
+        "STAGE=2",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "convert_resize_float",
+      "file": "convert",
+      "defines": [
+        "STEP=1",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "convert_resize_int16",
+      "file": "convert",
+      "defines": [
+        "STEP=2",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "convert_colour",
+      "file": "convert",
+      "defines": [
+        "STEP=3",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "convert_colour_up",
+      "file": "convert",
+      "defines": [
+        "STEP=3",
+        "UPSAMPLE=1",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "convert_samples",
+      "file": "convert",
+      "defines": [
+        "STEP=4",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "convert_resize2d_float",
+      "file": "convert",
+      "defines": [
+        "STEP=5",
+        "FLOATS=1",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "convert_resize2d_int16",
+      "file": "convert",
+      "defines": [
+        "STEP=5",
+        "FLOATS=0",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "ciede_8",
+      "file": "ciede",
+      "defines": [
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "ciede_8_sum64",
+      "file": "ciede",
+      "defines": [
+        "BPC16=0",
+        "WAVE_INT64=1"
+      ]
+    },
+    {
+      "name": "ciede_16",
+      "file": "ciede",
+      "defines": [
+        "BPC16=1"
+      ]
+    },
+    {
+      "name": "ciede_16_sum64",
+      "file": "ciede",
+      "defines": [
+        "BPC16=1",
+        "WAVE_INT64=1"
+      ]
+    },
+    {
+      "name": "ms_ssim_8",
+      "file": "ms_ssim",
+      "defines": [
+        "STAGE=1",
+        "BPC16=0",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "ms_ssim_16",
+      "file": "ms_ssim",
+      "defines": [
+        "STAGE=1",
+        "BPC16=1",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "ms_ssim_tall_8",
+      "file": "ms_ssim",
+      "defines": [
+        "STAGE=1",
+        "BPC16=0",
+        "PLACES=2",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "ms_ssim_tall_16",
+      "file": "ms_ssim",
+      "defines": [
+        "STAGE=1",
+        "BPC16=1",
+        "PLACES=2",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "ms_ssim_next_8",
+      "file": "ms_ssim",
+      "defines": [
+        "STAGE=2",
+        "BPC16=0",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "ms_ssim_next_16",
+      "file": "ms_ssim",
+      "defines": [
+        "STAGE=2",
+        "BPC16=1",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "psnr_8",
+      "file": "psnr",
+      "defines": [
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "psnr_16",
+      "file": "psnr",
+      "defines": [
+        "BPC16=1"
+      ]
+    },
+    {
+      "name": "ssim_decimate_8",
+      "file": "ssim_decimate",
+      "defines": [
+        "BPC16=0",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "ssim_decimate_16",
+      "file": "ssim_decimate",
+      "defines": [
+        "BPC16=1",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "xpsnr_8",
+      "file": "xpsnr",
+      "defines": [
+        "BPC16=0"
+      ]
+    },
+    {
+      "name": "xpsnr_16",
+      "file": "xpsnr",
+      "defines": [
+        "BPC16=1"
+      ]
+    },
+    {
+      "name": "psnr_hvs_8",
+      "file": "psnr_hvs",
+      "defines": [
+        "BPC16=0",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "psnr_hvs_16",
+      "file": "psnr_hvs",
+      "defines": [
+        "BPC16=1",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "psnr_hvs_8a",
+      "file": "psnr_hvs",
+      "defines": [
+        "BPC16=0",
+        "BLOCKS=32",
+        "NO_CONTRACTION=1"
+      ]
+    },
+    {
+      "name": "psnr_hvs_16a",
+      "file": "psnr_hvs",
+      "defines": [
+        "BPC16=1",
+        "BLOCKS=32",
+        "NO_CONTRACTION=1"
+      ]
+    }
+  ]
+}

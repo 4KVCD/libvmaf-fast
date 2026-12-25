@@ -27,12 +27,13 @@
 # options: a build compiles only what changed, on all cores.
 set -euo pipefail
 
-slang_version="2026.10.2"  # as build_vmaf_vulkan.ps1
-slang_sha256="a0e438467aa4a5936546bc3d1ebaa677de5174b52c7a2dd9d50bce230b15df58"  # its macos-aarch64 archive
-vulkan_headers_commit="3c65a01745e4a1134d32b9c2c456472212dba16d"  # 2026-09-25, as build_vmaf_vulkan.ps1
+repository="$(cd "$(dirname "$0")/../.." && pwd)"
+read -r slang_version slang_sha256 vulkan_headers_commit < <(
+    python3 -c 'import json, sys; m = json.load(open(sys.argv[1], encoding="utf-8")); print(m["slang_version"], m["slang_sha256_macos"], m["vulkan_headers_commit"])' \
+        "$repository/fast/scripts/shaders.json"
+)
 deployment_target="14.4"
 
-repository="$(cd "$(dirname "$0")/../.." && pwd)"
 output="${1:-$repository/fast/dist/vmaf_vulkan}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/vmaf-vulkan-macos-XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -119,7 +120,7 @@ compile clang fast/vulkan/v1_host.c "$work/build/v1_host.o" &
 pids+=($!)
 mkdir -p "$work/engine"
 engine=()
-code=("${flags[@]}" -std=c++17 -w -fvisibility=hidden)
+code=("${flags[@]}" -std=c++17 -Wall -Wno-sign-compare -Wno-missing-field-initializers -Wno-unused-function -fvisibility=hidden)
 preprocessor=(-DVV_COMMIT="\"$commit\"" -I "$work/build" -I "$vulkan_headers/include")
 for file in fast/vulkan/*.cpp; do
     engine+=("$work/engine/$(basename "$file" .cpp).o")
