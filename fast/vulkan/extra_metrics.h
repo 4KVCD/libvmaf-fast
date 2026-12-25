@@ -33,7 +33,8 @@ struct SsimFeature {
 };
 
 // XPSNR (vv_v1_start "xpsnr", plane 1, options [frame_rate, weights_from_dist]).
-// Keeps its own 2 device-local previous luma buffers copied on every frame (including unscored).
+// Its pass runs on every frame (including unscored): it keeps in `kept` what the next frames need of this one,
+// the luma, or above 2048x1152 the sums of its 2x2 samples (xpsnr.slang).
 struct XpsnrFeature {
     bool on = false;
     bool weightsFromDist = false;
@@ -43,11 +44,11 @@ struct XpsnrFeature {
     int bVal = 1;
     double avgAct = 0.0;
     uint64_t num64 = 0;
-    Buffer prev[2];
+    uint32_t keptFrames = 3;  // this frame's and those it reads: the two before it, below 32 fps the one
+    Buffer kept[3];           // frame n's is kept[n % keptFrames]
     Buffer blocksDev;
     std::vector<Buffer> slotBlocks;  // host-cached readback, one per slot
-    // Per-slot, per-parity (index % 2) pass list.
-    std::vector<std::vector<Pass>> slotPasses[2];
+    std::vector<std::vector<Pass>> slotPasses[3];  // by index % keptFrames, then by slot
 
     int enable(const BuildEnv &env, int frameRate, bool weightsFromDist, bool fromSlot);
     double score(size_t slotIndex) const;

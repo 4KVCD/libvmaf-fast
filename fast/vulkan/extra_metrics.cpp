@@ -204,8 +204,11 @@ int XpsnrFeature::enable(const BuildEnv &env, int frameRate, bool fromDist, bool
     num64 = (uint64_t)w * (uint64_t)h * maxErr;
 
     const VkDeviceSize blockBytes = (VkDeviceSize)wBlk * hBlk * 6ull * sizeof(uint32_t);
-    for (int k = 0; k < 2; ++k) {
-        if (int err = env.gpu.create_buffer(prev[k], env.planeBytes, Memory::device))
+    const uint32_t keptStride = bVal > 1 ? ((uint32_t)w / 2 + 1) / 2 : env.strideBytes / 4;  // words
+    const uint32_t keptRows = bVal > 1 ? (uint32_t)h / 2 : (uint32_t)h;
+    keptFrames = secondOrder ? 3 : 2;
+    for (uint32_t k = 0; k < keptFrames; ++k) {
+        if (int err = env.gpu.create_buffer(kept[k], (VkDeviceSize)keptStride * keptRows * 4, Memory::device))
             return err;
     }
     if (int err = env.gpu.create_buffer(blocksDev, blockBytes, Memory::device))
@@ -217,20 +220,19 @@ int XpsnrFeature::enable(const BuildEnv &env, int frameRate, bool fromDist, bool
     }
 
     const int shader = env.bpc > 8 ? kShader_xpsnr_16 : kShader_xpsnr_8;
-    for (int parity = 0; parity < 2; ++parity) {
-        slotPasses[parity].resize(env.slots.size());
+    for (uint32_t turn = 0; turn < keptFrames; ++turn) {
+        slotPasses[turn].resize(env.slots.size());
         for (size_t i = 0; i < env.slots.size(); ++i) {
             Slot &slot = env.slots[i];
             Bound ref = fromSlot ? env.slot_ref(slot) : Bound(&env.picRef);
             Bound dis = fromSlot ? env.slot_dis(slot) : Bound(&env.picDis);
             Bound org = weightsFromDist ? dis : ref;
             Bound rec = weightsFromDist ? ref : dis;
-            // For frame index with parity = index % 2:
-            // prev[1 - parity] holds (index - 1), prev[parity] holds (index - 2).
+            Buffer *before = &kept[(turn + keptFrames - 1) % keptFrames], *oldest = &kept[(turn + 1) % keptFrames];
             const uint32_t constants[] = { (uint32_t)w, (uint32_t)h, env.strideBytes / 4, b, wBlk, (uint32_t)bVal,
-                                           secondOrder ? 1u : 0u, 0u, 0u };
-            if (int err = env.builder.add(slotPasses[parity][i], shader,
-                                          { org, rec, &prev[1 - parity], &prev[parity], &blocksDev },
+                                           0u /* the frame's flags (record_pass) */, 0u, 0u, keptStride };
+            if (int err = env.builder.add(slotPasses[turn][i], shader,
+                                          { org, rec, before, oldest, &blocksDev, &kept[turn] },
                                           constants, sizeof constants, wBlk, hBlk))
                 return err;
         }

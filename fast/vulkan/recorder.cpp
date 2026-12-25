@@ -70,16 +70,6 @@ int vv_context::commit(bool score)
         record_turns(r, lists);
     if (v1 && !direct && !(skip & 1))  // read from its slot otherwise (staging()); only motion reads it
         keep_previous_reference(r);
-    if (xpsnr.on) {
-        barrier(vk, r.cb, kCompute, kTransfer);
-        const bool fromSlot = direct || luma_from_staging();
-        const VkBuffer srcBuf = xpsnr.weightsFromDist
-            ? (fromSlot ? dis_buffer(r.slot).buffer : picDis.buffer)
-            : (fromSlot ? r.slot.staging.buffer : picRef.buffer);
-        const VkDeviceSize srcOff = (xpsnr.weightsFromDist && fromSlot && !distorted_apart()) ? disOffset : 0;
-        VkBufferCopy keep = { srcOff, 0, planeBytes };
-        vk.vkCmdCopyBuffer(r.cb, srcBuf, xpsnr.prev[r.index % 2].buffer, 1, &keep);
-    }
     if (pictures)
         pictureImport.barriers(r.cb, slot, false);
     read_back(r);
@@ -124,7 +114,7 @@ void vv_context::record_inputs(const Recording &r)
         // A plane the CPU wrote (vv_shared_host_plane) goes where the decoder
         // writes the other: the reference's at 0, the distorted's at disOffset.
         for (int i = 0; i < 2; ++i) {
-            if (slot.planeFromHost[i] && (i == 0 || r.score)) {
+            if (slot.planeFromHost[i] && (i == 0 || r.score || (xpsnr.on && xpsnr.weightsFromDist))) {
                 const VkBufferCopy copy = { 0, i ? (VkDeviceSize)disOffset : 0, planeBytes };
                 vk.vkCmdCopyBuffer(r.cb, slot.hostPlane[i].buffer, (i ? dis_buffer(slot) : slot.staging).buffer, 1,
                                    &copy);
@@ -183,7 +173,8 @@ inline void vv_context::record_pass(const Recording &r, const Pass &pass)
     } else if (pass.shader == kShader_xpsnr_8 || pass.shader == kShader_xpsnr_16) {
         uint32_t pushed[32];
         memcpy(pushed, pass.constants, pass.constantBytes);
-        pushed[6] = (xpsnr.secondOrder ? 1u : 0u) | (r.index >= 1 ? 2u : 0u) | (r.index >= 2 ? 4u : 0u);
+        pushed[6] = (xpsnr.secondOrder ? 1u : 0u) | (r.index >= 1 ? 2u : 0u) | (r.index >= 2 ? 4u : 0u)
+                    | (r.score ? 0u : 8u);
         vk.vkCmdBindDescriptorSets(r.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
         vk.vkCmdPushConstants(r.cb, pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pass.constantBytes, pushed);
     } else {
@@ -210,10 +201,10 @@ void vv_context::list_passes()
 {
     passLists.clear();
     auto add = [&](std::vector<Pass> &passes, int chain, size_t firstTurn, bool everyFrame = false, int parity = -1,
-                   int slot = -1) {
+                   int slot = -1, uint32_t period = 2) {
         if (passes.empty())
             return;
-        PassList list = { &passes, chain, firstTurn, everyFrame, parity, slot, {} };
+        PassList list = { &passes, chain, firstTurn, everyFrame, parity, slot, period, {} };
         const bool byLevel = !v1 || chain >= PassList::kPlanes;  // (VmafFeatures' lists)
         bool overlaps = false;  // the pass before, the one at hand
         for (const Pass &pass : passes) {
@@ -245,9 +236,9 @@ void vv_context::list_passes()
         add(psnr.slotPasses[i], PassList::kPsnr, 0, false, -1, (int)i);
     for (size_t i = 0; i < ssim.slotPasses.size(); ++i)
         add(ssim.slotPasses[i], PassList::kSsim, 0, false, -1, (int)i);
-    for (int parity = 0; parity < 2; ++parity)
-        for (size_t i = 0; i < xpsnr.slotPasses[parity].size(); ++i)
-            add(xpsnr.slotPasses[parity][i], PassList::kXpsnr, 0, false, parity, (int)i);
+    for (uint32_t turn = 0; turn < xpsnr.keptFrames; ++turn)
+        for (size_t i = 0; i < xpsnr.slotPasses[turn].size(); ++i)
+            add(xpsnr.slotPasses[turn][i], PassList::kXpsnr, 0, true, (int)turn, (int)i, xpsnr.keptFrames);
     for (size_t i = 0; i < psnrHvs.slotPasses.size(); ++i)
         add(psnrHvs.slotPasses[i], PassList::kPsnrHvs, 0, false, -1, (int)i);
     for (int p = 0; p < 3; ++p) {
@@ -270,7 +261,7 @@ std::vector<const PassList *> vv_context::frame_lists(const Recording &r)
     }
     std::vector<const PassList *> lists;
     for (const PassList &list : passLists) {
-        if ((r.score || list.everyFrame) && (list.parity < 0 || list.parity == (int)(r.index % 2))
+        if ((r.score || list.everyFrame) && (list.parity < 0 || list.parity == (int)(r.index % list.period))
             && (list.slot < 0 || list.slot == (int)r.slotIndex) && list.passes != notTaken
             && !(v1 && list.chain == PassList::kMotion && r.index < vmafV1.motion_lag()))
             lists.push_back(&list);

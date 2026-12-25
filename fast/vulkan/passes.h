@@ -87,6 +87,7 @@ struct PassList {
     size_t firstTurn;  // the turn its chain starts in (vv_context::record_turns)
     bool everyFrame;   // not only the scored frames
     int parity, slot;  // only the frames of this parity, in this slot (-1: any)
+    uint32_t period;   // of what the parity is: the index modulo 2 (XPSNR's: 3 from 32 fps on)
     // The passes in turns: those of a turn run with no barrier between them.
     std::vector<std::vector<const Pass *>> turns;
 };
