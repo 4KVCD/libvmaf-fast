@@ -44,7 +44,10 @@ Vulkan engine's SpEED uses libvmaf's AVX-512 code where the CPU has it.
 The Vulkan engine also builds on macOS (Apple silicon), as
 `vmaf_vulkan.dylib`, with the Command Line Tools' clang, git, curl and
 python3; Slang (the same release as on Windows) and the Vulkan headers are
-downloaded:
+downloaded once into a cache folder (`$VMAF_VULKAN_CACHE`, else
+`~/Library/Caches/libvmaf-fast-build`), which also keeps the compiled
+shaders, so a build compiles only the shaders whose sources changed, and
+the rest of it runs on all cores:
 
 ```sh
 fast/scripts/build_vmaf_vulkan_macos.sh [OUTPUT_FOLDER]   # default fast/dist/vmaf_vulkan
