@@ -23,9 +23,8 @@
 # Needs git, curl, python3 and the Command Line Tools' clang. Slang and
 # Vulkan-Headers are downloaded once into the cache folder,
 # $VMAF_VULKAN_CACHE or ~/Library/Caches/libvmaf-fast-build, which also
-# keeps each compiled shader under a hash of its sources and options: a
-# build compiles only the shaders whose sources changed, and the rest of it
-# runs on all cores.
+# keeps each compiled shader and object file under a hash of its sources and
+# options: a build compiles only what changed, on all cores.
 set -euo pipefail
 
 slang_version="2026.10.2"  # as build_vmaf_vulkan.ps1
@@ -44,8 +43,8 @@ mkdir -p "$cache"
 # stops halfway leaves nothing there.
 slang="$cache/slang-$slang_version"
 if [[ ! -x "$slang/bin/slangc" ]]; then
-    curl -sSfL -o "$work/slang.tar.gz" \
-        "https://github.com/shader-slang/slang/releases/download/v$slang_version/slang-$slang_version-macos-aarch64.tar.gz"
+    url="https://github.com/shader-slang/slang/releases/download/v$slang_version"
+    curl -sSfL -o "$work/slang.tar.gz" "$url/slang-$slang_version-macos-aarch64.tar.gz"
     actual="$(shasum -a 256 "$work/slang.tar.gz" | cut -d' ' -f1)"
     if [[ "$actual" != "$slang_sha256" ]]; then
         echo "Slang $slang_version has SHA-256 $actual, expected $slang_sha256" >&2
@@ -83,20 +82,48 @@ mkdir -p "$work/libvmaf"
 printf '#define ARCH_AARCH64 1\n#define ARCH_X86 0\n' > "$work/libvmaf/config.h"
 # Every file compiled at once, then linked in the order one clang++ call
 # compiled and linked them: the engine's files, then the C objects by name.
+# Each object is kept in the cache under a SHA-256 of what decides its bytes:
+# the compiler, the code options and the preprocessed source (which holds
+# VV_COMMIT where it is used), so a file is compiled again only when that
+# changes.
+objects="$cache/objects"
+mkdir -p "$objects"
+compiler="$(clang --version | head -n 1)"
+# compile DRIVER SOURCE OBJECT, with the options in code=() and preprocessor=()
+# (which may be empty: bash 3.2 calls an empty array unbound under set -u).
+compile() {
+    local key kept part
+    key="$({
+        printf '%s\0' "$compiler" "$1" "${code[@]}"
+        "$1" "${code[@]}" ${preprocessor[@]+"${preprocessor[@]}"} -E -P "$2"
+    } | shasum -a 256 | cut -d' ' -f1)"
+    kept="$objects/$key.o"
+    if [[ -f "$kept" ]]; then
+        cp "$kept" "$3"
+    else
+        "$1" "${code[@]}" ${preprocessor[@]+"${preprocessor[@]}"} -c "$2" -o "$3"
+        part="$(mktemp "$objects/.part.XXXXXX")"
+        cp "$3" "$part" && mv "$part" "$kept"
+    fi
+}
 pids=()
+code=("${flags[@]}" -std=c11 -w -fvisibility=hidden)
+preprocessor=(-I "$work/libvmaf" -I libvmaf/include -I libvmaf/src -I libvmaf/src/feature)
 for file in fast/vulkan/v1_speed.c libvmaf/src/feature/vif_tools.c libvmaf/src/feature/arm64/speed_neon.c; do
-    clang "${flags[@]}" -std=c11 -w -fvisibility=hidden -I "$work/libvmaf" -I libvmaf/include -I libvmaf/src \
-        -I libvmaf/src/feature -c "$file" -o "$work/build/$(basename "$file" .c).o" &
+    compile clang "$file" "$work/build/$(basename "$file" .c).o" &
     pids+=($!)
 done
-clang "${flags[@]}" -std=c11 -w -c fast/vulkan/v1_host.c -o "$work/build/v1_host.o" &
+code=("${flags[@]}" -std=c11 -w)
+preprocessor=()
+compile clang fast/vulkan/v1_host.c "$work/build/v1_host.o" &
 pids+=($!)
 mkdir -p "$work/engine"
 engine=()
+code=("${flags[@]}" -std=c++17 -w -fvisibility=hidden)
+preprocessor=(-DVV_COMMIT="\"$commit\"" -I "$work/build" -I "$vulkan_headers/include")
 for file in fast/vulkan/*.cpp; do
     engine+=("$work/engine/$(basename "$file" .cpp).o")
-    clang++ "${flags[@]}" -std=c++17 -w -fvisibility=hidden -DVV_COMMIT="\"$commit\"" -I "$work/build" \
-        -I "$vulkan_headers/include" -c "$file" -o "${engine[${#engine[@]} - 1]}" &
+    compile clang++ "$file" "${engine[${#engine[@]} - 1]}" &
     pids+=($!)
 done
 for pid in "${pids[@]}"; do

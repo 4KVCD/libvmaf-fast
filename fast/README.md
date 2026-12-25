@@ -46,8 +46,8 @@ The Vulkan engine also builds on macOS (Apple silicon), as
 python3; Slang (the same release as on Windows) and the Vulkan headers are
 downloaded once into a cache folder (`$VMAF_VULKAN_CACHE`, else
 `~/Library/Caches/libvmaf-fast-build`), which also keeps the compiled
-shaders, so a build compiles only the shaders whose sources changed, and
-the rest of it runs on all cores:
+shaders and object files, so a build compiles only what changed, on all
+cores:
 
 ```sh
 fast/scripts/build_vmaf_vulkan_macos.sh [OUTPUT_FOLDER]   # default fast/dist/vmaf_vulkan

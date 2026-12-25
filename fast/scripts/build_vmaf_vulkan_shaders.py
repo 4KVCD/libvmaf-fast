@@ -15,15 +15,14 @@ MOLTENVK_CONTRACTED shaders without NoContraction.
 """
 from __future__ import annotations
 
-import re
-import struct
 import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
