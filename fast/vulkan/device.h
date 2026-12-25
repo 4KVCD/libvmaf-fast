@@ -120,6 +120,9 @@ struct VulkanDevice {
     // The GPU has subgroup arithmetic (Vulkan 1.1's, optional): motion adds up its groups' distances with it
     // (motion_8w, _16w), as vif_fused its sums.
     bool subgroupSums = true;
+    // The GPU's compute shaders can read each other's lanes in subgroups of at least 8: PSNR-HVS-M adds up its
+    // blocks' 8 columns so (psnr_hvs.slang).
+    bool shuffles8 = false;
     // An Apple GPU with its subgroups of 32 lanes: CAMBI's passes made of them
     // (shaders/cambi.slang's FRONT_LANES, CVALUES_LANES), and VIF's with its
     // tile (shaders/vif_fused.slang's WIDE).

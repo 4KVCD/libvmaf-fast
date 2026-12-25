@@ -322,6 +322,8 @@ int PsnrHvsFeature::enable(const BuildEnv &env, const ChromaCopies &chroma, bool
 {
     if (env.bpc > 12)
         return fail(-4, "PSNR-HVS-M: bit depth above 12 is unsupported");
+    if (!env.gpu.shuffles8)
+        return fail(-4, "PSNR-HVS-M: the GPU has no subgroup shuffles over 8 lanes");
     const uint32_t cw = (uint32_t)env.w / 2, ch = (uint32_t)env.h / 2;
     if (cw < 8 || ch < 8)
         return fail(-4, "PSNR-HVS-M: picture too small");
