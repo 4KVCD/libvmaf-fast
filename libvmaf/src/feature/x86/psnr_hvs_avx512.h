@@ -12,6 +12,6 @@
 
 /* psnr_hvs_blocks_avx2() (psnr_hvs_avx2.h), 16 blocks at a time, for VMAF_X86_CPU_FLAG_AVX512 */
 int psnr_hvs_blocks_avx512(const unsigned char *src, int src_stride, const unsigned char *dst, int dst_stride,
-                           int depth, int y, int w, const float *mask, const float *csf, float *ret, int *pixels);
+                           int depth, int y, int w, const float *mask, const float *csf, double *ret, int *pixels);
 
 #endif /* LIBVMAF_FEATURE_X86_PSNR_HVS_AVX512_H */

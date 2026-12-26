@@ -283,47 +283,25 @@ static inline __m512 error_term(const Errors *e, int k)
     return _mm512_mul_ps(weighted, weighted);
 }
 
-/* sum + every term, one after the other as in C: the first n_blocks blocks' */
-static float add_terms(float sum, const Errors *e, int n_blocks)
+/* sum + the errors of the first n_blocks blocks */
+static double add_blocks(double sum, const Errors *e, int n_blocks)
 {
-    union { float f; uint32_t bits; } power = { sum };
-    power.bits &= 0x7f800000;
-    if (sum > 1e-20f) {
-        const float unit = power.f / (1 << 23);
-        const __m512 start = _mm512_set1_ps(power.f);
-        __m512 sums = start, higher = _mm512_set1_ps(power.f + unit);
-        for (int k = 0; k < 64; k++) {
-            const __m512 term = error_term(e, k);
-            sums = _mm512_add_ps(sums, term);
-            higher = _mm512_add_ps(higher, term);
-        }
-        const __mmask16 used = (__mmask16) ((1u << n_blocks) - 1);
-        const __m512 apart = _mm512_sub_ps(higher, sums);
-        const __mmask16 halves = _mm512_mask_cmp_ps_mask(used, apart, _mm512_set1_ps(unit), _CMP_NEQ_UQ);
-        const float gained = _mm512_mask_reduce_add_ps(used, _mm512_sub_ps(sums, start));
-        if (!halves && sum + gained < 1.99f * power.f) return sum + gained;
-    }
+    __m512 block_errors = _mm512_setzero_ps();
+    for (int k = 0; k < 64; k++) block_errors = _mm512_add_ps(block_errors, error_term(e, k));
 
-    float terms[64][BLOCKS];
-    __m512 largest = _mm512_setzero_ps();
-    for (int k = 0; k < 64; k++) {
-        const __m512 term = error_term(e, k);
-        _mm512_storeu_ps(terms[k], term);
-        largest = _mm512_max_ps(largest, term);
-    }
-    if (!_mm512_cmp_ps_mask(largest, _mm512_setzero_ps(), _CMP_GT_OQ)) return sum;  /* two pictures that are the same */
-    for (int b = 0; b < n_blocks; b++)
-        for (int k = 0; k < 64; k++) sum += terms[k][b];
+    float lanes[BLOCKS];
+    _mm512_storeu_ps(lanes, block_errors);
+    for (int b = 0; b < n_blocks; b++) sum += lanes[b];
     return sum;
 }
 
 int psnr_hvs_blocks_avx512(const unsigned char *src, int src_stride, const unsigned char *dst, int dst_stride,
-                           int depth, int y, int w, const float *mask, const float *csf, float *ret, int *pixels)
+                           int depth, int y, int w, const float *mask, const float *csf, double *ret, int *pixels)
 {
     const int bytes = depth > 8 ? 2 : 1;
     const unsigned char *ref = src + (ptrdiff_t) y * src_stride, *dis = dst + (ptrdiff_t) y * dst_stride;
     const int n_blocks = w < 8 ? 0 : (w - 8) / STEP + 1;
-    float sum = *ret;
+    double sum = *ret;
     Errors e = { .mask = mask, .csf = csf };
     for (int k = 1; k < 64; k++) e.inverse[k] = 1 / mask[k];
     int first = 0;
@@ -337,7 +315,7 @@ int psnr_hvs_blocks_avx512(const unsigned char *src, int src_stride, const unsig
         fdct8x8(c);
         e.c = c;
         e.threshold = thresholds(c, ratios, mask);
-        sum = add_terms(sum, &e, n);
+        sum = add_blocks(sum, &e, n);
     }
     *ret = sum;
     *pixels += 64 * (first < n_blocks ? first : n_blocks);

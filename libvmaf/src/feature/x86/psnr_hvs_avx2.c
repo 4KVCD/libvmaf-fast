@@ -9,8 +9,8 @@
  * with the same scores to the last bit for samples within the picture's bit depth
  * (up to 12 bits).
  *
- * A block's own float sums add up the same numbers in the same order as in C, each in
- * its lane. The plane's one sum goes through all blocks: see add_terms().
+ * A block's float sums add up the same numbers in the same order as in C, each in its
+ * lane. The plane's sum is a double, to which the blocks are added one by one, as in C.
  *
  * Whole numbers are calculated in 16 bits: lanes 0 to 7 are the reference's 8
  * blocks, lanes 8 to 15 the distorted ones. C has 32 bits for them.
@@ -268,15 +268,6 @@ static __m256 thresholds(const __m256i c[64], Pair ratios, const float *mask)
 
 /* ------------------------------ The errors ------------------------------ */
 
-/* The first n lanes added up */
-static inline float sum_lanes(__m256 x, int n)
-{
-    float lanes[BLOCKS], sum = 0;
-    _mm256_storeu_ps(lanes, x);
-    for (int b = 0; b < n; b++) sum += lanes[b];
-    return sum;
-}
-
 /* What the error terms are made of */
 typedef struct {
     const __m256i *c;  /* the coefficients */
@@ -309,65 +300,26 @@ static inline __m256 error_term(const Errors *e, int k)
     return _mm256_mul_ps(weighted, weighted);
 }
 
-/*
- * sum + every term, one after the other as in C: block by block, coefficient by
- * coefficient. Each addition is rounded, so the order counts.
- *
- * But as long as the sum stays between `power` and the next power of two, its last bit
- * is worth the same, `unit`, and an addition changes it by the term rounded to a
- * multiple of `unit`, whatever the sum is. So each block's terms are added to a sum of
- * its own that starts at `power`, and what these sums have gained is added up, which is
- * exact.
- *
- * Only a term exactly halfway between two multiples of `unit` is rounded up or down
- * depending on the sum: to the even one of its neighbours. A second sum that starts one
- * `unit` higher shows that: it is odd where the first is even, so from such a term on
- * they are no longer one `unit` apart. Then, and if the sum gets to the next power of
- * two, the terms are added in C's order after all. (The limit is 1.99 and not 2 times
- * `power`: the second sum may be two units above the first, and must not get there
- * either.)
- */
-static float add_terms(float sum, const Errors *e, int n_blocks)
+/* sum + the errors of the first n_blocks blocks */
+static double add_blocks(double sum, const Errors *e, int n_blocks)
 {
-    union { float f; uint32_t bits; } power = { sum };
-    power.bits &= 0x7f800000;
-    if (sum > 1e-20f) {  /* far from where `unit` would be too small for a float */
-        const float unit = power.f / (1 << 23);
-        const __m256 start = _mm256_set1_ps(power.f);
-        __m256 sums = start, higher = _mm256_set1_ps(power.f + unit);
-        for (int k = 0; k < 64; k++) {
-            const __m256 term = error_term(e, k);
-            sums = _mm256_add_ps(sums, term);
-            higher = _mm256_add_ps(higher, term);
-        }
-        const __m256 apart = _mm256_sub_ps(higher, sums);
-        const int halves = _mm256_movemask_ps(_mm256_cmp_ps(apart, _mm256_set1_ps(unit), _CMP_NEQ_UQ));
-        const float gained = sum_lanes(_mm256_sub_ps(sums, start), n_blocks);
-        if (!(halves & ((1 << n_blocks) - 1)) && sum + gained < 1.99f * power.f) return sum + gained;
-    }
+    __m256 block_errors = _mm256_setzero_ps();
+    for (int k = 0; k < 64; k++) block_errors = _mm256_add_ps(block_errors, error_term(e, k));
 
-    float terms[64][BLOCKS];
-    __m256 largest = _mm256_setzero_ps();
-    for (int k = 0; k < 64; k++) {
-        const __m256 term = error_term(e, k);
-        _mm256_storeu_ps(terms[k], term);
-        largest = _mm256_max_ps(largest, term);
-    }
-    const __m256 any = _mm256_cmp_ps(largest, _mm256_setzero_ps(), _CMP_GT_OQ);
-    if (!_mm256_movemask_ps(any)) return sum;  /* as in two pictures that are the same */
-    for (int b = 0; b < n_blocks; b++)
-        for (int k = 0; k < 64; k++) sum += terms[k][b];
+    float lanes[BLOCKS];
+    _mm256_storeu_ps(lanes, block_errors);
+    for (int b = 0; b < n_blocks; b++) sum += lanes[b];
     return sum;
 }
 
 int psnr_hvs_blocks_avx2(const unsigned char *src, int src_stride, const unsigned char *dst, int dst_stride,
-                         int depth, int y, int w, int step, const float *mask, const float *csf, float *ret,
+                         int depth, int y, int w, int step, const float *mask, const float *csf, double *ret,
                          int *pixels)
 {
     const int bytes = depth > 8 ? 2 : 1;
     const unsigned char *ref = src + (ptrdiff_t) y * src_stride, *dis = dst + (ptrdiff_t) y * dst_stride;
     const int n_blocks = w < 8 ? 0 : (w - 8) / step + 1;
-    float sum = *ret;
+    double sum = *ret;
     Errors e = { .mask = mask, .csf = csf };
     for (int k = 1; k < 64; k++) e.inverse[k] = 1 / mask[k];
     for (int first = 0; first < n_blocks; first += BLOCKS) {
@@ -382,7 +334,7 @@ int psnr_hvs_blocks_avx2(const unsigned char *src, int src_stride, const unsigne
         fdct8x8(c);
         e.c = c;
         e.threshold = thresholds(c, ratios, mask);
-        sum = add_terms(sum, &e, n);
+        sum = add_blocks(sum, &e, n);
     }
     *ret = sum;
     *pixels += 64 * n_blocks;

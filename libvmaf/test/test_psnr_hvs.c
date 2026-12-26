@@ -23,6 +23,7 @@
  * products, with clang the scalar code does, too.
  */
 
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -182,10 +183,55 @@ static char *test_long_sums()
     return NULL;
 }
 
+/* A picture that repeats every 7 samples, psnr_hvs's step from one 8x8 block to the
+ * next: all blocks of a plane are the same. */
+static int make_repeating_picture(VmafPicture *pic, unsigned w, unsigned h, int distorted)
+{
+    int err = vmaf_picture_alloc(pic, VMAF_PIX_FMT_YUV420P, 8, w, h);
+    if (err) return err;
+    for (int p = 0; p < 3; p++) {
+        for (unsigned y = 0; y < pic->h[p]; y++) {
+            uint8_t *row = (uint8_t *)pic->data[p] + y * pic->stride[p];
+            for (unsigned x = 0; x < pic->w[p]; x++) {
+                const unsigned at = y % 7 * 7 + x % 7;
+                row[x] = (uint8_t)(90 + at * (5 + p) % 60 + (distorted ? at * 11 % 17 : 0));
+            }
+        }
+    }
+    return 0;
+}
+
+static int score_repeating_pictures(unsigned w, unsigned h, double scores[4])
+{
+    VmafPicture ref, dis;
+    int err = make_repeating_picture(&ref, w, h, 0) | make_repeating_picture(&dis, w, h, 1);
+    if (err) return err;
+    err = run_psnr_hvs(&ref, &dis, scores);
+    vmaf_picture_unref(&ref);
+    vmaf_picture_unref(&dis);
+    return err;
+}
+
+/* Where every block has the same error, the score is the same however many there are.
+ * With Netflix's sum of a whole plane in single precision it is not. */
+static char *test_size_does_not_change_the_score()
+{
+    double few_blocks[4], many_blocks[4];
+    vmaf_init_cpu();
+    mu_assert("psnr_hvs failed", !score_repeating_pictures(64, 64, few_blocks) &&
+                                 !score_repeating_pictures(640, 480, many_blocks));
+    for (int i = 0; i < 4; i++) {
+        mu_assert("the pictures differ, so the score has to be finite", isfinite(few_blocks[i]));
+        mu_assert("a larger picture of the same blocks has another score", many_blocks[i] == few_blocks[i]);
+    }
+    return NULL;
+}
+
 char *run_tests()
 {
     mu_run_test(test_every_width);
     mu_run_test(test_contents);
     mu_run_test(test_long_sums);
+    mu_run_test(test_size_does_not_change_the_score);
     return NULL;
 }

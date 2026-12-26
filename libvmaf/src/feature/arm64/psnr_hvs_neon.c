@@ -9,16 +9,14 @@
  * a block row at a time, one block per lane, with the same scores to the last
  * bit. The scalar code's float sums are in pixel and coefficient order, and so
  * are they here: each lane's are its block's. clang fuses the products in them
- * there, so they are vfmaq here. Three things are calculated a shorter way, with
+ * there, so they are vfmaq here. The plane's sum is a double, to which the blocks
+ * are added one by one, as there. Two things are calculated a shorter way, with
  * the same results:
  * - Sums of samples are integers: 64 samples of 12 bits have 18 bits, a float 24.
  * - The DCT's values fit 16 bits for samples of up to 12 bits (see fdct8).
- * - The plane's one sum of 64 terms a block is split among the lanes (see
- *   add_terms).
  */
 
 #include <arm_neon.h>
-#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -219,29 +217,12 @@ static Floats thresholds(const int16x8_t c[2][64], const int16x8_t dct[2][64], c
 }
 
 /*
- * `sum` plus the 64 terms a^2 of each block, rounded as in the scalar code, which
- * adds them one by one, block after block. a is the difference of a coefficient
- * less what is masked (not for the DC, k = 0), times csf.
- *
- * As long as the sum stays below the next power of two, every addition rounds
- * its term to the same unit, the sum's last bit. Then it does not matter what it
- * is added to: each lane adds its block's terms to the power of two below the
- * sum, and what the lanes gained is added to the sum, all of it exactly. Only a
- * term half way between two units is rounded by what it is added to, to the even
- * one. So each lane adds its terms to a second sum as well, which starts one unit
- * higher: after such a term the two are no longer one unit apart. Then, and where
- * the sum passes the power of two, the terms are added in the scalar code's order
- * (about 1 group in 1000 of a 4K picture).
+ * `sum` plus each block's error: its 64 terms a^2, where a is the difference of a
+ * coefficient less what is masked (not for the DC, k = 0), times csf.
  */
-static float add_terms(float sum, const int16x8_t dct[2][64], Floats threshold, const float *mask, const float *csf)
+static double add_blocks(double sum, const int16x8_t dct[2][64], Floats threshold, const float *mask, const float *csf)
 {
-    uint32_t bits;
-    memcpy(&bits, &sum, sizeof bits);
-    const uint32x4_t power = vdupq_n_u32(bits & 0x7f800000); /* 0 for a sum of 0 */
-    const float32x4_t start = vreinterpretq_f32_u32(power);
-    const float32x4_t next = vreinterpretq_f32_u32(vaddq_u32(power, vdupq_n_u32(1)));
-    Floats lane = { { start, start } }, second = { { next, next } };
-    float terms[64][BLOCKS];
+    Floats block_errors = { { vdupq_n_f32(0.f), vdupq_n_f32(0.f) } };
     for (int k = 0; k < 64; ++k) {
         const uint16x8_t err = vreinterpretq_u16_s16(vabdq_s16(dct[0][k], dct[1][k]));
         Floats a = { { vcvtq_f32_u32(vmovl_u16(vget_low_u16(err))), vcvtq_f32_u32(vmovl_high_u16(err)) } };
@@ -251,36 +232,21 @@ static float add_terms(float sum, const int16x8_t dct[2][64], Floats threshold, 
                 a.v[h] = vmaxq_f32(vsubq_f32(a.v[h], masked), vdupq_n_f32(0.f));
             }
             a.v[h] = vmulq_n_f32(a.v[h], csf[k]);
-            vst1q_f32(terms[k] + 4 * h, a.v[h]);
-            lane.v[h] = vfmaq_f32(lane.v[h], a.v[h], a.v[h]);
-            second.v[h] = vfmaq_f32(second.v[h], a.v[h], a.v[h]);
+            block_errors.v[h] = vfmaq_f32(block_errors.v[h], a.v[h], a.v[h]);
         }
     }
-
-    const float32x4_t unit = vsubq_f32(next, start);
-    const uint32x4_t apart = vandq_u32(vceqq_f32(vsubq_f32(second.v[0], lane.v[0]), unit),
-                                       vceqq_f32(vsubq_f32(second.v[1], lane.v[1]), unit));
-    const float gained = vaddvq_f32(vaddq_f32(vsubq_f32(lane.v[0], start), vsubq_f32(lane.v[1], start)));
-    if (vminvq_u32(apart) && sum + gained < 2 * vgetq_lane_f32(start, 0))
-        return sum + gained;
 
     float lanes[BLOCKS];
-    vst1q_f32(lanes, lane.v[0]);
-    vst1q_f32(lanes + 4, lane.v[1]);
-    for (int b = 0; b < BLOCKS; ++b) {
-        if (sum == 0) { /* the lane started at 0, too (pictures without a difference so far) */
-            sum = lanes[b];
-            continue;
-        }
-        for (int k = 0; k < 64; ++k)
-            sum = fmaf(terms[k][b], terms[k][b], sum);
-    }
+    vst1q_f32(lanes, block_errors.v[0]);
+    vst1q_f32(lanes + 4, block_errors.v[1]);
+    for (int b = 0; b < BLOCKS; ++b)
+        sum += lanes[b];
     return sum;
 }
 
 int psnr_hvs_blocks_neon(const unsigned char *src, int src_stride, const unsigned char *dst,
                          int dst_stride, int depth, int y, int w, int step, const float *mask,
-                         const float *csf, float *ret, int *pixels)
+                         const float *csf, double *ret, int *pixels)
 {
     const ptrdiff_t bytes = depth > 8 ? 2 : 1;
     src += (ptrdiff_t)y * src_stride;
@@ -299,7 +265,7 @@ int psnr_hvs_blocks_neon(const unsigned char *src, int src_stride, const unsigne
         int16x8_t dct[2][64];
         fdct8x8(dct[0], c[0]);
         fdct8x8(dct[1], c[1]);
-        *ret = add_terms(*ret, dct, thresholds(c, dct, mask), mask, csf);
+        *ret = add_blocks(*ret, dct, thresholds(c, dct, mask), mask, csf);
         *pixels += 64 * blocks;
         x += blocks * step;
     }

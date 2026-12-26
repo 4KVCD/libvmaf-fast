@@ -18,6 +18,6 @@
  */
 int psnr_hvs_blocks_avx2(const unsigned char *src, int src_stride, const unsigned char *dst,
                          int dst_stride, int depth, int y, int w, int step, const float *mask,
-                         const float *csf, float *ret, int *pixels);
+                         const float *csf, double *ret, int *pixels);
 
 #endif /* LIBVMAF_FEATURE_X86_PSNR_HVS_AVX2_H */

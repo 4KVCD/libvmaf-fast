@@ -3,6 +3,11 @@
 [Netflix's libvmaf](https://github.com/Netflix/vmaf), faster, with the same
 scores. An unofficial fork, not affiliated with or endorsed by Netflix.
 
+One score differs on purpose: PSNR-HVS-M is more accurate here. libvmaf adds up a
+frame's errors in single precision, whose rounding makes the score come out too
+high: in our tests by up to 0.003 dB at 1080p, 0.02 dB at 4K and 0.06 dB at 8K.
+This fork adds them up in double precision.
+
 - **VMAF and VMAF NEG on any GPU, bit-exact with libvmaf's CUDA code: up to
   28x as fast as libvmaf on the CPU, and 4.8x to 6.4x as fast as its CUDA
   code** (RTX 5090). libvmaf's CUDA runs only on NVIDIA; this runs on Vulkan.

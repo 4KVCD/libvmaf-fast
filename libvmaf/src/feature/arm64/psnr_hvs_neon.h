@@ -18,6 +18,6 @@
  */
 int psnr_hvs_blocks_neon(const unsigned char *src, int src_stride, const unsigned char *dst,
                          int dst_stride, int depth, int y, int w, int step, const float *mask,
-                         const float *csf, float *ret, int *pixels);
+                         const float *csf, double *ret, int *pixels);
 
 #endif /* LIBVMAF_FEATURE_ARM64_PSNR_HVS_NEON_H */
