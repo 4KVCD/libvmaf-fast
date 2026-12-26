@@ -350,7 +350,7 @@ void adm_dwt_boxes(int w, int h, DwtBox boxes[kScales])
 } // namespace
 
 int VmafFeatures::create_buffers(VulkanDevice &gpu, const Shared &s, int w, int h, uint32_t planeBytes, bool v1,
-                                 bool direct, int skip, bool cpuMotion)
+                                 bool direct, int skip, bool cpuScores)
 {
     const VkDeviceSize pixels = (VkDeviceSize)w * h;
     const int w1 = (w + 1) / 2, h1 = (h + 1) / 2, w2 = (w1 + 1) / 2, h2 = (h1 + 1) / 2;
@@ -359,9 +359,9 @@ int VmafFeatures::create_buffers(VulkanDevice &gpu, const Shared &s, int w, int 
     // VIF's vertical results: only the two-pass VIF writes them (vif_fused
     // keeps them in group memory) -- 166 MB at 4K.
     const VkDeviceSize twoPass = vifFused ? 0 : 1;
-    // Motion keeps the reference's blur, or (VMAF v1's, cpuMotion) the
+    // Motion keeps the reference's blur, or (VMAF v1's, cpuScores) the
     // reference itself, unless read from its slot (direct).
-    const bool readsPrevious = v1 || cpuMotion;
+    const bool readsPrevious = v1 || cpuScores;
     const VkDeviceSize blurUsed = readsPrevious ? 0 : 1;
     // Without motion or, for VMAF v1, ADM (flag bits 16 and 18): the previous
     // reference and ADM's band images are not made (at 4K 16-bit, 33 and
@@ -440,7 +440,7 @@ int VmafFeatures::build(const BuildEnv &env, Buffer &logTable, uint32_t slotBase
     const int strideWords = (int)(env.strideBytes / 4);
     int error = 0;
 
-    // Motion: integer_motion.c's motion_score_pipeline, as VMAF v1's (cpuMotion), or integer_motion_cuda.c's
+    // Motion: integer_motion.c's motion_score_pipeline, as VMAF v1's (cpuScores), or integer_motion_cuda.c's
     // calculate_motion_score.
     for (int parity = 0; parity < 2 && !error && !(skip & 1); ++parity) {
         const int32_t constants[] = { w, h, strideWords, bpc, 1 << (bpc - 1), (int32_t)(slotBase + kSlotSad) };
@@ -552,7 +552,7 @@ int VmafFeatures::build(const BuildEnv &env, Buffer &logTable, uint32_t slotBase
             if (error)
                 break;
         }
-        {   // adm_csf_den_scale_device / adm_csf_den_s123_device
+        {   // adm_csf_den_scale_device / adm_csf_den_s123_device; cpuScores: integer_adm.c's, a group a row
             int left = bw * (float)(ADM_BORDER_FACTOR) - 0.5f;
             int top = bh * (float)(ADM_BORDER_FACTOR) - 0.5f;
             int right = bw - left;
@@ -574,9 +574,11 @@ int VmafFeatures::build(const BuildEnv &env, Buffer &logTable, uint32_t slotBase
             const uint32_t constants[] = { (uint32_t)top, (uint32_t)left, (uint32_t)right, (uint32_t)bandStride,
                                            shiftSq, addSq, shiftCub, addCub, shiftAccum, addAccum,
                                            slotBase + kSlotCsfDen + scale * 3 };
-            error = builder.add(scored, scale == 0 ? kShader_adm_csf_den_0 : kShader_adm_csf_den,
+            const int shader = env.cpuScores ? (scale == 0 ? kShader_adm_csf_den_0_rows : kShader_adm_csf_den_rows)
+                                             : (scale == 0 ? kShader_adm_csf_den_0 : kShader_adm_csf_den);
+            error = builder.add(scored, shader,
                                 { &bandsRef[set], &acc }, constants, sizeof constants,
-                                groups(right - left, 1024), (uint32_t)(bottom - top));
+                                env.cpuScores ? 1 : groups(right - left, 1024), (uint32_t)(bottom - top));
             if (error)
                 break;
             scored.back().pushed |= scale != 0;  // scales 1-3 share a pipeline
@@ -653,7 +655,7 @@ void VmafFeatures::score(const uint64_t *sums, VmafRecord &frame) const
 
 template <typename Record>
 int VmafFeatures::features(const Blocks<Record> &records, unsigned index, unsigned w, unsigned h, double *out,
-                           bool cpuMotion)
+                           bool cpuScores)
 {
     if (index >= records.size())
         return fail(-3, "no such frame");
@@ -666,7 +668,7 @@ int VmafFeatures::features(const Blocks<Record> &records, unsigned index, unsign
         if (frame == 0)
             return 0.0;
         const uint64_t sad = records[frame].sad;
-        return cpuMotion ? (double)sad / 256. / (w * h) : normalize_and_scale_sad(sad, w, h);
+        return cpuScores ? (double)sad / 256. / (w * h) : normalize_and_scale_sad(sad, w, h);
     };
     const double own = motion(index);
     out[kMotion] = own;

@@ -143,9 +143,9 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     request.pipelineStats = tuning.pipelineStats;
     if (int error = gpu.open(request))
         return error;
-    cpuMotion = f.cpuMotion;
-    if (cpuMotion && (v1 || !gpu.subgroupSums))
-        return fail(-3, "motion as libvmaf's CPU code (flag bit 5) is for VMAF v0.6.1, on a GPU with subgroup sums");
+    cpuScores = f.cpuScores;
+    if (cpuScores && (v1 || !gpu.subgroupSums))
+        return fail(-3, "features as libvmaf's CPU code (flag bit 5) are for VMAF v0.6.1, on a GPU with subgroup sums");
     choose_subgroup_sizes(tuning);
     choose_routes(f, tuning);
 
@@ -177,7 +177,7 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
             dis.slots.push_back(shared ? Bound(&dis_buffer(slot), disOffset, VK_WHOLE_SIZE) : Bound(&slot.stagingDis));
         }
         builder.stands = { ref, dis };
-        if (cpuMotion) {  // each slot's previous reference: the frame before's, in the slot before
+        if (cpuScores) {  // each slot's previous reference: the frame before's, in the slot before
             const size_t count = slots.size();
             PassBuilder::Stand previous{ nullptr, {} };
             for (size_t i = 0; i < count; ++i)
@@ -245,8 +245,7 @@ void vv_context::choose_subgroup_sizes(const Tuning &tuning)
         for (int i = 0; i < kShaderCount; ++i) {
             const char *name = shader_name(i);
             if (!strncmp(name, "adm_", 4))
-                pipelines.subgroupSizes[i] = !strncmp(name, "adm_dcm", 7) || !strcmp(name, "adm_csf_den_0")
-                                             || !strcmp(name, "adm_csf_den") ? 16 : 8;
+                pipelines.subgroupSizes[i] = !strncmp(name, "adm_dcm", 7) || !strncmp(name, "adm_csf_den", 11) ? 16 : 8;
             else if (!strncmp(name, "ms_ssim", 7) || !strncmp(name, "convert_", 8))
                 pipelines.subgroupSizes[i] = 16;
             else if (!strncmp(name, "xpsnr_", 6) || !strcmp(name, "ssim_decimate_16") || !strcmp(name, "psnr_hvs_16"))
@@ -386,7 +385,7 @@ VkDeviceSize vv_context::lay_out_staging()
 // holds 4 bytes.
 int vv_context::create_buffers()
 {
-    return vmaf.create_buffers(gpu, vmaf_shared(), w, h, planeBytes, v1, direct, skip, cpuMotion);
+    return vmaf.create_buffers(gpu, vmaf_shared(), w, h, planeBytes, v1, direct, skip, cpuScores);
 }
 
 VmafFeatures::Shared vv_context::vmaf_shared()
@@ -455,7 +454,7 @@ BuildEnv vv_context::build_env()
                      pictures, shared, resize2d, colourAcross, narrowScratch, sharedChroma, sharedChromaSpacing, sharedChromaStride,
                      picRef, picDis, acc, divTable, bandsRef, bandsDis, motion, scored,
                      [this](Buffer &target, const void *data, size_t bytes) { return upload(target, data, bytes); },
-                     [this] { return compile_pipelines(); }, cpuMotion ? vmafV1.picPrev : nullptr };
+                     [this] { return compile_pipelines(); }, cpuScores, cpuScores ? vmafV1.picPrev : nullptr };
 }
 
 // VMAF v0.6.1's and NEG's passes, or VMAF v1's.

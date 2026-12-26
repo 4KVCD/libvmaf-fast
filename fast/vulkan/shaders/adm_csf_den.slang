@@ -13,6 +13,13 @@
 // columns share one here: a block of 128 threads takes 1024 columns of a
 // row, thread t the columns t, t + 128, ..., and threads 32k..32k+31 are a
 // warp.
+//
+// WHOLE_ROWS: as libvmaf's CPU code (integer_adm.c), which rounds each row's
+// sum once. A group takes a whole row, thread t the columns t, t + 128, ...
+// up to its end, and the four warps' sums are added before they are rounded.
+#ifndef WHOLE_ROWS
+#define WHOLE_ROWS 0
+#endif
 #include "common.slang"
 
 struct Params {
@@ -53,6 +60,13 @@ struct Params {
 // SPIR-V has for shaders only from version 1.4 on.
 #define ADD_ACCUM ((uint64_t(1) << P_shiftAccum) >> 1)
 
+// The columns a thread takes, at most.
+#if WHOLE_ROWS
+#define COLUMNS ((P_right - P_left + 127) / 128)
+#else
+#define COLUMNS 8
+#endif
+
 groupshared uint64_t gSums[128 * 3];
 // Each warp's sums in eight parts a band: [warp][band][part].
 groupshared uint64_t gParts[4 * 3 * 8];
@@ -64,7 +78,7 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     int row = (P_top + int(group.y)) * P_stride;
     int j = P_left + 1024 * int(group.x) + int(local);
     uint64_t sums[3] = { 0, 0, 0 };
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < COLUMNS; ++i) {
         if (j < P_right) {
             int bands[3];
             adm_hvd(refBands, row + j, SCALE0 != 0, bands);
@@ -86,7 +100,8 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     // A warp's 32 threads' sums of a band added up in eight parts of four
     // (24 of its threads, a part each), then the parts (three threads, a
-    // band each): the warp's sum, whatever the order, rounded as before.
+    // band each): the warp's sum, whatever the order, then rounded (with
+    // WHOLE_ROWS only after the four warps' are added).
     const uint warp = local / 32, lane = local % 32;
     if (lane < 24) {
         const uint b = lane / 8, part = lane % 8, first = warp * 32 + part * 4;
@@ -96,10 +111,18 @@ void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         gParts[(warp * 3 + b) * 8 + part] = sum;
     }
     GroupMemoryBarrierWithGroupSync();
+#if WHOLE_ROWS
+    // The row's sum: one thread a band adds up all four warps' parts.
+    if (local < 3) {
+        uint64_t sum = 0;
+        for (uint part = 0; part < 4 * 8; ++part)
+            sum += gParts[(part / 8 * 3 + lane) * 8 + part % 8];
+#else
     if (lane < 3) {
         uint64_t sum = 0;
         for (uint part = 0; part < 8; ++part)
             sum += gParts[(warp * 3 + lane) * 8 + part];
+#endif
         sum = (sum + ADD_ACCUM) >> P_shiftAccum;
         if (sum != 0)
             acc_add64(acc, P_slot + lane, sum);

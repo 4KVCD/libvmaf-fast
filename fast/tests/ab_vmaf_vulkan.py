@@ -39,7 +39,7 @@ SPEED_OPTIONS = [1.0, 1.0, 0.0, 0.29, 0.0, 0.0, 1000.0]                 # vv_v1_
 SHARED = 1 << 19
 CONVERT = 1 << 1               # VMAF v1's pictures are converted (case() sets it)
 ALONE = (1 << 16) | (1 << 18)  # no VMAF v1 motion, no ADM
-CPU_MOTION = 1 << 5            # VMAF v0.6.1's motion as libvmaf's CPU code
+CPU_SCORES = 1 << 5            # VMAF v0.6.1's motion and ADM as libvmaf's CPU code
 NO_LUMA = 1 << 4               # with ALONE: no room for the luma (a build that does not know the bit has it)
 
 
@@ -88,9 +88,9 @@ CASES = [
     case("v0_shared_10", bits=10, route="shared", flags=SHARED),
     case("v0_shared_host_plane", route="host_plane", flags=SHARED),
     case("v0_split", route="split", flags=SHARED | 8),
-    case("v0_cpu_motion_12", bits=12, flags=CPU_MOTION),
-    case("v0_cpu_motion_12_split_step2", bits=12, step=2, route="split", flags=SHARED | 8 | CPU_MOTION),
-    case("v0_cpu_motion_12_copied", bits=12, flags=CPU_MOTION, env={"VV_DIRECT_FRAMES": "0"}),
+    case("v0_cpu_scores_12", bits=12, flags=CPU_SCORES),
+    case("v0_cpu_scores_12_split_step2", bits=12, step=2, route="split", flags=SHARED | 8 | CPU_SCORES),
+    case("v0_cpu_scores_12_copied", bits=12, flags=CPU_SCORES, env={"VV_DIRECT_FRAMES": "0"}),
     case("v0_profile", profile=True),
     case("v0_gpu_time", env={"VV_GPU_TIME": "?"}),
     case("v0_gpu_time_pairs", env={"VV_GPU_TIME": "?", "VV_GPU_TIME_PASSES": "0"}),  # (its report: a line a context)
@@ -182,7 +182,7 @@ CASES = [
     # Failures: their codes and texts
     case("fail_size", w=16, h=16, frames=0, expect_fail=True),
     case("fail_bits", bits=7, frames=0, expect_fail=True),
-    case("fail_cpu_motion_v1", v1=True, flags=CPU_MOTION, frames=0, expect_fail=True),
+    case("fail_cpu_scores_v1", v1=True, flags=CPU_SCORES, frames=0, expect_fail=True),
     case("fail_cambi_v0", cambi=0, frames=0, expect_fail=True),
     case("fail_destroy_in_flight", frames=3, expect_fail=True),
     # (a sample above the bit depth's in the second frame: CAMBI has no score for it)

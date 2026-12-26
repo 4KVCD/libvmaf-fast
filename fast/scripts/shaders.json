@@ -207,6 +207,24 @@
       ]
     },
     {
+      "name": "adm_csf_den_0_rows",
+      "file": "adm_csf_den",
+      "defines": [
+        "SCALE0=1",
+        "BPC16=0",
+        "WHOLE_ROWS=1"
+      ]
+    },
+    {
+      "name": "adm_csf_den_rows",
+      "file": "adm_csf_den",
+      "defines": [
+        "SCALE0=0",
+        "BPC16=0",
+        "WHOLE_ROWS=1"
+      ]
+    },
+    {
       "name": "motion_v1_8",
       "file": "motion_v1",
       "defines": [

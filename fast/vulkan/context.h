@@ -179,10 +179,10 @@ struct vv_context {
     // A context for the chroma alone (flag bit 4): no room for the luma in the slots, picRef and picDis (for 4K
     // 10-bit frames from a decoder, 100 MB of GPU memory), and no metric that reads it (start_metric).
     bool chromaOnly = false;
-    // VMAF v0.6.1's motion as libvmaf's CPU code calculates it (flag bit 5).
-    bool cpuMotion = false;
-    // Whether motion reads the previous reference (VMAF v1's, cpuMotion), rather than its blur kept from that frame.
-    bool motion_reads_previous() const { return v1 || cpuMotion; }
+    // VMAF v0.6.1's motion and ADM as libvmaf's CPU code calculates them (flag bit 5).
+    bool cpuScores = false;
+    // Whether motion reads the previous reference (VMAF v1's, cpuScores), rather than its blur kept from that frame.
+    bool motion_reads_previous() const { return v1 || cpuScores; }
     // The frames after a slot's that still read its reference, as their previous one: such a motion, where it reads
     // the frames in their slots (and a decoder's textures, which its barriers name in the frame after).
     size_t reference_lag() const
