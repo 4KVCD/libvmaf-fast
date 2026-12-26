@@ -68,7 +68,7 @@ int vv_context::commit(bool score)
         record_serial(r, lists);
     else
         record_turns(r, lists);
-    if (v1 && !direct && !(skip & 1))  // read from its slot otherwise (staging()); only motion reads it
+    if (motion_reads_previous() && !direct && !(skip & 1))  // read from its slot otherwise (staging()); only motion reads it
         keep_previous_reference(r);
     if (pictures)
         pictureImport.barriers(r.cb, slot, false);
@@ -275,7 +275,7 @@ const std::vector<const PassList *> &vv_context::frame_lists(const Recording &r)
     for (const PassList &list : passLists) {
         if ((r.score || list.everyFrame) && (list.phase < 0 || list.phase == (int)(r.index % list.period))
             && (list.slot < 0 || list.slot == (int)r.slotIndex) && list.passes != notTaken
-            && !(v1 && list.chain == PassList::kMotion && r.index < vmafV1.motion_lag())
+            && !(motion_reads_previous() && list.chain == PassList::kMotion && r.index < vmafV1.motion_lag())
             && !(xpsnr.on && list.chain == PassList::kPsnrLuma))  // (score_frame adds up XPSNR's blocks instead)
             frameListsScratch.push_back(&list);
     }

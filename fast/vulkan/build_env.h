@@ -49,6 +49,9 @@ struct BuildEnv {
     std::function<int(Buffer &target, const void *data, size_t bytes)> upload;
     // Every pass's pipeline compiled, the ones added since too (vv_context::compile_pipelines)
     std::function<int()> compile;
+    // VMAF v0.6.1's motion as libvmaf's CPU code (vv_context::cpuMotion): the previous references by frame parity,
+    // null for the CUDA code's (and for VMAF v1's features, whose own they are)
+    Buffer *previousRef = nullptr;
 
     // A slot's reference and distorted luma planes where the slots' staging buffers hold them.
     Bound slot_ref(Slot &slot) const { return Bound(&slot.staging, 0, planeBytes); }

@@ -179,9 +179,16 @@ struct vv_context {
     // A context for the chroma alone (flag bit 4): no room for the luma in the slots, picRef and picDis (for 4K
     // 10-bit frames from a decoder, 100 MB of GPU memory), and no metric that reads it (start_metric).
     bool chromaOnly = false;
-    // The frames after a slot's that still read its reference, as their previous one: VMAF v1's motion, where it
-    // reads the frames in their slots (and a decoder's textures, which its barriers name in the frame after).
-    size_t reference_lag() const { return v1 && direct && (pictures || !(skip & 1)) ? vmafV1.motion_lag() : 0; }
+    // VMAF v0.6.1's motion as libvmaf's CPU code calculates it (flag bit 5).
+    bool cpuMotion = false;
+    // Whether motion reads the previous reference (VMAF v1's, cpuMotion), rather than its blur kept from that frame.
+    bool motion_reads_previous() const { return v1 || cpuMotion; }
+    // The frames after a slot's that still read its reference, as their previous one: such a motion, where it reads
+    // the frames in their slots (and a decoder's textures, which its barriers name in the frame after).
+    size_t reference_lag() const
+    {
+        return motion_reads_previous() && direct && (pictures || !(skip & 1)) ? vmafV1.motion_lag() : 0;
+    }
 
     // The HDR models' picture conversion on the GPU (vv_v1_convert): the
     // context's checks, then the conversion's set-up; test_convert waits for

@@ -341,7 +341,7 @@ int vv_context::profile_text(char *out, int bytes)
 
 int vv_context::features(unsigned index, double *out)
 {
-    return VmafFeatures::features(records, index, (unsigned)w, (unsigned)h, out);
+    return VmafFeatures::features(records, index, (unsigned)w, (unsigned)h, out, cpuMotion);
 }
 
 int vv_context::frame_sums(unsigned index, uint64_t *out, int count)

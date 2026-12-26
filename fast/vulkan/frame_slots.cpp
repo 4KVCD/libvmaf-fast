@@ -136,9 +136,9 @@ int vv_context::staging(uint8_t **ref, uint8_t **dis)
     Slot &slot = slots[nextSlot];
     if (int error = collect(slot))
         return error;
-    // VMAF v1's frames after the slot's last read its reference as their
-    // previous one (motion): they are done too before it is written again.
-    // (VMAF v0.6.1's motion keeps its own blur.)
+    // The frames after the slot's last may read its reference as their
+    // previous one (reference_lag): they are done too before it is written
+    // again.
     for (size_t k = 1, lag = reference_lag(); k <= lag; ++k) {
         if (int error = collect(slots[(nextSlot + k) % slots.size()]))
             return error;

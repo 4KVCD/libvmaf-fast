@@ -62,8 +62,8 @@ struct VmafFeatures {
     void choose_routes(const Tuning &tuning, bool subgroupSums) { vifFused = tuning.vifFused && subgroupSums; }
 
     // The buffers VMAF's features share with others: the context's (vv_context::vmaf_shared), or a plane's
-    // (VmafPlanes). Null: made elsewhere (a plane's acc and tables are the context's), or none (picPrev: VMAF v1's
-    // previous references, picPrev[0] and [1]).
+    // (VmafPlanes). Null: made elsewhere (a plane's acc and tables are the context's), or none (picPrev: the previous
+    // references, picPrev[0] and [1], of a motion that reads them).
     struct Shared {
         Buffer *picRef, *picDis, *picPrev, *logTable, *divTable;
         Buffer *bandsRef, *bandsDis;  // [2] each
@@ -73,9 +73,10 @@ struct VmafFeatures {
     // These and its own made for a w x h picture, from one table in the order they are made (the order is
     // behaviour: a buffer takes the first memory type with room, and a GPU's small mappable heap can run out). A
     // buffer the context does not use holds 4 bytes. `v1`: VMAF v1's context, whose own buffers these are not;
-    // `direct`: the pictures read where they are (picRef and picDis then stand-ins).
+    // `direct`: the pictures read where they are (picRef and picDis then stand-ins); `cpuMotion`: motion reads the
+    // previous reference instead of its blur (vv_context::cpuMotion).
     int create_buffers(VulkanDevice &gpu, const Shared &s, int w, int h, uint32_t planeBytes, bool v1, bool direct,
-                       int skip);
+                       int skip, bool cpuMotion = false);
     // Zeros where a first frame reads before anything wrote: the previous blur (as the CUDA code's memset) and the
     // band images; recorded in `cb` and run at once (before the first frame: none in flight).
     int clear(VulkanDevice &gpu, VkCommandBuffer cb, const Shared &s) const;
@@ -99,9 +100,11 @@ struct VmafFeatures {
     // A scored frame's VIF scales and ADM2, at both limits, from its sums (`sums` at its slotBase).
     void score(const uint64_t *sums, VmafRecord &frame) const;
     // Frame `index`'s features (vv_features: kFeatures doubles); 1 when it was scored, 0 when only its motion was.
-    // (Record: FrameRecord or VmafRecord.)
+    // `cpuMotion`: motion's sums are the CPU code's, whose scores are not rounded to float. (Record: FrameRecord or
+    // VmafRecord.)
     template <typename Record>
-    static int features(const Blocks<Record> &records, unsigned index, unsigned w, unsigned h, double *out);
+    static int features(const Blocks<Record> &records, unsigned index, unsigned w, unsigned h, double *out,
+                        bool cpuMotion = false);
 };
 
 } // namespace vv

@@ -350,31 +350,37 @@ void adm_dwt_boxes(int w, int h, DwtBox boxes[kScales])
 } // namespace
 
 int VmafFeatures::create_buffers(VulkanDevice &gpu, const Shared &s, int w, int h, uint32_t planeBytes, bool v1,
-                                 bool direct, int skip)
+                                 bool direct, int skip, bool cpuMotion)
 {
     const VkDeviceSize pixels = (VkDeviceSize)w * h;
     const int w1 = (w + 1) / 2, h1 = (h + 1) / 2, w2 = (w1 + 1) / 2, h2 = (h1 + 1) / 2;
     const int rw1 = (w / 2 + 1) / 2, rh1 = (h / 2 + 1) / 2;
-    const VkDeviceSize v0 = v1 ? 0 : 1, only1 = v1 ? 1 : 0;  // buffers one of the two uses hold 4 bytes in the other
+    const VkDeviceSize v0 = v1 ? 0 : 1;  // VMAF v0.6.1's own buffers hold 4 bytes in VMAF v1's context
     // VIF's vertical results: only the two-pass VIF writes them (vif_fused
     // keeps them in group memory) -- 166 MB at 4K.
     const VkDeviceSize twoPass = vifFused ? 0 : 1;
-    // VMAF v1 without motion or ADM (flag bits 16 and 18): the previous
+    // Motion keeps the reference's blur, or (VMAF v1's, cpuMotion) the
+    // reference itself, unless read from its slot (direct).
+    const bool readsPrevious = v1 || cpuMotion;
+    const VkDeviceSize blurUsed = readsPrevious ? 0 : 1;
+    // Without motion or, for VMAF v1, ADM (flag bits 16 and 18): the previous
     // reference and ADM's band images are not made (at 4K 16-bit, 33 and
     // about 30 MB).
-    const VkDeviceSize prevUsed = v1 && (skip & 1) ? 0 : 1, bandsUsed = v1 && (skip & 4) ? 0 : 1;
+    const VkDeviceSize prevUsed = readsPrevious && !direct && !(skip & 1) ? 1 : 0;
+    const VkDeviceSize bandsUsed = v1 && (skip & 4) ? 0 : 1;
     Buffer *bandsRef = s.bandsRef, *bandsDis = s.bandsDis;
     struct { Buffer *buffer; VkDeviceSize bytes; } sized[] = {
         { s.picRef, direct ? 4 : planeBytes }, { s.picDis, direct ? 4 : planeBytes },
         // Motion's blur, 16-bit: two pixels a word.
-        { &blur[0], (VkDeviceSize)(w + 1) / 2 * h * 4 * v0 + 4 }, { &blur[1], (VkDeviceSize)(w + 1) / 2 * h * 4 * v0 + 4 },
+        { &blur[0], (VkDeviceSize)(w + 1) / 2 * h * 4 * blurUsed + 4 },
+        { &blur[1], (VkDeviceSize)(w + 1) / 2 * h * 4 * blurUsed + 4 },
         { &vifTmp, pixels * 4 * kVifTmpWords * v0 * twoPass + 4 },
         // vif_fused keeps both pictures' samples in rdRef (a word each position).
         { &rdRef[0], (VkDeviceSize)w1 * h1 * 4 * v0 + 4 }, { &rdDis[0], (VkDeviceSize)w1 * h1 * 4 * v0 * twoPass + 4 },
         { &rdRef[1], (VkDeviceSize)rw1 * rh1 * 4 * v0 + 4 }, { &rdDis[1], (VkDeviceSize)rw1 * rh1 * 4 * v0 * twoPass + 4 },
-        // VMAF v1's previous reference, unless read from its slot (direct).
-        { s.picPrev, planeBytes * only1 * (direct ? 0 : 1) * prevUsed + 4 },
-        { s.picPrev ? s.picPrev + 1 : nullptr, planeBytes * only1 * (direct ? 0 : 1) * prevUsed + 4 },
+        // The previous reference, by frame parity.
+        { s.picPrev, planeBytes * prevUsed + 4 },
+        { s.picPrev ? s.picPrev + 1 : nullptr, planeBytes * prevUsed + 4 },
         { s.logTable, 16384 * 4 }, { s.divTable, 65536 * 4 },
         // VMAF v0.6.1's: scales 0 and 2 two words a position at scale 0, 1 and 3
         // three. VMAF v1's ADM (adm_fused.slang): scale 2's bands at [0], as
@@ -434,9 +440,16 @@ int VmafFeatures::build(const BuildEnv &env, Buffer &logTable, uint32_t slotBase
     const int strideWords = (int)(env.strideBytes / 4);
     int error = 0;
 
-    // Motion (integer_motion_cuda.c: calculate_motion_score).
+    // Motion: integer_motion.c's motion_score_pipeline, as VMAF v1's (cpuMotion), or integer_motion_cuda.c's
+    // calculate_motion_score.
     for (int parity = 0; parity < 2 && !error && !(skip & 1); ++parity) {
         const int32_t constants[] = { w, h, strideWords, bpc, 1 << (bpc - 1), (int32_t)(slotBase + kSlotSad) };
+        if (env.previousRef) {
+            error = builder.add(motion[parity], deep ? kShader_motion_v1_16 : kShader_motion_v1_8,
+                                { &picRef, &env.previousRef[1 - parity], &acc }, constants, sizeof constants,
+                                groups(w, 64), groups(h, 16));
+            continue;
+        }
         const int shader = gpu.subgroupSums ? (deep ? kShader_motion_16w : kShader_motion_8w)
                                         : (deep ? kShader_motion_16 : kShader_motion_8);
         error = builder.add(motion[parity], shader,
@@ -639,16 +652,21 @@ void VmafFeatures::score(const uint64_t *sums, VmafRecord &frame) const
 }
 
 template <typename Record>
-int VmafFeatures::features(const Blocks<Record> &records, unsigned index, unsigned w, unsigned h, double *out)
+int VmafFeatures::features(const Blocks<Record> &records, unsigned index, unsigned w, unsigned h, double *out,
+                           bool cpuMotion)
 {
     if (index >= records.size())
         return fail(-3, "no such frame");
     for (int i = 0; i < kFeatures; ++i)
         out[i] = 0.0;
-    // As libvmaf (integer_motion_cuda.c): the first frame's motion is 0, and
-    // motion2 is the lesser of a frame's motion and the next frame's.
+    // As libvmaf (integer_motion_cuda.c, integer_motion.c): the first frame's
+    // motion is 0, and motion2 is the lesser of a frame's motion and the next
+    // frame's.
     auto motion = [&](unsigned frame) {
-        return frame == 0 ? 0.0 : normalize_and_scale_sad(records[frame].sad, w, h);
+        if (frame == 0)
+            return 0.0;
+        const uint64_t sad = records[frame].sad;
+        return cpuMotion ? (double)sad / 256. / (w * h) : normalize_and_scale_sad(sad, w, h);
     };
     const double own = motion(index);
     out[kMotion] = own;
@@ -671,7 +689,7 @@ int VmafFeatures::features(const Blocks<Record> &records, unsigned index, unsign
     out[kAdm2Neg] = frame.adm[1];
     return 1;
 }
-template int VmafFeatures::features(const Blocks<FrameRecord> &, unsigned, unsigned, unsigned, double *);
-template int VmafFeatures::features(const Blocks<VmafRecord> &, unsigned, unsigned, unsigned, double *);
+template int VmafFeatures::features(const Blocks<FrameRecord> &, unsigned, unsigned, unsigned, double *, bool);
+template int VmafFeatures::features(const Blocks<VmafRecord> &, unsigned, unsigned, unsigned, double *, bool);
 
 } // namespace vv

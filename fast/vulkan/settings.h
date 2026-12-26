@@ -22,6 +22,7 @@ struct CreateFlags {
     bool pictures = false;      // bit 2, with shared: VMAF v1's pictures read where a decoder left them
     bool split = false;         // bit 3, with shared: each slot's planes in two buffers
     bool chromaOnly = false;    // bit 4: VMAF v1's context for metrics of the chroma alone: no room for the luma
+    bool cpuMotion = false;     // bit 5: VMAF v0.6.1's motion as libvmaf's CPU code calculates it
     int slotsWanted = 0;        // bits 8-15: frames in flight (0: the default)
     int skip = 0;               // bits 16-18: no motion (1), no VIF (2), no ADM (4)
     bool shared = false;        // bit 19: the frames from GPU memory a decoder shares
@@ -34,13 +35,14 @@ struct CreateFlags {
         f.pictures = (flags >> 2) & 1;
         f.split = (flags >> 3) & 1;
         f.chromaOnly = (flags >> 4) & 1;
+        f.cpuMotion = (flags >> 5) & 1;
         f.slotsWanted = (flags >> 8) & 0xFF;
         f.skip = (flags >> 16) & 7;
         f.shared = (flags >> 19) & 1;
         f.passLimit = (flags >> 20) & 0xFF;
         return f;
     }
-    // The frames in flight: as asked, 1 to 16, else 3 (VMAF v1's motion reading the frames in their slots adds a slot
+    // The frames in flight: as asked, 1 to 16, else 3 (motion that reads the frames in their slots adds a slot
     // or two: vv_context::make_slots).
     size_t slot_count() const { return (size_t)(slotsWanted ? std::clamp(slotsWanted, 1, 16) : 3); }
 };

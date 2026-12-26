@@ -78,6 +78,10 @@ VV_EXPORT int vv_device(int index, char *name, int nameBytes, uint32_t *vendor, 
 // alone (VMAF on Cb and Cr, SpEED): the luma has no room on the GPU or in the
 // slots, and is not given: vv_submit, vv_staging and vv_shared_host_plane are
 // refused, and a decoder writes vv_shared_chroma's planes only.
+// Bit 5 (vv_create alone): motion as libvmaf's CPU code calculates it (the
+// blur of two frames' difference), not as its CUDA code (the difference of
+// two blurred frames, each rounded), for scores as libvmaf's CPU ones: they
+// differ most above 10 bits. Refused (-3) on a GPU without subgroup sums.
 // A context made by `init`, or nullptr and its error.
 template <typename Init> static int make_context(vv_context **out, Init init)
 {

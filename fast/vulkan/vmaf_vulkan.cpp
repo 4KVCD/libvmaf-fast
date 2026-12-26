@@ -143,6 +143,9 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
     request.pipelineStats = tuning.pipelineStats;
     if (int error = gpu.open(request))
         return error;
+    cpuMotion = f.cpuMotion;
+    if (cpuMotion && (v1 || !gpu.subgroupSums))
+        return fail(-3, "motion as libvmaf's CPU code (flag bit 5) is for VMAF v0.6.1, on a GPU with subgroup sums");
     choose_subgroup_sizes(tuning);
     choose_routes(f, tuning);
 
@@ -174,6 +177,16 @@ int vv_context::init(int deviceIndex, int width, int height, int bitDepth, int f
             dis.slots.push_back(shared ? Bound(&dis_buffer(slot), disOffset, VK_WHOLE_SIZE) : Bound(&slot.stagingDis));
         }
         builder.stands = { ref, dis };
+        if (cpuMotion) {  // each slot's previous reference: the frame before's, in the slot before
+            const size_t count = slots.size();
+            PassBuilder::Stand previous{ nullptr, {} };
+            for (size_t i = 0; i < count; ++i)
+                previous.slots.push_back(Bound(&slots[(i + count - 1) % count].staging));
+            for (const Buffer &kept : vmafV1.picPrev) {
+                previous.buffer = &kept;
+                builder.stands.push_back(previous);
+            }
+        }
     }
     if (int error = build_passes())
         return error;
@@ -373,7 +386,7 @@ VkDeviceSize vv_context::lay_out_staging()
 // holds 4 bytes.
 int vv_context::create_buffers()
 {
-    return vmaf.create_buffers(gpu, vmaf_shared(), w, h, planeBytes, v1, direct, skip);
+    return vmaf.create_buffers(gpu, vmaf_shared(), w, h, planeBytes, v1, direct, skip, cpuMotion);
 }
 
 VmafFeatures::Shared vv_context::vmaf_shared()
@@ -388,7 +401,7 @@ int vv_context::make_slots(const CreateFlags &f, VkDeviceSize stagingBytes)
     const DeviceApi &vk = gpu.vk;
     const VkDevice device = gpu.device;
     slots.resize(f.slot_count());
-    // VMAF v1's motion reading the frames in their slots: a slot's stay as
+    // Motion that reads the previous frames in their slots: a slot's stay as
     // long as the frames after read them as their previous (staging()): a slot
     // or two more, for as many frames in flight.
     if (!pictures)
@@ -442,7 +455,7 @@ BuildEnv vv_context::build_env()
                      pictures, shared, resize2d, colourAcross, narrowScratch, sharedChroma, sharedChromaSpacing, sharedChromaStride,
                      picRef, picDis, acc, divTable, bandsRef, bandsDis, motion, scored,
                      [this](Buffer &target, const void *data, size_t bytes) { return upload(target, data, bytes); },
-                     [this] { return compile_pipelines(); } };
+                     [this] { return compile_pipelines(); }, cpuMotion ? vmafV1.picPrev : nullptr };
 }
 
 // VMAF v0.6.1's and NEG's passes, or VMAF v1's.
