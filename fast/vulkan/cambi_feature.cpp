@@ -261,6 +261,15 @@ int CambiFeature::enable(const BuildEnv &env, const double *values)
     return 0;
 }
 
+// cambi.c anti-dithers an encode below 10 bits (anti_dithering_filter), at
+// whatever depth its frames come: FRONT's antiDither (shaders/cambi.slang),
+// which enable set from the frames' depth. FRONT is the first pass; its
+// constants are pushed each frame, so no pipeline depends on this one.
+void CambiFeature::set_encode_depth(int bitDepth)
+{
+    passes.front().constants[4] = bitDepth < 10 ? 1u : 0u;
+}
+
 namespace {
 
 // A scale's flags, its 4th slot (shaders/cambi.slang's FLAG_*).

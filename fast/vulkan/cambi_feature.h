@@ -228,6 +228,7 @@ struct CambiFeature {
     // Its buffers and passes (and each slot's copies of the kept c-values);
     // `values` as vv_v1_cambi's options.
     int enable(const BuildEnv &env, const double *values);
+    void set_encode_depth(int bitDepth);  // cambi.c's enc_bitdepth, after enable (vv_v1_cambi_encode_depth)
     // A scored frame's CAMBI score (cambi.c's, with cambi_max_val) from its
     // sums and the scales pooled on the CPU (`pooled`, bits `pooledScales`):
     // 0, or -5 when it has a sample above its bit depth's largest (as cambi.c

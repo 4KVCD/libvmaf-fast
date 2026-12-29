@@ -297,6 +297,19 @@ VV_EXPORT int vv_v1_cambi(vv_context *context, const double *options)
     return context->start_metric("cambi", 1, options, 9);
 }
 
+// CAMBI of an encode whose bit depth is not the frames' (cambi.c's
+// enc_bitdepth), for a context with CAMBI (vv_v1_cambi), before its first
+// frame. 8: an 8-bit encode given at a higher bit depth, which cambi.c
+// anti-dithers as it does any encode below 10 bits; the context's own bit
+// depth: cambi.c's default (what the context does without this call). -3 when
+// CAMBI is not calculated in this context or a frame was submitted, -4 for any
+// other bit depth.
+VV_EXPORT int vv_v1_cambi_encode_depth(vv_context *context, int bitDepth)
+{
+    REQUIRE_CONTEXT(context);
+    return context->cambi_encode_depth(bitDepth);
+}
+
 // Every frame's CAMBI score (cambi.c's, with cambi_max_val), after vv_flush;
 // NaN for a frame that was not scored. Returns the number of frames, or -5
 // when a frame has a sample above its bit depth's largest (as cambi.c fails).
