@@ -242,6 +242,7 @@ struct vv_context {
     // A metric's scores, `frames` frames' (yuv_metrics.cpp's values each) of plane `plane` where it scores planes
     // apart, as vv_scores gives them; returns the number of frames.
     int cambi_scores(int plane, double *out, unsigned frames);  // vv_v1_cambi_scores
+    int cambi_encode_depth(int bitDepth);                       // vv_v1_cambi_encode_depth
     int test_fill_slot(int slot, const uint8_t *reference, const uint8_t *distorted);  // vv_test_fill_slot
     int test_fill_chroma(int slot, const uint8_t *chroma);                             // vv_test_fill_chroma
     int convert_source(int side, int plane, uint64_t *offset, uint32_t *width, uint32_t *height);  // vv_convert_source

@@ -86,6 +86,20 @@ int vv_context::shared_device(uint8_t *deviceUuid, uint8_t *driverUuid, uint32_t
     return 0;
 }
 
+int vv_context::cambi_encode_depth(int bitDepth)
+{
+    if (int error = ended())
+        return error;
+    if (!cambi.on)
+        return fail(-3, "CAMBI is not calculated in this context");
+    if (frames)
+        return fail(-3, "CAMBI's encode bit depth is set before the first frame");
+    if (bitDepth != 8 && bitDepth != bpc)
+        return fail(-4, "CAMBI: the encode bit depth is 8 or the frames' own");
+    cambi.set_encode_depth(bitDepth);
+    return 0;
+}
+
 int vv_context::cambi_scores(int, double *out, unsigned frames)
 {
     if (!cambi.on)
