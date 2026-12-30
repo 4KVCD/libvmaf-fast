@@ -30,21 +30,17 @@ bool plan_buffer_fits(uint32_t kind, uint32_t plane, uint64_t elements, const ui
     return kind == VMAF_GPU_PLAN_TARGET && elements == targetW * targetH;
 }
 
-// The upsample's resize down made in the colour step (convert.slang's
-// UPSAMPLE; the plans have it for the chroma planes): where a checked plan's
-// colour step reads a plane that a float
-// resize down wrote into scratch from what a float resize across wrote into
-// scratch from a source plane, the down step is left out (its pass, and its
-// output written and read again): the across step writes somewhere the steps
-// leave alone until the colour step has read it, which makes the down step's
-// samples from there. Only where no step that runs reads what the plan would
-// have had in a buffer by then that is not there; else nothing changes.
+// Fuses the vertical resize pass into the color-conversion pass (convert.slang's UPSAMPLE,
+// used for chroma planes): when a verified plan's color pass reads a plane produced by a
+// vertical float resize from a horizontal float resize's scratch output, the vertical pass
+// (and its scratch round-trip) can be skipped. The horizontal pass writes into a scratch
+// region left untouched until the color pass samples it directly. Only applied when no
+// intervening pass depends on the skipped buffer; otherwise the plan runs unchanged.
 struct Upsample {
-    std::vector<char> skip;  // the down steps left out
-    uint32_t down[3] = {};   // the colour step's plane p's down step's offset (0: the plane read as planned)
-    uint32_t across[3] = {}; // ... and its across step's index
-    // Where an across step writes: a plan scratch buffer's elements from
-    // `offset` on, or new scratch (buffer -1).
+    std::vector<char> skip;  // Vertical resize passes omitted by fusion
+    uint32_t down[3] = {};   // Offset of plane p's vertical pass (0 = read as planned)
+    uint32_t across[3] = {}; // Index of plane p's horizontal pass
+    // Destination for a horizontal pass: an existing plan scratch buffer from `offset`, or new scratch (buffer = -1).
     struct Room { int buffer = -1; uint64_t offset = 0, elements = 0; } room[3];
 };
 

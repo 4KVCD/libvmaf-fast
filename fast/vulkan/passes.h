@@ -89,19 +89,18 @@ struct PassList {
     bool everyFrame;   // not only the scored frames
     int phase, slot;   // only the frames at this phase (index % period), in this slot (-1: any)
     uint32_t period;   // ring-buffer period for phase: 2 for VMAF motion, 3 for XPSNR from 32 fps on
-    // The passes in turns: those of a turn run with no barrier between them.
+    // Passes grouped into barrier stages: passes within the same stage run without barriers between them.
     std::vector<std::vector<const Pass *>> turns;
 };
 
-// A buffer a pass binds, or part of one (at a multiple of the storage
-// buffers' offset alignment).
+// Buffer binding for a pass (whole buffer or aligned sub-range).
 struct Bound {
     Buffer *buffer;
     VkDeviceSize offset = 0, range = VK_WHOLE_SIZE;
     Bound(Buffer *b) : buffer(b) {}
     Bound(Buffer *b, VkDeviceSize o, VkDeviceSize r) : buffer(b), offset(o), range(r) {}
 };
-const Bound kPictureBinding(nullptr);  // a picture's texture (vv_pictures), bound each frame
+const Bound kPictureBinding(nullptr);  // Placeholder for per-frame imported picture textures (`vv_pictures`)
 
 enum { kPushBytes = 128, kMaxBindings = 9 };
 static_assert(kMaxBindings <= sizeof(Pass::bound) / sizeof(Pass::bound[0]), "Pass::bound holds a pass's buffers");

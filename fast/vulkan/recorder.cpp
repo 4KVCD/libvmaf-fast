@@ -4,9 +4,9 @@
 // (https://opensource.org/licenses/BSDplusPatent); see
 // LICENSE at the root of this repository.
 //
-// A frame's GPU work recorded into its slot's command buffer (commit), in
-// steps: the frames in, the sums cleared, the passes (in turns, or one after
-// the other when each is timed), VMAF v1's reference kept, the sums out.
+// Records a frame's GPU work into its slot's command buffer (`commit`):
+// upload/import frames, zero accumulators, dispatch compute passes (batched by barrier
+// stage, or individually when profiling), preserve VMAF v1's reference, and copy sums back.
 #include "context.h"
 
 int vv_context::commit(bool score)
@@ -147,14 +147,13 @@ void vv_context::record_inputs(const Recording &r)
     }
 }
 
-// The sums the passes add to (acc: those of the features on), and a scored frame's of VMAF's contrast masking by
-// rows (admRows), zeroed.
+// Zeros per-frame feature accumulators (`acc`) and, for scored frames, VMAF ADM contrast-masking rows (`admRows`).
 void vv_context::clear_sums(const Recording &r)
 {
     r.vk.vkCmdFillBuffer(r.cb, acc.buffer, 0, (VkDeviceSize)vmafPlanes.sums * 8, 0);
     if (!r.score)
         return;
-    // (VMAF v1's context has none of its own, only the planes' it calculates VMAF of)
+    // VMAF v1 has no top-level VmafFeatures (only per-plane VMAF contexts).
     for (const VmafFeatures *features : { v1 ? nullptr : &vmaf, &vmafPlanes.planes[0].vmaf, &vmafPlanes.planes[1].vmaf,
                                           &vmafPlanes.planes[2].vmaf }) {
         if (features && features->admRows[0].buffer)
@@ -163,8 +162,7 @@ void vv_context::clear_sums(const Recording &r)
     }
 }
 
-// One pass: its pipeline, its set (the slot's, where it has one each), its
-// push constants (with the frame's pictures' places, vv_pictures), its dispatch.
+// Records a single compute pass: binds pipeline, descriptor set, push constants (including picture indices), and dispatches.
 inline void vv_context::record_pass(const Recording &r, const Pass &pass)
 {
     if (!pass.groups[0] || !pass.groups[1])

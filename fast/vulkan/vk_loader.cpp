@@ -21,10 +21,8 @@ int fail(int code, const std::string &message)
     return code;
 }
 
-// One instance per process, made on first use and kept: vulkan-1.dll is
-// loaded by the first call, never inside DllMain. Made once whichever
-// threads ask first; why there is none is told to every caller, on its own
-// thread, not only to the first.
+// Process-wide Vulkan instance loader initialized lazily on first use (never inside DllMain).
+// Thread-safe via call_once; any load failure reason is propagated to every calling thread.
 InstanceApi *instance_api()
 {
     static InstanceApi api;
